@@ -37,6 +37,7 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/Pass/PassManager.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/llvm_kernel_source.h"
@@ -46,7 +47,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/mlir/tools/mlir_replay/public/compiler_trace.pb.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
@@ -70,6 +70,12 @@ class MlirKernelEmitter {
 
   virtual LaunchDimensions launch_dimensions() const = 0;
   virtual int unroll_factor() const { return 0; }
+
+  // Whether this emitter writes every output element once (loop, concatenate).
+  virtual bool WritesOutputsContiguously() const { return false; }
+
+  // The analysis this emitter was created with; null if it has none.
+  virtual const HloFusionAnalysis* fusion_analysis() const { return nullptr; }
 
   absl::StatusOr<MlirKernelSource> Emit(
       mlir::MLIRContext* mlir_context, const HloFusionInstruction& fusion,

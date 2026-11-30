@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/ffi.h"
+#include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/command.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
@@ -60,7 +61,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/runtime/device_id.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/buffer_allocations.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/service_executable_run_options.h"
@@ -1316,7 +1316,7 @@ TEST(CustomCallThunkTest, PrepareSetsCommandBufferRequiresWarmup) {
   }
 }
 
-TEST(CustomCallThunkTest, KernelRegistryInitializeAndExecute) {
+TEST(CustomCallThunkTest, KernelRegistryInitializeExecuteAndRecord) {
   ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor, GpuExecutor());
 
   const XLA_FFI_Kernel* registered_kernel = nullptr;
@@ -1328,11 +1328,12 @@ TEST(CustomCallThunkTest, KernelRegistryInitializeAndExecute) {
   bundle.initialize = ffi::Ffi::BindInitialize().Ctx<ffi::KernelRegistry>().To(
       [&](ffi::InitializeKernelRegistry registry) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(
-            registered_kernel,
-            registry.Register("AddI32",
-                              reinterpret_cast<const char*>(fatbin.data()),
-                              fatbin.size(), ffi::SourceFormat::kCubin,
-                              /*uses_pdl=*/false));
+            ffi::RegisterResult registered,
+            registry.Register(
+                "AddI32", reinterpret_cast<const char*>(fatbin.data()),
+                fatbin.size(), ffi::SourceFormat::kCubin,
+                /*uses_pdl=*/false, ffi::RequiredFeatures::None()));
+        registered_kernel = registered.kernel;
         return absl::OkStatus();
       });
   bundle.execute =
@@ -1348,8 +1349,28 @@ TEST(CustomCallThunkTest, KernelRegistryInitializeAndExecute) {
                                              (*result).untyped_data()};
             return registry.Launch(registered_kernel,
                                    /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-                                   /*shared_mem_bytes=*/0, /*uses_pdl=*/false,
-                                   args);
+                                   /*shared_mem_bytes=*/0, args);
+          });
+  bundle.record =
+      ffi::Ffi::BindRecord()
+          .Ctx<ffi::Extension<ffi::RecordExtension>>()
+          .Arg<ffi::AnyBuffer>()
+          .Arg<ffi::AnyBuffer>()
+          .Ret<ffi::AnyBuffer>()
+          .To([&](ffi::RecordExtension::Type record_ctx, ffi::AnyBuffer input_0,
+                  ffi::AnyBuffer input_1,
+                  ffi::Result<ffi::AnyBuffer> result) -> absl::Status {
+            const std::vector<void*> args = {input_0.untyped_data(),
+                                             input_1.untyped_data(),
+                                             (*result).untyped_data()};
+            if (record_ctx.action() == ffi::RecordAction::kCreate) {
+              return record_ctx
+                  .CreateLaunch(registered_kernel,
+                                /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
+                                /*shared_mem_bytes=*/0, args)
+                  .status();
+            }
+            return record_ctx.UpdateLaunch(record_ctx.commands()[0], args);
           });
 
   ASSERT_OK_AND_ASSIGN(
@@ -1358,12 +1379,19 @@ TEST(CustomCallThunkTest, KernelRegistryInitializeAndExecute) {
                                  "add_i32_kernel_registry", {10, 20}, {0}));
   ASSERT_NE(registered_kernel, nullptr);
 
+  // 1. Test ExecuteOnStream using the registered kernel.
   ASSERT_OK(setup->thunk->ExecuteOnStream(*setup->execute_params));
   ASSERT_OK(setup->stream->BlockHostUntilDone());
   int32_t host_exec = 0;
   ASSERT_OK(setup->stream->Memcpy(&host_exec, setup->alloc->result_dev_ptrs[0],
                                   sizeof(int32_t)));
   EXPECT_EQ(host_exec, 30);
+
+  // 2. Test Record (Create + Update) using the registered kernel.
+  ASSERT_OK(setup->stream->MemZero(&setup->alloc->result_dev_ptrs[0],
+                                   sizeof(int32_t)));
+  EXPECT_THAT(setup->RunRecordCreateAndUpdate(executor),
+              IsOkAndHolds(Pair(30, 90)));
 }
 
 TEST(CustomCallThunkTest, KernelRegistryPrepareAndExecute) {
@@ -1378,11 +1406,12 @@ TEST(CustomCallThunkTest, KernelRegistryPrepareAndExecute) {
   bundle.prepare = ffi::Ffi::BindPrepare().Ctx<ffi::KernelRegistry>().To(
       [&](ffi::PrepareKernelRegistry registry) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(
-            registered_kernel,
-            registry.Register("AddI32",
-                              reinterpret_cast<const char*>(fatbin.data()),
-                              fatbin.size(), ffi::SourceFormat::kCubin,
-                              /*uses_pdl=*/false));
+            ffi::RegisterResult registered,
+            registry.Register(
+                "AddI32", reinterpret_cast<const char*>(fatbin.data()),
+                fatbin.size(), ffi::SourceFormat::kCubin,
+                /*uses_pdl=*/false, ffi::RequiredFeatures::None()));
+        registered_kernel = registered.kernel;
         return absl::OkStatus();
       });
   bundle.execute =
@@ -1398,8 +1427,7 @@ TEST(CustomCallThunkTest, KernelRegistryPrepareAndExecute) {
                                              (*result).untyped_data()};
             return registry.Launch(registered_kernel,
                                    /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
-                                   /*shared_mem_bytes=*/0, /*uses_pdl=*/false,
-                                   args);
+                                   /*shared_mem_bytes=*/0, args);
           });
 
   ASSERT_OK_AND_ASSIGN(

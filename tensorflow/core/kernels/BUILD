@@ -1129,6 +1129,8 @@ tf_cc_test(
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "@com_google_absl//absl/status",
+        "@xla//xla/tsl/lib/core:status_test_util",
     ],
 )
 
@@ -1271,7 +1273,11 @@ tf_kernel_library(
 tf_kernel_library(
     name = "inplace_ops",
     prefix = "inplace_ops",
-    deps = ARRAY_DEPS,
+    deps = ARRAY_DEPS + [
+        "//tensorflow/core/framework:op_requires",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
 )
 
 tf_kernel_library(
@@ -4984,9 +4990,10 @@ tf_kernel_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@eigen_archive//:eigen3",
-        "@local_config_cuda//cuda:cudnn_header",
         "@xla//xla/tsl/framework/fixedpoint",
-    ],
+    ] + if_cuda([
+        "@local_config_cuda//cuda:cudnn_header",
+    ]),
 )
 
 tf_cuda_only_cc_test(
@@ -5782,6 +5789,8 @@ tf_kernel_library(
     prefix = "deserialize_sparse_variant_op",
     deps = SPARSE_DEPS + [
         "//tensorflow/core:protos_all_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -8392,6 +8401,8 @@ cc_library(
     features = ["-layering_check"],
     deps = [
         "//tensorflow/core:framework",
+        "//tensorflow/core/lib/core:threadpool",
+        "@eigen_archive//:eigen3",
         "@gemmlowp",
     ],
 )
