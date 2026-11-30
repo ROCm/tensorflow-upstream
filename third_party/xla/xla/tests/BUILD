@@ -922,15 +922,7 @@ xla_test(
         "complex_unary_op_samples.h",
         "complex_unary_op_test.cc",
     ],
-<<<<<<< HEAD
-    local_defines = if_rocm_is_configured(["TENSORFLOW_USE_ROCM=1"]),
-    backends = [
-        "cpu",
-        "gpu",
-    ],
-=======
     backends = ["cpu"] + GPU_DEFAULT_BACKENDS,
->>>>>>> upstream/master
     deps = [
         ":client_library_test_runner_mixin",
         ":hlo_pjrt_interpreter_reference_mixin",
@@ -1528,10 +1520,7 @@ xla_test(
     name = "convolution_1d_no_vmodule_test",
     timeout = "long",
     srcs = ["convolution_test_1d.cc"],
-    backends = [
-        "cpu",
-        "gpu",
-    ],
+    backends = ["cpu"] + GPU_DEFAULT_BACKENDS,
     shard_count = 50,
     tags = [
         "optonly",

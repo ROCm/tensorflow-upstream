@@ -212,13 +212,9 @@ limitations under the License.
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 #include "tsl/platform/human_readable_json.h"
-<<<<<<< HEAD
-#include "tsl/platform/platform.h"
-=======
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "tsl/profiler/lib/traceme.h"
->>>>>>> upstream/master
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace xla::gpu {

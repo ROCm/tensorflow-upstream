@@ -83,14 +83,9 @@ xla_test(
     srcs = ["kernel_name_tracer_test.cc"],
     # There is a leak in CUPTI which triggers the heap checker.
     args = if_google(["--heap_check="]),
-<<<<<<< HEAD
-    backends = [
-        "gpu",
-=======
     backends = NVIDIA_GPU_DEFAULT_BACKENDS,
     tags = [
         "cuda-only",
->>>>>>> upstream/master
     ],
     deps = [
         ":kernel_name_tracer",
