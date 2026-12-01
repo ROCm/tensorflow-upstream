@@ -45,6 +45,9 @@ namespace xnnpack {
 // This is useful when disk space is not available or when having to manage the
 // cache file freshness is too complicated and still provides the deduplication
 // mechanism for constant buffers that are reused across graph signatures.
+//
+// In-memory caches don't use build steps: packed buffers are stored as they are
+// inserted and their addresses never change.
 inline constexpr char kInMemoryCachePath[] = ":memory";
 
 // This structure is written at the start of every cache file.
@@ -243,12 +246,76 @@ class WeightCacheBuilder {
   std::atomic<bool> is_build_step_ = false;
 };
 
+// Bump-allocates aligned buffers from anonymous mappings.
+//
+// Chunks are grown in place when possible and never moved: returned addresses
+// stay valid for the lifetime of the arena.
+//
+// At most one uncommitted `Reserve()` is active at a time; calling `Reserve()`
+// again without `Commit()` rewinds and reuses that space.
+//
+// Note: The alignment is implementation-defined. It should be enough to cover
+// all XNNPACK requirements.
+class MMapArena {
+ public:
+  MMapArena() = default;
+  MMapArena(const MMapArena&) = delete;
+  MMapArena& operator=(const MMapArena&) = delete;
+  MMapArena(MMapArena&& other) noexcept;
+  MMapArena& operator=(MMapArena&& other) noexcept;
+
+  // Reserves `size` bytes. Discards any previous uncommitted reservation.
+  //
+  // If `evicted_mapping` is non-null and rewinding discards or replaces an
+  // empty chunk, that mapping is moved into `*evicted_mapping` instead of
+  // being unmapped immediately.
+  //
+  // Returns nullptr if mapping fails.
+  [[nodiscard]]
+  void* Reserve(size_t size, MMapHandle* evicted_mapping = nullptr);
+
+  // Commits up to `size` bytes of the active reservation at `ptr`
+  // (`size <= reserved_size`), reclaiming any unused tail bytes.
+  //
+  // Returns false if there is no active reservation, `ptr` does not match or
+  // `size` exceeds the reserved size.
+  [[nodiscard]]
+  bool Commit(const void* ptr, size_t size);
+
+  // Returns true if `[data, data + size)` starts inside the active chunk's
+  // mapping and extends past its end.
+  bool OverrunsActiveChunk(const void* data, size_t size) const noexcept;
+
+  bool HasPendingReservation() const noexcept {
+    return pending_ptr_ != nullptr;
+  }
+
+ private:
+  struct Chunk {
+    MMapHandle mapping;
+    size_t used = 0;
+  };
+
+  std::vector<Chunk> chunks_;
+  void* pending_ptr_ = nullptr;
+  size_t pending_size_ = 0;
+  size_t pending_chunk_offset_before_ = 0;
+};
+
 // This class handles cache misses when a cache is loaded (vs. being built).
 //
-// It substitutes itself to the file by storing packed data in buffers
-// allocated on the fly that aren't persisted to the cache file.
+// It substitutes itself to the file by storing packed data in anonymous
+// memory mappings that aren't persisted to the cache file.
+//
+// It also stores all the buffers of in-memory caches (`kInMemoryCachePath`).
 class CacheMissHandler {
  public:
+  CacheMissHandler() = default;
+  CacheMissHandler(const CacheMissHandler&) = delete;
+  CacheMissHandler& operator=(const CacheMissHandler&) = delete;
+  CacheMissHandler(CacheMissHandler&& other) noexcept;
+  CacheMissHandler& operator=(CacheMissHandler&& other) noexcept;
+
   // Reserves space in the data buffer for the required size in bytes and
   // returns the address of that space.
   //
@@ -279,23 +346,16 @@ class CacheMissHandler {
   // Checks if cache misses have happened.
   bool HasCacheMisses() const noexcept { return append_count_; }
 
-  size_t BufferCount() const noexcept { return buffers_.size(); }
+  size_t BufferCount() const noexcept {
+    return buffer_count_ + (arena_.HasPendingReservation() ? 1 : 0);
+  }
 
  private:
-  struct Buffer {
-    // Unaligned buffer holding at least loc.size elements.
-    std::unique_ptr<uint8_t[]> data;
-    BufferLocation loc;
-    // `kMinAlignement`-aligned pointer within data, holding at least loc.size
-    // elements.
-    uint8_t* ptr;
-    // True if an Append operation matching this buffer was called.
-    bool used;
-  };
-  std::vector<Buffer> buffers_;
+  MMapArena arena_;
   // Holds a location that is bigger than all of the locations held in the
   // cache. This is to avoid clashing with the stored offsets.
   size_t min_offset_ = 0;
+  size_t buffer_count_ = 0;
   size_t append_count_ = 0;
   size_t reserve_count_ = 0;
 };
@@ -338,6 +398,11 @@ class MMapWeightCacheProvider {
   bool LoadOrStartBuild(const char* file_path,
                         FileDescriptor fd = FileDescriptor());
 
+  // Starts building a cache file. If `fd` is provided, use that instead of
+  // opening the file at the given path.
+  //
+  // Any previous cache is forgotten, see `Release()`. Buffer identifier
+  // mappings are kept.
   [[nodiscard /*Starting to build a cache file may fail.*/]]
   bool StartBuild(const char* file_path, FileDescriptor fd = FileDescriptor());
 
@@ -347,6 +412,9 @@ class MMapWeightCacheProvider {
   void StopBuild() { builder_.Reset(); }
 
   // Sets the weight file path and loads it.
+  //
+  // Any previous cache is forgotten, see `Release()`. Buffer identifier
+  // mappings are kept.
   [[nodiscard /*Loading a cache file may fail.*/]]
   bool Load(const std::string& path, FileDescriptor fd = FileDescriptor());
 
@@ -366,12 +434,16 @@ class MMapWeightCacheProvider {
 
   // Checks if the cache is currently being built or if it was loaded from a
   // file.
+  //
+  // In-memory caches return false: they don't need build steps.
   [[nodiscard]]
   bool CanStartBuildStep() const {
     return builder_.IsStarted();
   };
 
   // Prepares to add new data to the cache.
+  //
+  // This is a no-op for in-memory caches.
   [[nodiscard /*Updating cache data may fail.*/]]
   bool StartBuildStep();
 
@@ -380,6 +452,8 @@ class MMapWeightCacheProvider {
   // Frees the builder's temporary staging buffer when `release_staging_buffer`
   // is true. When false, the caller must call `ReleaseStagingBuffer()`
   // (including on error paths).
+  //
+  // This is a no-op for in-memory caches.
   [[nodiscard /*Updating cache data may fail.*/]]
   bool StopBuildStep(bool release_staging_buffer = true);
 
@@ -432,7 +506,9 @@ class MMapWeightCacheProvider {
   // WARNING: This does not check the validity of the passed offset.
   void* OffsetToAddr(size_t offset);
 
-  // Releases the weight cache's memory.
+  // Releases the weight cache's memory and closes its file.
+  //
+  // The provider can then be used to start a new cache.
   void Release();
 
   // Returns true if the underlying builder is ready to add weights to the
@@ -442,10 +518,11 @@ class MMapWeightCacheProvider {
     return builder_.IsBuilding();
   };
 
-  // Returns true if a file is mapped or a file path is set.
+  // Returns true if a file is mapped, a file path is set or an in-memory cache
+  // was started.
   [[nodiscard]]
   bool IsActive() const {
-    return !mmap_handles_.empty() || builder_.IsStarted();
+    return !mmap_handles_.empty() || builder_.IsStarted() || in_memory_;
   };
 
   // Returns the cache provider expected by XNNPack.
@@ -495,6 +572,13 @@ class MMapWeightCacheProvider {
   [[nodiscard /*Loading cache data may fail.*/]]
   bool LoadLastBuildStep();
 
+  // Forgets the current cache (packed buffers, mappings and file descriptor)
+  // after flagging its file as stale if needed.
+  //
+  // The buffer identifier mappings and the file path are kept: they can be set
+  // before starting a build or loading a cache.
+  void ResetCache();
+
   // Cache provider implementation for XNNPack.
   xnn_weights_cache_provider cache_provider_{
       /*context=*/this,
@@ -524,7 +608,7 @@ class MMapWeightCacheProvider {
   std::vector<MMapHandle> mmap_handles_;
 
   // The offset to the first buffer data in the MMap allocation.
-  size_t mmap_buffer_base_offset_;
+  size_t mmap_buffer_base_offset_ = 0;
 
   // Holds a file descriptor to the cache file.
   FileDescriptor file_descriptor_;
@@ -532,12 +616,16 @@ class MMapWeightCacheProvider {
   // Used to build the cache.
   WeightCacheBuilder builder_;
 
-  // Handles cache misses when not building the cache file.
+  // Handles cache misses when not building the cache file and stores all the
+  // buffers of in-memory caches.
   CacheMissHandler cache_miss_handler_;
 
   // Stores the loaded buffer addresses corresponding to the given offset in the
   // cache file.
   std::map<size_t, void*> offset_to_addr_;
+
+  // True when using an in-memory cache (`kInMemoryCachePath`).
+  bool in_memory_ = false;
 };
 
 }  // namespace xnnpack

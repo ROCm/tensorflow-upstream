@@ -393,7 +393,7 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     deps = [
         ":file_util",
-        "//tensorflow/lite:minimal_logging",
+        ":mmap_handle",
         "@com_google_googletest//:gtest",
     ],
 )
@@ -441,10 +441,7 @@ cc_library(
     srcs = ["file_util.cc"],
     hdrs = ["file_util.h"],
     compatible_with = get_compatible_with_portable(),
-    deps = [
-        ":macros",
-        "//tensorflow/lite:minimal_logging",
-    ],
+    deps = [":macros"],
 )
 
 cc_library(
@@ -1425,11 +1422,13 @@ cc_test(
     deps = [
         ":moe_delegate_kernel",
         ":test_main",
+        ":xnnpack_delegate",
         "//tensorflow/lite:builtin_ops",
         "//tensorflow/lite:framework",
         "//tensorflow/lite/core:framework",
         "//tensorflow/lite/core/c:common",
         "@XNNPACK",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_googletest//:gtest",
         "@flatbuffers//:runtime_cc",
     ],
@@ -1741,6 +1740,30 @@ cc_test(
         "//tensorflow/lite/c:c_api_types",
         "//tensorflow/lite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "odml_rms_norm_test",
+    srcs = ["odml_rms_norm_test.cc"],
+    linkopts = select({
+        "//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":test_main",
+        ":xnnpack_delegate_test_mode",
+        "//tensorflow/compiler/mlir/lite/schema:schema_conversion_utils",
+        "//tensorflow/lite:framework",
+        "//tensorflow/lite:version",
+        "//tensorflow/lite/c:c_api_types",
+        "//tensorflow/lite/core:framework",
+        "//tensorflow/lite/core/c:common",
+        "//tensorflow/lite/core/kernels:builtin_ops",
+        "//tensorflow/lite/kernels:kernel_util",
+        "//tensorflow/lite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
+        "@flatbuffers",
     ],
 )
 

@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/debug_options_flags.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -49,7 +48,7 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/text_format.h"
-#include "xla/backends/autotuner/backends.pb.h"
+#include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/debug_options_parsers.h"
 #include "xla/hlo/pass/hlo_pass_filter.h"
 #include "xla/parse_flags_from_env.h"
@@ -359,6 +358,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_memory_fraction_policy("");
   opts.set_xla_gpu_experimental_enable_nccl_symmetric_buffers(false);
   opts.set_xla_gpu_experimental_nccl_window_symmetric(false);
+  opts.set_xla_gpu_experimental_cache_nccl_window_in_communicator(true);
   opts.set_xla_gpu_experimental_vmm_disabled(false);
   opts.set_xla_gpu_experimental_emit_collective_reduce(false);
   opts.set_xla_gpu_enable_nccl_comm_splitting(true);
@@ -410,7 +410,6 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
   opts.set_xla_gpu_enable_cudnn_int8x32_convolution_reordering(true);
   opts.set_xla_gpu_triton_gemm_any(true);
-  opts.set_xla_gpu_experimental_gemm_fusion_v2(true);
   opts.set_xla_gpu_verify_triton_fusion_numerics(false);
   opts.set_xla_gpu_experimental_cost_model_gemm_tiling_default(false);
   opts.set_xla_gpu_experimental_triton_ragged_dot(false);
@@ -588,7 +587,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(false);
   opts.set_xla_gpu_experimental_use_ragged_dot_grouped_gemm(true);
   opts.set_xla_gpu_native_emitter_tune_unroll_factor_for_loops(false);
-  opts.set_xla_gpu_experimental_use_ragged_dot_fusion(false);
+  opts.set_xla_gpu_experimental_use_ragged_dot_fusion(true);
 
 #if defined(ABSL_HAVE_ADDRESS_SANITIZER) ||   \
     defined(ABSL_HAVE_HWADDRESS_SANITIZER) || \
@@ -619,7 +618,9 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_enable_raft_u64_radix(false);
   opts.set_xla_gpu_experimental_enable_tensor_ir(false);
   opts.set_xla_gpu_experimental_enable_triton_scan(true);
+  opts.set_xla_gpu_experimental_enable_reduction_dimension_tiling(true);
   opts.set_xla_gpu_experimental_multi_phase_fusion(false);
+  opts.set_xla_gpu_enable_nontemporal_hints(false);
   opts.set_xla_gpu_async_copy_min_bytes(-1);
 
   // Disable float checks.
@@ -904,10 +905,8 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
           }
 
           std::string op_name = absl::AsciiStrToUpper(parts[0]);
-          op_name.erase(std::remove(op_name.begin(), op_name.end(), '-'),
-                        op_name.end());
-          op_name.erase(std::remove(op_name.begin(), op_name.end(), '_'),
-                        op_name.end());
+          std::erase(op_name, '-');
+          std::erase(op_name, '_');
           if (op_name == "ALL") {
             op_name = "ALLCOLLECTIVES";
           }
@@ -2149,8 +2148,11 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
 
     flag_list->push_back(tsl::Flag(
         "xla_gpu_default_to_alg_dot_bf16_bf16_f32",
-        bool_setter_for(
-            &DebugOptions::set_xla_gpu_default_to_alg_dot_bf16_bf16_f32),
+        [debug_options](bool value) {
+          debug_options->set_xla_gpu_default_to_alg_dot_bf16_bf16_f32(value);
+          debug_options->set_xla_gpu_unsupported_explicit_bf16_default(true);
+          return true;
+        },
         debug_options->xla_gpu_default_to_alg_dot_bf16_bf16_f32(),
         "Use the dot precision algorithm `ALG_DOT_BF16_BF16_F32 by default for "
         "f32 dots."));
@@ -2511,6 +2513,16 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "Registers NCCL windows with NCCL_WIN_COLL_SYMMETRIC instead of "
         "NCCL_WIN_DEFAULT."));
     flag_list->push_back(tsl::Flag(
+        "xla_gpu_experimental_cache_nccl_window_in_communicator",
+        bool_setter_for(
+            &DebugOptions::
+                set_xla_gpu_experimental_cache_nccl_window_in_communicator),
+        debug_options->xla_gpu_experimental_cache_nccl_window_in_communicator(),
+        "Caches NCCL symmetric windows on the GPU communicator, registered "
+        "once for the whole underlying device allocation, instead of per "
+        "executable and per buffer. All executables in a process must use the "
+        "same value."));
+    flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_emit_collective_reduce",
         bool_setter_for(
             &DebugOptions::set_xla_gpu_experimental_emit_collective_reduce),
@@ -2829,9 +2841,6 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_enable_cudnn_int8x32_convolution_reordering(),
         "Enable cuDNN frontend for int8x32 convolutions with reordered "
         "filter."));
-    flag_list->push_back(tsl::Flag("xla_gpu_experimental_gemm_fusion_v2",
-                                   noop_flag_setter<bool>, true,
-                                   "Deprecated, do not use."));
     flag_list->push_back(
         tsl::Flag("xla_gpu_triton_gemm_any",
                   bool_setter_for(&DebugOptions::set_xla_gpu_triton_gemm_any),
@@ -3284,6 +3293,12 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "get reused in further compilations; not yet cached kernels "
         "are compiled as usual and get appended to the cache file "
         "whenever possible."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_compileiq_db_path",
+        string_setter_for(&DebugOptions::set_xla_gpu_compileiq_db_path),
+        debug_options->xla_gpu_compileiq_db_path(),
+        "Path to a CompileIqDb proto file with per-kernel ptxas "
+        "advanced control files."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_per_fusion_autotune_cache_dir",
         string_setter_for(
@@ -4393,6 +4408,12 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         debug_options->xla_gpu_experimental_enable_horizontal_fusion(),
         "Enable experimental thread-block specialized horizontal fusion of "
         "independent small-grid GPU kernels."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_enable_nontemporal_hints",
+        bool_setter_for(&DebugOptions::set_xla_gpu_enable_nontemporal_hints),
+        debug_options->xla_gpu_enable_nontemporal_hints(),
+        "Non-temporal cache hints for MLIR kernels on gfx942 (MI300) and "
+        "gfx950 (MI350)."));
   }();
 }  // NOLINT(readability/fn_size)
 
