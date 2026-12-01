@@ -312,6 +312,7 @@ rocm_lib_import(
     name = "miopen",
     data = glob([
         "%{rocm_root}/lib/libMIOpen.so*",
+        "%{rocm_root}/lib/libMIOpen_private.so*",
     ]) + glob([
         "%{rocm_root}/share/miopen/db/" + arch + "*"
         for arch in rocm_gpu_architectures()
