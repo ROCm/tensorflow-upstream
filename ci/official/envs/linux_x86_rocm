@@ -21,7 +21,7 @@ TFCI_DOCKER_ARGS="--device /dev/dri --device /dev/kfd     --device=/dev/infiniba
 TFCI_LIB_SUFFIX="-gpu-linux-x86_64"
 TFCI_ROCM_SMI_ENABLE=1
 TFCI_NVIDIA_SMI_ENABLE=0
-TFCI_BAZEL_CONFIG="rocm"
+TFCI_BAZEL_CONFIG="rocm_clang_local"
 TFCI_LIB_SUFFIX="-gpu-linux-x86_64"
 # TODO: Set back to 610M once the wheel size is fixed.
 TFCI_WHL_SIZE_LIMIT=630M
