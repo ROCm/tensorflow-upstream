@@ -18,8 +18,43 @@ set -e
 set -x
 
 N_BUILD_JOBS=$(grep -c ^processor /proc/cpuinfo)
-# If rocm-smi exists locally (it should) use it to find
-# out how many GPUs we have to test with.
+# TF_GPU_COUNT is set by the CI environment. When it is absent, assume a local
+# developer run: detect the GPU count with amd-smi (which replaces the
+# deprecated rocm-smi CLI as of ROCm 7.14) and build against the locally
+# installed ROCm rather than the hermetic CI toolchain, and skip the CI-only
+# remote cache.
+if [[ -z "${TF_GPU_COUNT}" ]]; then
+    ROCM_CONFIG_FLAGS=(--config=rocm_clang_local)
+    ROCM_REPO_ENV_FLAGS=(--repo_env=ROCM_PATH="${ROCM_PATH:-/opt/rocm}")
+    TF_GPU_COUNT=$(amd-smi list 2>/dev/null | grep -c '^GPU:') || true
+    if [[ -z "${TF_GPU_COUNT}" || "${TF_GPU_COUNT}" -eq 0 ]]; then
+        TF_GPU_COUNT=1
+    fi
+else
+    ROCM_CONFIG_FLAGS=(--config=rocm_ci_hermetic --config=rocm_cache)
+    ROCM_REPO_ENV_FLAGS=(
+        --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}"
+        --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}"
+        --repo_env=ROCM_PATH=""
+    )
+fi
+export TF_GPU_COUNT
+
+# TARGET_ARCHS is likewise set by the CI environment. When it is absent, fall
+# back to the gfx target amd-smi reports for the first GPU on this machine.
+# Leaving it empty is safe: the ROCm Bazel rules then detect the target with
+# rocm_agent_enumerator, whereas a non-gfx value fails the build outright.
+if [[ -z "${TARGET_ARCHS}" ]]; then
+    TARGET_ARCHS=$(amd-smi static --gpu 0 2>/dev/null \
+        | awk '/TARGET_GRAPHICS_VERSION/ {print $NF}') || true
+    if [[ -n "${TARGET_ARCHS}" && "${TARGET_ARCHS}" != gfx* ]]; then
+        echo "Ignoring unexpected amd-smi TARGET_GRAPHICS_VERSION" \
+             "'${TARGET_ARCHS}'; letting rocm_agent_enumerator detect it."
+        TARGET_ARCHS=""
+    fi
+fi
+export TARGET_ARCHS
+
 TF_TESTS_PER_GPU=1
 N_TEST_JOBS=$(expr ${TF_GPU_COUNT} \* ${TF_TESTS_PER_GPU})
 
@@ -60,8 +95,7 @@ EXCLUDED_TESTS=(
 # Run bazel test command. Double test timeouts to avoid flakes.
 bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.bazelrc test \
     -k \
-    --config=rocm_ci_hermetic \
-    --config=rocm_cache \
+    "${ROCM_CONFIG_FLAGS[@]}" \
     --config=sigbuild_local_cache \
     --jobs=${N_BUILD_JOBS} \
     --local_test_jobs=${N_TEST_JOBS} \
@@ -69,9 +103,7 @@ bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.b
     --test_env=TF_TESTS_PER_GPU=$TF_TESTS_PER_GPU \
     --test_env=MIOPEN_DEBUG_CONV_WINOGRAD=0 \
     --repo_env="TF_ROCM_AMDGPU_TARGETS=$TARGET_ARCHS" \
-    --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}" \
-    --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}" \
-    --repo_env=ROCM_PATH="" \
+    "${ROCM_REPO_ENV_FLAGS[@]}" \
     --build_tests_only \
     --test_output=errors \
     --verbose_failures \
