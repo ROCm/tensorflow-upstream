@@ -17,33 +17,31 @@
 set -e
 set -x
 
-# TF_GPU_COUNT is set by the CI environment. When it is absent, assume a local
-# developer run: detect the GPU count with amd-smi (which replaces the
-# deprecated rocm-smi CLI as of ROCm 7.14) and build against the locally
-# installed ROCm rather than the hermetic CI toolchain, and skip the CI-only
-# remote cache.
-if [[ -z "${TF_GPU_COUNT}" ]]; then
+# Whether this machine has a ROCm install of its own decides everything below:
+# which toolchain Bazel builds against, and where the GPU count and gfx target
+# come from. `amd-smi` answers it directly -- it ships with the ROCm userspace
+# (replacing the deprecated rocm-smi CLI as of ROCm 7.14), so it runs on a
+# developer box with ROCm installed and is absent from the CI container, which
+# installs no ROCm at all: there the hermetic toolchain downloads the distro
+# under test. Asking the tool beats the old proxy of "is TF_GPU_COUNT set?",
+# which said nothing about what is installed and quietly picked the hermetic
+# toolchain for any local run that happened to export it.
+if amd-smi list >/dev/null 2>&1; then
+    echo "amd-smi found: building against the ROCm installed on this machine."
+
+    # Local: the installed ROCm, and no CI-only remote cache.
     ROCM_CONFIG_FLAGS=(--config=rocm_clang_local)
     ROCM_REPO_ENV_FLAGS=(--repo_env=ROCM_PATH="${ROCM_PATH:-/opt/rocm}")
+
+    # The GPUs that are actually here, not the ones the environment claims.
     TF_GPU_COUNT=$(amd-smi list 2>/dev/null | grep -c '^GPU:') || true
     if [[ -z "${TF_GPU_COUNT}" || "${TF_GPU_COUNT}" -eq 0 ]]; then
         TF_GPU_COUNT=1
     fi
-else
-    ROCM_CONFIG_FLAGS=(--config=rocm_ci_hermetic --config=rocm_cache)
-    ROCM_REPO_ENV_FLAGS=(
-        --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}"
-        --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}"
-        --repo_env=ROCM_PATH=""
-    )
-fi
-export TF_GPU_COUNT
 
-# TARGET_ARCHS is likewise set by the CI environment. When it is absent, fall
-# back to the gfx target amd-smi reports for the first GPU on this machine.
-# Leaving it empty is safe: the ROCm Bazel rules then detect the target with
-# rocm_agent_enumerator, whereas a non-gfx value fails the build outright.
-if [[ -z "${TARGET_ARCHS}" ]]; then
+    # The gfx target of the first GPU. Leaving this empty is safe: the ROCm
+    # Bazel rules then detect the target with rocm_agent_enumerator, whereas a
+    # non-gfx value fails the build outright.
     TARGET_ARCHS=$(amd-smi static --gpu 0 2>/dev/null \
         | awk '/TARGET_GRAPHICS_VERSION/ {print $NF}') || true
     if [[ -n "${TARGET_ARCHS}" && "${TARGET_ARCHS}" != gfx* ]]; then
@@ -51,7 +49,23 @@ if [[ -z "${TARGET_ARCHS}" ]]; then
              "'${TARGET_ARCHS}'; letting rocm_agent_enumerator detect it."
         TARGET_ARCHS=""
     fi
+else
+    echo "No amd-smi: building against the hermetic ROCm toolchain."
+
+    # CI: the hermetic ROCm distro and the shared cache.
+    ROCM_CONFIG_FLAGS=(--config=rocm_ci_hermetic --config=rocm_cache)
+    ROCM_REPO_ENV_FLAGS=(
+        --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}"
+        --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}"
+        --repo_env=ROCM_PATH=""
+    )
+
+    # TF_GPU_COUNT and TARGET_ARCHS come from the workflow, which reads them
+    # off the runner host before this container starts. The default keeps the
+    # arithmetic below from dividing by an empty string if neither is set.
+    TF_GPU_COUNT="${TF_GPU_COUNT:-1}"
 fi
+export TF_GPU_COUNT
 export TARGET_ARCHS
 
 if [[ $TF_GPU_COUNT -lt 4 ]]; then
