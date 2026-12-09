@@ -101,6 +101,7 @@ bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.b
     --test_env=TF_GPU_COUNT=$TF_GPU_COUNT \
     --test_env=TF_TESTS_PER_GPU=$TF_TESTS_PER_GPU \
     --test_env=MIOPEN_DEBUG_CONV_WINOGRAD=0 \
+    --test_env=TF_FORCE_GPU_ALLOW_GROWTH=true \
     --repo_env="TF_ROCM_AMDGPU_TARGETS=$TARGET_ARCHS" \
     --repo_env="ROCM_PATH=$ROCM_PATH" \
     --build_tests_only \
