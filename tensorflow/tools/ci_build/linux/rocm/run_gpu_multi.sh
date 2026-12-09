@@ -100,6 +100,7 @@ bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.b
         "${ROCM_CONFIG_FLAGS[@]}" \
         --config=nonpip_multi_gpu \
         --config=sigbuild_local_cache \
+        --test_env=TF_FORCE_GPU_ALLOW_GROWTH=true \
         --repo_env="TF_ROCM_AMDGPU_TARGETS=$TARGET_ARCHS" \
         "${ROCM_REPO_ENV_FLAGS[@]}" \
         --dynamic_mode=off
