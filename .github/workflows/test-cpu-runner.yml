@@ -1,0 +1,48 @@
+name: Test linux-tensorflow-cpu runner
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/test-cpu-runner.yml"
+permissions:
+  contents: read
+  issues: write
+  id-token: write
+
+jobs:
+  test:
+    runs-on: linux-tensorflow-cpu
+    timeout-minutes: 15
+    steps:
+      - name: Tools
+        run: |
+          gh --version
+          nproc
+          free -g
+      - name: gh can comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue comment 3280 -R ${{ github.repository }} --body "gh on linux-tensorflow-cpu: OK"
+      - name: Claude via LLM gateway
+        uses: anthropics/claude-code-action@v1
+        env:
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_MODEL: "Claude-Haiku-4.5"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          anthropic_api_key: "sk-ant-dummy-gateway-key"
+          github_token: ${{ github.token }}
+          show_full_output: true
+          prompt: |
+            Run exactly this command and nothing else:
+            gh issue comment 3280 -R ${{ github.repository }} --body "Claude on linux-tensorflow-cpu: OK"
+          claude_args: |
+            --allowedTools "Bash(gh issue comment *)"
+            --max-turns 3
+          settings: |
+            {
+              "hasCompletedOnboarding": true
+            }
