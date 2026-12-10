@@ -83,7 +83,7 @@ jobs:
           # version lives under a sibling path on the same host.
           MODES_SPEC=$(cat <<'EOF'
           therock_lts_7.14|https://repo.amd.com/rocm/whl-multi-arch/|7.14|https://repo.amd.com/rocm/tarball-multi-arch/
-          therock_nightly_10.3|https://nightly.repo.amd.com/rocm/whl-next/|10.3|https://nightly.repo.amd.com/rocm/core/tarball/
+          therock_nightly_10.3|https://rc.repo.amd.com/rocm/whl-next/|10.3|https://rc.repo.amd.com/rocm/core/tarball/
           EOF
           )
 
