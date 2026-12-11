@@ -29,6 +29,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
@@ -38,7 +39,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/primitive_util.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -139,8 +139,10 @@ absl::Status IsAllGatherKernelSupported(
   const int64_t output_byte_size =
       num_output_elements * primitive_util::ByteWidth(element_type);
   if (output_byte_size > kMaxAllGatherSizeBytes) {
-    return absl::UnimplementedError(
-        "Custom all-gather strategy is only supported for small outputs.");
+    return absl::UnimplementedError(absl::StrFormat(
+        "Custom all-gather strategy is only supported for outputs up to %d "
+        "MiB.",
+        kMaxAllGatherSizeBytes / (1024 * 1024)));
   }
 
   return absl::OkStatus();
@@ -252,8 +254,9 @@ absl::StatusOr<AllGatherInfo> BuildAllGatherInfo(
                                   : AllGatherStrategy::kOneShot;
   if (strategy == AllGatherStrategy::kOneShot &&
       max_output_byte_size > kMaxOneShotAllGatherSizeBytes) {
-    return absl::UnimplementedError(
-        "One-shot all-gather strategy is only supported up to 32 MB.");
+    return absl::UnimplementedError(absl::StrFormat(
+        "One-shot all-gather strategy is only supported up to %d MiB.",
+        kMaxOneShotAllGatherSizeBytes / (1024 * 1024)));
   }
   return AllGatherInfo{
       /*.num_devices =*/num_devices,
@@ -282,7 +285,10 @@ absl::StatusOr<CollectiveKernelSpec> CreateAllGatherKernelSpec(
         "Two-shot all-gather requires load/store accessible symmetric memory.");
   }
 
-  const int64_t num_signal_flags = group_size * launch_dimensions.num_blocks();
+  // Reserve `world_size` barrier slots per block plus 1 trailing counter slot
+  // per block for the local launch epoch (`num_blocks * world_size + pid`).
+  const int64_t num_signal_flags =
+      (group_size + 1) * launch_dimensions.num_blocks();
   const int64_t signal_size = xla::RoundUpTo<uint64_t>(
       num_signal_flags * sizeof(int32_t), kXlaAllocatedBufferAlignBytes);
 

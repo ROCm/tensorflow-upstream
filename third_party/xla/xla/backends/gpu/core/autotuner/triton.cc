@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "google/protobuf/text_format.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/autotuner/triton/cost_model_config_optimization.h"
 #include "xla/backends/gpu/core/autotuner/triton/dot_search_space.h"
@@ -52,7 +54,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/transforms/simplifiers/float_normalization.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
@@ -61,7 +62,6 @@ limitations under the License.
 #include "xla/service/gpu/gpu_float_support.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/matmul_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -377,42 +377,54 @@ absl::Status ApplyConfigToRaggedDot(const AutotuneResult::TritonGemmKey& config,
 
 }  // namespace
 
-absl::StatusOr<std::vector<CodegenBackend::EstimatedConfig>>
-TritonBackend::GetSupportedConfigsWithEstimates(const HloInstruction& instr) {
-  ABSL_ASSIGN_OR_RETURN(std::vector<TritonGemmConfig> gemm_configs,
-                   GetSupportedGemmConfigs(instr));
-  if (gemm_configs.empty()) {
-    return std::vector<CodegenBackend::EstimatedConfig>();
+absl::StatusOr<std::vector<std::optional<absl::Duration>>>
+TritonBackend::EstimateConfigs(
+    const HloInstruction& instr,
+    absl::Span<const BackendConfig* absl_nonnull const> configs) {
+  if (!IsSupported(instr)) {
+    return absl::InvalidArgumentError(
+        "TritonBackend does not support this instruction.");
   }
 
   const HloInstruction* dot_instr = hlo_query::GetFirstInstructionWithOpcode(
       *instr.fused_instructions_computation(), HloOpcode::kDot);
-
-  absl::flat_hash_map<TritonGemmConfig, absl::Duration> estimates_map;
-  if (dot_instr != nullptr) {
-    const auto* dot = Cast<HloDotInstruction>(dot_instr);
-    ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                     mlir_context_pool_->GetOrCreate());
-    ABSL_ASSIGN_OR_RETURN(estimates_map,
-                     EstimateConfigsWithCostModel(
-                         dot, gemm_configs, target_config().device_description,
-                         debug_options(), mlir_context->get()));
+  if (dot_instr == nullptr) {
+    return absl::UnimplementedError(
+        "TritonBackend cost model only supports dot fusions.");
   }
 
-  std::vector<CodegenBackend::EstimatedConfig> result;
-  result.reserve(gemm_configs.size());
-  for (const auto& gemm_config : gemm_configs) {
-    auto backend_config = std::make_unique<BackendConfig>();
-    *backend_config->mutable_triton() = gemm_config.ToProto();
-
-    std::optional<absl::Duration> duration;
-    if (auto it = estimates_map.find(gemm_config); it != estimates_map.end()) {
-      duration = it->second;
+  std::vector<TritonGemmConfig> gemm_configs;
+  gemm_configs.reserve(configs.size());
+  for (const BackendConfig* config : configs) {
+    if (!config->has_triton()) {
+      return absl::InvalidArgumentError(
+          "Expected TritonGemmKey config for TritonBackend.");
     }
-
-    result.push_back({std::move(backend_config), duration});
+    ABSL_ASSIGN_OR_RETURN(TritonGemmConfig gemm_config,
+                     TritonGemmConfig::FromProto(config->triton()));
+    gemm_configs.push_back(gemm_config);
   }
-  return result;
+  if (gemm_configs.empty()) {
+    return std::vector<std::optional<absl::Duration>>{};
+  }
+
+  ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
+                   mlir_context_pool_->GetOrCreate());
+  using EstimatesMap = absl::flat_hash_map<TritonGemmConfig, absl::Duration>;
+  ABSL_ASSIGN_OR_RETURN(EstimatesMap estimates_map,
+                   EstimateConfigsWithCostModel(
+                       Cast<HloDotInstruction>(dot_instr), gemm_configs,
+                       target_config().device_description, debug_options(),
+                       mlir_context->get()));
+
+  std::vector<std::optional<absl::Duration>> results;
+  results.reserve(gemm_configs.size());
+  for (const TritonGemmConfig& gemm_config : gemm_configs) {
+    auto it = estimates_map.find(gemm_config);
+    results.push_back(it != estimates_map.end() ? std::make_optional(it->second)
+                                                : std::nullopt);
+  }
+  return results;
 }
 
 absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
@@ -493,7 +505,8 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
     std::vector<TritonGemmConfig> all_configs =
         search_space.GenerateConfigs(autotune_warp_specialization);
     std::vector<TritonGemmConfig> candidate_configs =
-        search_space.OptimizeConfigSet(all_configs, default_configs);
+        search_space.OptimizeConfigSet(all_configs, default_configs,
+                                       autotune_warp_specialization);
     ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
                      mlir_context_pool_->GetOrCreate());
     return OptimizeConfigsWithCostModel(dot, all_configs, candidate_configs,

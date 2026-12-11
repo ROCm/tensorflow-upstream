@@ -46,6 +46,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/cost_model/gpu_dot_fusion_cost_model.h"
@@ -69,10 +70,8 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/collective_ops_utils.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -179,22 +178,20 @@ int64_t GetPaddedTileSize(absl::Span<int64_t const> tile_sizes) {
   return result;
 }
 
-int64_t GetStaticPaddedTileSize(const TiledHloInstruction& tiled_hlo) {
+int64_t GetStaticPaddedTileSize(const Tile& tile) {
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-      tiled_hlo.tile(0).GetStaticTileSizes();
+      tile.GetStaticTileSizes();
   CHECK_OK(tile_sizes);
   return GetPaddedTileSize(*tile_sizes);
 }
 
-// Evaluates the symbolic tile sizes of `tiled_hlo` for `variable_values`, the
-// values of all tiling space variables.
+// Evaluates the symbolic sizes of `tile` for `variable_values`, the values of
+// all tiling space variables.
 llvm::SmallVector<int64_t> EvaluateTileSizes(
-    const TiledHloInstruction& tiled_hlo,
-    absl::Span<const int64_t> variable_values) {
-  return llvm::map_to_vector(tiled_hlo.tile().dim_tiles(),
-                             [&](const DimTile& dim_tile) {
-                               return dim_tile.size.Evaluate(variable_values);
-                             });
+    const Tile& tile, absl::Span<const int64_t> variable_values) {
+  return llvm::map_to_vector(tile.dim_tiles(), [&](const DimTile& dim_tile) {
+    return dim_tile.size.Evaluate(variable_values);
+  });
 }
 
 // Constructs the values of all tiling space variables for `tiling_space` and
@@ -239,13 +236,22 @@ llvm::SmallVector<int64_t> GetTilingSpaceVariableValues(
 // the future.
 constexpr double kFractionOfRegistersEstimatedForBoundaryAndIotaTiles = 0.4;
 
-// Number of 32-bit registers needed to store 1 element of the tile. 64-bit
-// types use two registers per element. Sub-32-bit types are unpacked to one
-// value per register.
-int64_t NumRegistersPerElement(const TiledHloInstruction& tiled_hlo) {
-  return CeilOfRatio(
-      primitive_util::BitWidth(GetFirstShape(tiled_hlo.hlo()).element_type()),
-      32);
+// Number of 32-bit registers needed to store all tiles of `tiled_hlo`, using
+// `get_padded_tile_size` to compute the padded size of each tile. 64-bit types
+// use two registers per element. Sub-32-bit types are unpacked to one value per
+// register.
+int64_t NumRegisters(
+    const TiledHloInstruction& tiled_hlo,
+    absl::FunctionRef<int64_t(const Tile&)> get_padded_tile_size) {
+  int64_t num_registers = 0;
+  for (int64_t k = 0; k < tiled_hlo.tiles().size(); ++k) {
+    num_registers +=
+        CeilOfRatio(primitive_util::BitWidth(
+                        GetFirstShape(tiled_hlo.hlo(), k).element_type()),
+                    32) *
+        get_padded_tile_size(tiled_hlo.tile(k));
+  }
+  return num_registers;
 }
 
 // Checks if the tile is too large to fit in registers and would result in
@@ -253,7 +259,7 @@ int64_t NumRegistersPerElement(const TiledHloInstruction& tiled_hlo) {
 //
 // Spilling almost always causes significant performance regressions, so this
 // heuristic tries to be safe and increase recall at the cost of precision.
-bool DoesTileFitInRegisters(int64_t tile_size,
+bool DoesTileFitInRegisters(int64_t num_registers,
                             const TiledHloInstruction& tiled_hlo,
                             const HloFusionAdaptor& fusion_adaptor,
                             absl::Span<const TiledHloInstruction* const> roots,
@@ -284,9 +290,8 @@ bool DoesTileFitInRegisters(int64_t tile_size,
   // TODO(b/363194951): Check how many registers we need for scratch memory
   // for indexing computation and expensive instructions like exponential or
   // cosine.
-  return NumRegistersPerElement(tiled_hlo) * tile_size <=
-         fraction_of_registers_available *
-             device_info.registers_per_block_limit();
+  return num_registers <= fraction_of_registers_available *
+                              device_info.registers_per_block_limit();
 }
 
 // How the instructions of a region are executed relative to the root of the
@@ -415,14 +420,12 @@ void ForEachInstructionInTiledHloComputation(
 }
 
 // Checks if all instructions in `tiled_hlo_computation` fit in registers,
-// using `get_padded_tile_size` to compute the padded tile size of each
-// instruction.
+// using `get_padded_tile_size` to compute the padded size of each tile.
 bool AllInstructionsFitInRegisters(
     const HloFusionAdaptor& fusion_adaptor,
     const TiledHloComputation& tiled_hlo_computation,
     const se::DeviceDescription& device_info,
-    absl::FunctionRef<int64_t(const TiledHloInstruction&)>
-        get_padded_tile_size) {
+    absl::FunctionRef<int64_t(const Tile&)> get_padded_tile_size) {
   const auto roots = tiled_hlo_computation.roots();
   bool all_fit = true;
   // We set num_blocks_at_root to zero because symbolic tilings have no static
@@ -435,9 +438,9 @@ bool AllInstructionsFitInRegisters(
         if (!all_fit) {
           return;
         }
-        all_fit &=
-            DoesTileFitInRegisters(get_padded_tile_size(*tiled_hlo), *tiled_hlo,
-                                   fusion_adaptor, roots, device_info);
+        all_fit &= DoesTileFitInRegisters(
+            NumRegisters(*tiled_hlo, get_padded_tile_size), *tiled_hlo,
+            fusion_adaptor, roots, device_info);
       });
   return all_fit;
 }
@@ -525,8 +528,7 @@ int64_t GetLiveTileSizeForNumWarps(const HloFusionAdaptor& fusion_adaptor,
 int64_t EstimateSharedMemoryUsagePerBlockImpl(
     const TiledHloComputation& tiled_hlo_computation,
     const se::DeviceDescription& device_info,
-    absl::FunctionRef<int64_t(const TiledHloInstruction&)>
-        get_padded_tile_size) {
+    absl::FunctionRef<int64_t(const Tile&)> get_padded_tile_size) {
   // For transposes, we consider the largest tile size that needs to be
   // materialized in shared memory.
   int64_t transpose_shmem_per_block = 0;
@@ -545,7 +547,8 @@ int64_t EstimateSharedMemoryUsagePerBlockImpl(
       tiled_hlo_computation, /*num_blocks_at_root=*/0,
       [&](const TiledHloInstruction* instruction,
           const RegionExecutionInfo& /*info_cur_hlo*/, bool /*in_dot_region*/) {
-        const int64_t padded_tile_size = get_padded_tile_size(*instruction);
+        const int64_t padded_tile_size =
+            get_padded_tile_size(instruction->tile());
         largest_live_tile_size =
             std::max(largest_live_tile_size, padded_tile_size);
 
@@ -554,25 +557,30 @@ int64_t EstimateSharedMemoryUsagePerBlockImpl(
         }
 
         const HloInstruction* hlo = instruction->hlo();
-        const int64_t tile_bytes =
-            padded_tile_size * ShapeUtil::ByteSizeOfPrimitiveType(
-                                   GetFirstShape(hlo).element_type());
-
         switch (hlo->opcode()) {
           case HloOpcode::kTranspose: {
             transpose_shmem_per_block =
-                std::max(transpose_shmem_per_block, tile_bytes);
+                std::max(transpose_shmem_per_block,
+                         padded_tile_size * ShapeUtil::ByteSizeOfPrimitiveType(
+                                                hlo->shape().element_type()));
             break;
           }
           case HloOpcode::kReduce: {
             const int64_t operand_tile_size =
-                get_padded_tile_size(*instruction->operand(0));
+                get_padded_tile_size(instruction->operand(0)->tile());
             const int64_t reduced_tile_size =
                 operand_tile_size / std::max<int64_t>(1, padded_tile_size);
-            if (reduced_tile_size > warp_size) {
-              reduce_shmem_bytes_per_warp =
-                  std::max(reduce_shmem_bytes_per_warp, tile_bytes);
+            if (reduced_tile_size <= warp_size) {
+              break;
             }
+            int64_t tile_bytes = 0;
+            for (int64_t k = 0; k < instruction->tiles().size(); ++k) {
+              tile_bytes += get_padded_tile_size(instruction->tile(k)) *
+                            ShapeUtil::ByteSizeOfPrimitiveType(
+                                GetFirstShape(hlo, k).element_type());
+            }
+            reduce_shmem_bytes_per_warp =
+                std::max(reduce_shmem_bytes_per_warp, tile_bytes);
             break;
           }
           default:
@@ -616,8 +624,8 @@ bool DoesTilingFitInRegisters(
       symbolic_tiled_computation.tiling_space(), tile_sizes);
   return AllInstructionsFitInRegisters(
       fusion_adaptor, symbolic_tiled_computation, device_info,
-      [&](const TiledHloInstruction& tiled_hlo) {
-        return GetPaddedTileSize(EvaluateTileSizes(tiled_hlo, variable_values));
+      [&](const Tile& tile) {
+        return GetPaddedTileSize(EvaluateTileSizes(tile, variable_values));
       });
 }
 
@@ -635,9 +643,8 @@ bool DoesTilingFitInSharedMemory(
   llvm::SmallVector<int64_t> variable_values = GetTilingSpaceVariableValues(
       symbolic_tiled_computation.tiling_space(), tile_sizes);
   const int64_t shared_memory_usage = EstimateSharedMemoryUsagePerBlockImpl(
-      symbolic_tiled_computation, device_info,
-      [&](const TiledHloInstruction& tiled_hlo) {
-        return GetPaddedTileSize(EvaluateTileSizes(tiled_hlo, variable_values));
+      symbolic_tiled_computation, device_info, [&](const Tile& tile) {
+        return GetPaddedTileSize(EvaluateTileSizes(tile, variable_values));
       });
 
   // Having at least 2 blocks per SM allows for hiding latency of block-level
@@ -874,16 +881,24 @@ absl::Duration ComputeOutputWriteTime(
     double max_bandwidth_utilization = 1.0) {
   absl::Duration write_time = absl::ZeroDuration();
   for (const TiledHloInstruction* root : roots) {
-    // Take the min, not the product, so a transfer-size cap and poor
-    // coalescing don't penalize the same bytes twice.
-    double utilization =
-        std::min(BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
-                     *root, device_info),
-                 max_bandwidth_utilization);
-    double bytes_per_second = utilization * device_info.memory_bandwidth();
-    int64_t root_bytes =
+    // An output with its own tile is written at its own rate. Output 0 also
+    // accounts for the outputs without a tile, e.g. the carries of a scan.
+    int64_t remaining_bytes =
         GetShapeSizeRecursive(root->hlo()->shape(), shape_size);
-    write_time += absl::Seconds(root_bytes / bytes_per_second);
+    for (int64_t k = static_cast<int64_t>(root->tiles().size()) - 1; k >= 0;
+         --k) {
+      const int64_t output_bytes =
+          k == 0 ? remaining_bytes : shape_size(GetFirstShape(root->hlo(), k));
+      remaining_bytes -= output_bytes;
+      // Take the min, not the product, so a transfer-size cap and poor
+      // coalescing don't penalize the same bytes twice.
+      double utilization =
+          std::min(BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
+                       *root, device_info, k),
+                   max_bandwidth_utilization);
+      double bytes_per_second = utilization * device_info.memory_bandwidth();
+      write_time += absl::Seconds(output_bytes / bytes_per_second);
+    }
   }
   return write_time;
 }
@@ -914,9 +929,9 @@ double ResidentBlocksPerCore(const TiledHloComputation& tiled_hlo_computation,
       tiled_hlo_computation, /*num_blocks_at_root=*/0,
       [&](const TiledHloInstruction* tiled_hlo,
           const RegionExecutionInfo& /*info_cur_hlo*/, bool /*in_dot_region*/) {
-        largest_tile_registers = std::max(
-            largest_tile_registers, NumRegistersPerElement(*tiled_hlo) *
-                                        GetStaticPaddedTileSize(*tiled_hlo));
+        largest_tile_registers =
+            std::max(largest_tile_registers,
+                     NumRegisters(*tiled_hlo, GetStaticPaddedTileSize));
       });
 
   // Reuse the occupancy calculation of the dot cost model. It only depends on
@@ -1334,19 +1349,6 @@ std::vector<int64_t> SelectReductionTileSizes(
   if (reduction_size <= 64 || minor_parallel_elements < 32) {
     return {reduction_size};
   }
-  // Tiled reduction loops accumulate across iterations in the output element
-  // type, which below 32 bits is only exact for min/max. Other reducers produce
-  // wrong results: e.g. a bf16 sum stops growing once the accumulator is much
-  // larger than the partial sum of one iteration.
-  const PrimitiveType type = dim.hlo->shape().element_type();
-  if (primitive_util::IsFloatingPointType(type) &&
-      primitive_util::BitWidth(type) <= 16) {
-    const std::optional<ReductionKind> kind =
-        MatchReductionComputation(dim.hlo->to_apply());
-    if (kind != ReductionKind::MIN && kind != ReductionKind::MAX) {
-      return {reduction_size};
-    }
-  }
   // A loop of 16 to 31 iterations for any dimension size: the tile that has to
   // fit in registers is at least 16 times smaller than the untiled one, so the
   // parallel tile can be that much wider. 16 is an empirical heuristic.
@@ -1364,6 +1366,27 @@ bool ShouldTileReductionDimensions(const HloFusionAdaptor& fusion_adaptor) {
          module->config()
              .debug_options()
              .xla_gpu_experimental_enable_reduction_dimension_tiling();
+}
+
+// Returns power-of-two candidate tile sizes for a single dimension,
+// padded for the Triton emitter.
+absl::StatusOr<std::vector<int64_t>> SelectDimensionTileSizes(
+    const TilingSpace::DimensionInfo& dim, bool tile_reduction_dims) {
+  std::vector<int64_t> sizes;
+  if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+      dim.hlo->opcode() == HloOpcode::kReduce) {
+    sizes = tile_reduction_dims ? SelectReductionTileSizes(dim)
+                                : std::vector<int64_t>{dim.dimension_size};
+  } else if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+             dim.hlo->opcode() == HloOpcode::kScan &&
+             dim.dimension_size <= kMaxRowLocalScanDimSize) {
+    sizes = {dim.dimension_size};
+  } else {
+    ABSL_ASSIGN_OR_RETURN(sizes, GetPowerOf2TileSizesInRange(dim.dimension_size));
+  }
+  // Triton emitter requires powers of two sizes.
+  llvm::SmallVector<int64_t> padded = xla::xtile::GetPaddedTileSizes(sizes);
+  return std::vector<int64_t>(padded.begin(), padded.end());
 }
 
 std::string GetFusionRootName(const HloFusionAdaptor& fusion_adaptor) {
@@ -1477,8 +1500,8 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
   const absl::StatusOr<TiledHloComputation> tiled_computation =
       TiledHloComputation::Tile(fusion_adaptor, std::move(tiling_space));
   if (!tiled_computation.ok()) {
-    // TODO: b/511080616 - GetValidTilings() must return only tilings that can
-    // be tiled and we should treat all errors here as a failure.
+    // TODO: b/511080616 - GetCandidateTilings() must return only tilings that
+    // can be tiled and we should treat all errors here as a failure.
     VLOG(3) << "[" << GetFusionRootName(fusion_adaptor)
             << "] Tiling failed for " << absl::StrJoin(padded_tile_sizes, ",")
             << " with error: " << tiled_computation.status().message();
@@ -1539,6 +1562,22 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
   ABSL_ASSIGN_OR_RETURN(base->tiling_space,
                    TilingSpace::Create(fusion_adaptor, base->context.get()));
 
+  // Tile the fusion symbolically once, to collect constraints.
+  const absl::StatusOr<TiledHloComputation> symbolic_tiled_computation =
+      TiledHloComputation::Tile(fusion_adaptor, base->tiling_space->Clone());
+  if (!symbolic_tiled_computation.ok()) {
+    if (absl::IsInternal(symbolic_tiled_computation.status())) {
+      return symbolic_tiled_computation.status();
+    }
+    VLOG(1) << "[" << GetFusionRootName(fusion_adaptor)
+            << "] Symbolic tiling failed: "
+            << symbolic_tiled_computation.status().message();
+    return TopKTiledRunTimeDataOrError(
+        FusionDecision::Forbid(symbolic_tiled_computation.status().message()));
+  }
+  const TilingSpace& candidate_tiling_space =
+      symbolic_tiled_computation->tiling_space();
+
   // `sequential_tile_sizes` has one entry per sequential dimension, and
   // `SelectReductionTileSizes` only handles reductions over one dimension.
   // TODO(b/534676634): Support multi-dimension reductions.
@@ -1553,42 +1592,19 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
           });
   ABSL_ASSIGN_OR_RETURN(
       auto tilings,
-      base->tiling_space->GetValidTilings(
-          [tile_reduction_dims](const TilingSpace::DimensionInfo& dim)
-              -> absl::StatusOr<std::vector<int64_t>> {
-            if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
-              if (dim.hlo->opcode() == HloOpcode::kReduce) {
-                if (!tile_reduction_dims) {
-                  return std::vector<int64_t>{dim.dimension_size};
-                }
-                return SelectReductionTileSizes(dim);
-              }
-              if (dim.hlo->opcode() == HloOpcode::kScan &&
-                  dim.dimension_size <= kMaxRowLocalScanDimSize) {
-                return std::vector<int64_t>{dim.dimension_size};
-              }
-            }
-            return GetPowerOf2TileSizesInRange(dim.dimension_size);
+      candidate_tiling_space.GetCandidateTilings(
+          [tile_reduction_dims](const TilingSpace::DimensionInfo& dim) {
+            return SelectDimensionTileSizes(dim, tile_reduction_dims);
           }));
   VLOG(1) << absl::StrCat(
       "TryFindTopKBestTilingsForFusionAsync tiling_space evaluating ",
       tilings.size(), " tilings.");
   VLOG(2) << "TilingSpace for " << GetFusionRootName(fusion_adaptor) << ":\n"
-          << *base->tiling_space;
-
-  // Tile the fusion symbolically once, to reject candidates whose tiles do not
-  // fit in registers before tiling them. If symbolic tiling fails, there are no
-  // tiles to check and all candidates are tiled.
-  const absl::StatusOr<TiledHloComputation> symbolic_tiled_computation =
-      TiledHloComputation::Tile(fusion_adaptor, base->tiling_space->Clone());
+          << candidate_tiling_space;
 
   std::vector<tsl::Future<std::optional<TiledRunTimeData>>> candidate_futures;
   candidate_futures.reserve(tilings.size());
-  for (const llvm::SmallVector<int64_t, 4>& tiling : tilings) {
-    // Assign padded tile size as Triton emitter will require that.
-    llvm::SmallVector<int64_t, 4> padded_tile_sizes =
-        xla::xtile::GetPaddedTileSizes(tiling);
-
+  for (llvm::SmallVector<int64_t, 4>& padded_tile_sizes : tilings) {
     // Early pruning invalid candidates as an optimization.
     if (Decision decision = VerifySubsetOfTritonConstraints(
             padded_tile_sizes, *base->tiling_space, device_info);
@@ -1600,8 +1616,7 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
       continue;
     }
 
-    if (symbolic_tiled_computation.ok() &&
-        !internal::DoesTilingFitInRegisters(fusion_adaptor,
+    if (!internal::DoesTilingFitInRegisters(fusion_adaptor,
                                             *symbolic_tiled_computation,
                                             padded_tile_sizes, device_info)) {
       VLOG(3) << "[" << GetFusionRootName(fusion_adaptor)
@@ -1610,8 +1625,7 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
       continue;
     }
 
-    if (symbolic_tiled_computation.ok() &&
-        !internal::DoesTilingFitInSharedMemory(
+    if (!internal::DoesTilingFitInSharedMemory(
             *symbolic_tiled_computation, padded_tile_sizes, device_info)) {
       VLOG(3) << "Pre-filtering candidate exceeding shared memory limit: "
               << absl::StrJoin(padded_tile_sizes, ",");
@@ -1650,7 +1664,7 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
 }  // namespace
 
 int64_t GpuPerformanceModelWithIndexingAnalysis::FlopsPerElement(
-    const HloInstruction* instr) {
+    const HloInstruction* instr) const {
   // Instruction that are only used for indexing are not counted for FLOPs.
   switch (instr->opcode()) {
     case HloOpcode::kBitcast:
@@ -1664,6 +1678,8 @@ int64_t GpuPerformanceModelWithIndexingAnalysis::FlopsPerElement(
     case HloOpcode::kIota:
     case HloOpcode::kPad:
     case HloOpcode::kParameter:
+    case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
     case HloOpcode::kTuple:
@@ -1723,10 +1739,17 @@ int64_t GpuPerformanceModelWithIndexingAnalysis::FlopsPerElement(
     return (padded_reduction_factor - 1) * flops_per_reduce_computation;
   }
 
-  // Encountered unexpected instruction, call into `GpuHloCostAnalysis`.
-  CHECK_OK(cost_analysis_.RevisitInstruction(instr));
+  // Encountered unexpected instruction, call into a local `GpuHloCostAnalysis`
+  // so concurrent `PriorityFusion` threads do not race on `cost_analysis_`.
+  GpuHloCostAnalysis cost_analysis(
+      GpuHloCostAnalysis::Options{shape_size_,
+                                  /*per_second_rates=*/{},
+                                  /*min_latencies_seconds=*/{},
+                                  /*count_multiple_input_accesses=*/true},
+      *hlo_op_profile_, device_info_->threads_per_warp());
+  CHECK_OK(cost_analysis.RevisitInstruction(instr));
 
-  return cost_analysis_.flop_count(*instr) /
+  return cost_analysis.flop_count(*instr) /
          ShapeUtil::ElementsInRecursive(instr->shape());
 }
 

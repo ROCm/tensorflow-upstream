@@ -9,7 +9,6 @@ load(
     "@xla//xla/tsl/platform/default:cuda_build_defs.bzl",
     "if_cuda_is_configured",
 )
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 load(
     "//tensorflow:tensorflow.bzl",
     "VERSION",
@@ -95,6 +94,7 @@ py_library(
     name = "python",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__pkg__",
         "//tensorflow/compiler/aot/tests:__pkg__",  # TODO(b/34059704): remove when fixed
@@ -120,6 +120,7 @@ py_library(
 py_library(
     name = "keras_lib",
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__pkg__",
         "//tensorflow:internal",
@@ -142,6 +143,7 @@ py_library(
     name = "no_contrib",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__pkg__",
         "//tensorflow/python/keras:__subpackages__",
@@ -344,6 +346,7 @@ py_library(
 py_library(
     name = "core",
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__pkg__",
     ],
@@ -358,6 +361,7 @@ py_library(
     name = "modules_with_exports",
     srcs = ["modules_with_exports.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow:__pkg__",
         "//tensorflow/python/tools/api/generator:__pkg__",
@@ -610,6 +614,7 @@ cc_header_only_library(
 py_library(
     name = "extra_py_tests_deps",
     strict_deps = True,
+    type_checking = False,
     # extra_py_tests_deps is public to allow the use of tf_py_test or
     # cuda_py_test build rules for out-of-tree custom ops.
     # extra_py_tests_deps should NOT be used as dependency directly
@@ -630,6 +635,7 @@ py_library(
 py_library(
     name = "distributed_framework_test_lib",
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/framework:test_lib"],
 )
 
@@ -640,6 +646,7 @@ py_library(
     name = "global_test_configuration",
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     deps =
         tf_enable_mlir_bridge(),
 )
@@ -684,6 +691,7 @@ py_library(
         "//conditions:default": ["pywrap_dlopen_global_flags.py"],
     }),
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":pywrap_tensorflow_internal",
@@ -1119,6 +1127,7 @@ py_library(
     name = "pywrap_mlir",
     srcs = ["pywrap_mlir.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_mlir",
@@ -1166,6 +1175,7 @@ py_library(
     name = "pywrap_sanitizers",
     srcs = ["pywrap_sanitizers.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_sanitizers",
@@ -1238,6 +1248,7 @@ py_library(
     name = "pywrap_tfe",
     srcs = ["pywrap_tfe.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_tfe",
@@ -1330,6 +1341,7 @@ py_library(
     testonly = True,
     srcs = ["pywrap_tfe_monitoring_reader.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":_pywrap_tfe_monitoring_reader",
@@ -1459,6 +1471,7 @@ py_library(
     srcs = ["tf2.py"],
     lazy_imports = True,
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/platform:_pywrap_tf2",
         "//tensorflow/python/util:tf_export",
@@ -1478,6 +1491,7 @@ py_library(
 # py_library(
 #     name = "jax2tf_support",
 #     strict_deps = True,
+#     type_checking = False,
 #     visibility = ["//third_party/py/jax/experimental/jax2tf:__subpackages__"],
 #     deps = [
 #         "//tensorflow/python/dlpack",
@@ -1487,9 +1501,10 @@ py_library(
 # )
 # copybara:uncomment_end
 
-pytype_strict_library(
+py_library(
     name = "proto_exports",
     srcs = ["proto_exports.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/util:tf_export",

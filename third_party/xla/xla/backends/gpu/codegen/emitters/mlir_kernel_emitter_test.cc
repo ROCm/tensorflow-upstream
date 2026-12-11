@@ -44,17 +44,22 @@ limitations under the License.
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/emitters/concatenate.h"
 #include "xla/backends/gpu/codegen/emitters/loop.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
@@ -71,16 +76,14 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/ir_emitter_context.h"
-#include "xla/service/gpu/launch_dimensions.h"
-#include "xla/service/gpu/mlir_context_pool.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/logical_buffer.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -212,9 +215,10 @@ TEST_F(MlirKernelFusionTest, CreateLLVMModule) {
                    R"(
     // CHECK: define void @fusion(ptr noalias %[[IN:.*]], ptr noalias %[[OUT:.*]])
     // CHECK:   %[[TID:.*]] = call i32 TIDX()
-    // CHECK:   %[[IN_PTR:.*]] = getelementptr inbounds [100 x float], ptr %[[IN]], i32 0, i32 %[[TID]]
+    // CHECK:   %[[TID_EXT:.*]] = sext i32 %[[TID]] to i64
+    // CHECK:   %[[IN_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[IN]], i64 %[[TID_EXT]]
     // CHECK:   %[[VAL:.*]] = load float, ptr %[[IN_PTR]], align 4
-    // CHECK:   %[[OUT_PTR:.*]] = getelementptr inbounds [100 x float], ptr %[[OUT]], i32 0, i32 %[[TID]]
+    // CHECK:   %[[OUT_PTR:.*]] = getelementptr inbounds [4 x i8], ptr %[[OUT]], i64 %{{.*}}
     // CHECK:   store float %[[VAL]], ptr %[[OUT_PTR]], align 4
     // CHECK:   ret void
   )",
@@ -675,6 +679,13 @@ class CountingKernelCompiler : public KernelCompiler {
     return absl::UnimplementedError("CompileTritonToLlvm");
   }
 
+  Future<TensorIrKernel> CompileTensorIrFusion(const HloFusionInstruction&,
+                                               const TensorIrFusionConfig&,
+                                               const emitters::KernelArguments&,
+                                               BorrowedMlirContext) override {
+    return absl::UnimplementedError("CompileTensorIrFusion");
+  }
+
   Future<std::vector<uint8_t>> CompileToTargetBinary(MlirKernelDefinition,
                                                      absl::string_view,
                                                      BorrowedMlirContext,
@@ -713,7 +724,7 @@ absl::StatusOr<int> CountCompiledKernelsOnMI300(HloModule& module) {
   std::unique_ptr<mlir::MLIRContext> mlir_context = CreateMlirContext();
   MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
   CountingKernelCompiler kernel_compiler;
-  IrEmitterContext ir_emitter_context(
+  ThunkEmitterContext thunk_emitter_context(
       &module, assignment.get(), /*execution_stream_assignment=*/nullptr,
       /*platform_name=*/"ROCM", gpu_topology, mlir_context.get(),
       llvm::Triple("amdgcn-amd-amdhsa"), /*data_layout=*/"", &kernel_compiler,
@@ -723,7 +734,7 @@ absl::StatusOr<int> CountCompiledKernelsOnMI300(HloModule& module) {
        module.entry_computation()->instructions()) {
     if (const auto* fusion = DynCast<HloFusionInstruction>(instruction)) {
       ABSL_RETURN_IF_ERROR(
-          emitter.Emit(ir_emitter_context, *fusion).Await().status());
+          emitter.Emit(thunk_emitter_context, *fusion).Await().status());
     }
   }
   return kernel_compiler.num_compiled_kernels();

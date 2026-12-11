@@ -47,6 +47,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/cost_model/combined_gpu_performance_model.h"
 #include "xla/backends/gpu/cost_model/fusion_analysis_cache.h"
@@ -78,7 +79,6 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_graph_dumper.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -517,7 +517,8 @@ class PriorityFusionQueue {
     // Revisit costs of all updated fusion ops. Unmodified operands in
     // `to_update_priority_` only had their consumers updated; their own HLO
     // costs and standalone runtime estimates have not changed.
-    for (HloInstruction* instruction : tsl::SortedRange(updated_fusions_)) {
+    for (HloInstruction* instruction :
+         tsl::SortedRange(updated_fusions_, HloPtrComparator{})) {
       ABSL_RETURN_IF_ERROR(cost_analysis_->RevisitInstruction(instruction));
       ABSL_RETURN_IF_ERROR(UpdatePerformanceModelCache(instruction));
     }
@@ -880,7 +881,7 @@ class PriorityFusionQueue {
         return CodegenDecision::Forbid(
             "Concatenate operand is not aligned for tiling in PriorityFusion.");
       }
-      return IsTritonSupportedInstruction(
+      return IsTritonSupportedInstructionForFusion(
           instr, device_info_->gpu_compute_capability());
     };
 
@@ -1545,7 +1546,7 @@ class PriorityFusionQueue {
 // Return true, if instr is a small constant.
 //
 // There is not single definition for what is a small constant in XLA.
-// IrEmitterContext::emit_constant treats as small only constants of 1 element.
+// ThunkEmitter::EmitConstant treats as small only constants of 1 element.
 // HloPrintOptions::print_large_constants is effective for constants larger
 // than 10 elements.
 //

@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
+#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -114,15 +115,15 @@ bool IsReadCoalescedHeuristic(HloFusionAnalysis::EmitterFusionKind fusion_kind,
 
 double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
     const TiledHloInstruction& hbm_access_instr,
-    const se::DeviceDescription& device_info) {
-  const HloInstruction* hlo = hbm_access_instr.hlo();
-  const Shape& shape = hlo->shape();
+    const se::DeviceDescription& device_info, int64_t output_index) {
+  const Tile& tile = hbm_access_instr.tile(output_index);
+  const Shape& shape = GetFirstShape(hbm_access_instr.hlo(), output_index);
 
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-      hbm_access_instr.tile(0).GetStaticTileSizes();
+      tile.GetStaticTileSizes();
   CHECK_OK(tile_sizes);
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_strides =
-      hbm_access_instr.tile(0).GetStaticTileStrides();
+      tile.GetStaticTileStrides();
   CHECK_OK(tile_strides);
 
   // Compute the number of elements in the contiguous part of the tile.
@@ -151,7 +152,7 @@ double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
   // Compute the size of the contiguous part of the tile in bytes.
   int64_t contiguous_bytes_accessed =
       contiguous_elements *
-      ShapeUtil::ByteSizeOfPrimitiveType(hlo->shape().element_type());
+      ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
 
   // Memory accesses are fully coalesced if the memory access uses exactly a
   // multiple of the DRAM->L2 cache line size contiguously.
