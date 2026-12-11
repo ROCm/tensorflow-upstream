@@ -1,0 +1,359 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Daily sync of tensorflow/tensorflow upstream into ROCm's develop-upstream
+# branch. First draft of the algorithm - mirrors the manual process already
+# visible in develop-upstream-sync-* branch history (create a dated branch,
+# `git merge upstream/master`, resolve conflicts, fix whatever CI turns up),
+# automated end to end:
+#
+#   1. create-sync-branch: branch develop-upstream-sync-YYYYMMDD off
+#      develop-upstream, merge tensorflow/tensorflow's master into it (Claude
+#      resolves conflicts if there are any), push.
+#   2. create-pr: open a PR from that branch into develop-upstream.
+#   3. monitor-and-fix: watch the PR's checks; whenever they go red, ask
+#      Claude to find and fix the root cause, push the fix (which re-triggers
+#      checks), and watch again - up to a bounded number of iterations.
+#
+# Pushes and the PR are made with a GitHub App installation token, not the
+# default GITHUB_TOKEN: runs/PRs created by GITHUB_TOKEN don't trigger other
+# workflows (see sync_upstream.yml in ROCm/xla for the same requirement), and
+# rocm-ci.yml's own `pull_request` trigger on develop-upstream is exactly
+# what's supposed to run the checks this workflow then monitors.
+name: Daily Upstream Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "tensorflow/tensorflow ref to merge"
+        required: false
+        default: "master"
+        type: string
+  schedule:
+    # 05:17 UTC daily - off the hour on purpose, see rocm-ci-weekly.yml's
+    # own cron comment for why (avoids the GitHub-wide :00 stampede).
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO_URL: https://github.com/tensorflow/tensorflow.git
+  BASE_BRANCH: develop-upstream
+  MAX_FIX_ITERATIONS: 8
+
+concurrency:
+  group: daily-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  create-sync-branch:
+    name: Create sync branch and merge upstream
+    runs-on: linux-tensorflow-cpu
+    permissions:
+      contents: write
+    outputs:
+      branch: ${{ steps.vars.outputs.branch }}
+      had_conflicts: ${{ steps.merge.outputs.had_conflicts }}
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout develop-upstream
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "rocm-tf-ci[bot]"
+          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      - name: Compute sync branch name and create it
+        id: vars
+        run: |
+          set -euo pipefail
+          # Random suffix, not something derived from the commit/date: two
+          # runs on the same day (e.g. a manual workflow_dispatch re-run)
+          # must never collide, even against an unmoved develop-upstream.
+          HASH="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          BRANCH="develop-upstream-sync-$(date -u +%Y%m%d)-$HASH"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            echo "::error::Branch $BRANCH already exists on origin - extremely unlikely random collision, just retry." >&2
+            exit 1
+          fi
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          git checkout -b "$BRANCH"
+
+      - name: Merge tensorflow/tensorflow upstream
+        id: merge
+        run: |
+          set -euo pipefail
+          git remote add tf-upstream "${{ env.UPSTREAM_REPO_URL }}"
+          git fetch tf-upstream "${{ inputs.upstream_ref || 'master' }}"
+          if git merge --no-edit "tf-upstream/${{ inputs.upstream_ref || 'master' }}"; then
+            echo "had_conflicts=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "had_conflicts=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only runs when the merge actually left conflict markers behind.
+      # Scoped to resolving the conflict, not fixing CI - that's
+      # monitor-and-fix's job, once a PR and real check failures exist.
+      - name: Resolve merge conflicts with Claude
+        if: steps.merge.outputs.had_conflicts == 'true'
+        timeout-minutes: 60
+        uses: anthropics/claude-code-action@v1
+        env:
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "Claude-Sonnet-4.6"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+          # Default token, not the GitHub App token used to push/open the PR
+          # elsewhere in this workflow - same split xla's claude_issue_triage.yml
+          # uses: the agent's own in-session GITHUB_TOKEN never needs to be the
+          # elevated one, only the deterministic push/PR-create steps do (those
+          # are what actually need to trigger other workflows).
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          anthropic_api_key: "sk-ant-dummy-gateway-key"
+          allowed_bots: "github-actions[bot]"
+          show_full_output: true
+          prompt: |
+            Merging tensorflow/tensorflow's ${{ inputs.upstream_ref || 'master' }}
+            into ${{ steps.vars.outputs.branch }} (a daily sync branch off
+            ROCm's develop-upstream) left unresolved merge conflicts in the
+            working tree - `git status` shows them.
+
+            Resolve every conflict: read each conflicted file, understand both
+            sides ("ours" is ROCm's downstream changes already on
+            develop-upstream, "theirs" is upstream tensorflow/tensorflow's new
+            commits), and edit the file to a correct merged result. Prefer
+            keeping ROCm-specific code/build changes alongside upstream's new
+            code rather than silently dropping either side - never resolve a
+            conflict by blindly picking one side without checking whether the
+            other side's change still matters.
+
+            Once every conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`) is
+            gone, `git add` the resolved files. Do not commit or push -
+            the workflow does that next.
+          claude_args: |
+            --allowedTools "Bash(git *),Bash(find *),Bash(grep *),Read,Grep,Glob,Write,Edit"
+            --max-turns 60
+          settings: |
+            {
+              "hasCompletedOnboarding": true
+            }
+
+      - name: Verify conflicts are gone and commit the merge
+        if: steps.merge.outputs.had_conflicts == 'true'
+        run: |
+          set -euo pipefail
+          if git grep -I -l '^<<<<<<< ' -- . ; then
+            echo "::error::Unresolved merge conflict markers remain after Claude's pass" >&2
+            exit 1
+          fi
+          git add -A
+          git commit -m "Merge tensorflow/tensorflow@${{ inputs.upstream_ref || 'master' }} into ${{ steps.vars.outputs.branch }}"
+
+      - name: Push synced branch
+        run: git push origin "${{ steps.vars.outputs.branch }}"
+
+  create-pr:
+    name: Open sync PR
+    needs: create-sync-branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Open pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
+        run: |
+          set -euo pipefail
+          PR_URL=$(gh pr create \
+            --repo "${{ github.repository }}" \
+            --base "${{ env.BASE_BRANCH }}" \
+            --head "$BRANCH" \
+            --title "Daily sync: merge tensorflow/tensorflow into ${{ env.BASE_BRANCH }} ($(date -u +%Y-%m-%d))" \
+            --body "Automated daily sync of tensorflow/tensorflow's \`${{ inputs.upstream_ref || 'master' }}\` into \`${{ env.BASE_BRANCH }}\`.$( [ '${{ needs.create-sync-branch.outputs.had_conflicts }}' = 'true' ] && echo ' Merge conflicts were resolved automatically - please double check the merge commit.' )" \
+            2>&1) || {
+              echo "::error::gh pr create failed: $PR_URL" >&2
+              exit 1
+            }
+          echo "pr_number=${PR_URL##*/}" >> "$GITHUB_OUTPUT"
+
+  monitor-and-fix:
+    name: Monitor PR checks and fix failures
+    needs: [create-sync-branch, create-pr]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          # contents only: this job's app token is used solely to push fix
+          # commits (via the checkout step's persisted credentials) so they
+          # re-trigger PR checks - every gh call below (checks, comments) uses
+          # the default GITHUB_TOKEN instead, same split as the conflict-
+          # resolution step above.
+          permission-contents: write
+
+      - name: Checkout sync branch
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ needs.create-sync-branch.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "rocm-tf-ci[bot]"
+          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      # The actual loop: wait for checks, and whenever they're red, ask
+      # Claude to fix the root cause and push, which re-triggers checks for
+      # the next pass. Runs the CLI directly (not claude-code-action) so the
+      # polling/fix cycle can be a real bash loop instead of unrolled steps.
+      - name: Wait for checks, fixing failures in a loop
+        id: loop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
+          BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
+          MAX_ITERATIONS: ${{ env.MAX_FIX_ITERATIONS }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_API_KEY: "sk-ant-dummy-gateway-key"
+          ANTHROPIC_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "Claude-Sonnet-4.6"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+        run: |
+          set -euo pipefail
+
+          for i in $(seq 1 "$MAX_ITERATIONS"); do
+            echo "::group::Iteration $i/$MAX_ITERATIONS - waiting for PR #$PR_NUMBER checks"
+            if gh pr checks "$PR_NUMBER" --repo "${{ github.repository }}" --watch; then
+              echo "::endgroup::"
+              echo "All checks are green."
+              echo "result=success" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::endgroup::"
+
+            echo "::group::Iteration $i/$MAX_ITERATIONS - asking Claude to fix the failure"
+            PROMPT="$(cat <<EOF
+          PR #$PR_NUMBER (branch $BRANCH, base ${{ env.BASE_BRANCH }}) is the
+          daily sync of tensorflow/tensorflow into ROCm's
+          ${{ env.BASE_BRANCH }}. One or more of its CI checks are currently
+          failing (fix iteration $i of $MAX_ITERATIONS).
+
+          Investigate with \`gh pr checks $PR_NUMBER\`, \`gh run view\`, and
+          \`gh run view --log-failed\` for the failing run(s), find the root
+          cause, and fix it in this checked-out working tree. Prefer a
+          minimal, targeted fix over disabling or skipping the failing test,
+          unless that is clearly the right call (e.g. the test is
+          upstream-only and legitimately does not apply under ROCm).
+
+          When done, stage and commit your fix with git yourself - do not
+          push, the workflow pushes for you. If after investigating you
+          conclude there is nothing more you can safely fix automatically,
+          make no commit and explain why instead.
+          EOF
+          )"
+
+            claude -p "$PROMPT" \
+              --allowedTools "Bash(gh pr checks *),Bash(gh run view *),Bash(gh api *),Bash(git *),Bash(bazel *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+              --max-turns 80
+            echo "::endgroup::"
+
+            if git diff --cached --quiet && git diff --quiet; then
+              echo "::error::Claude made no changes - stopping for a human to look at PR #$PR_NUMBER." >&2
+              echo "result=stuck" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            git add -A
+            git commit -m "Fix CI failure (automated, iteration $i)"
+            git push origin "$BRANCH"
+          done
+
+          echo "::error::Exhausted $MAX_ITERATIONS fix iterations without green checks on PR #$PR_NUMBER." >&2
+          echo "result=exhausted" >> "$GITHUB_OUTPUT"
+          exit 1
+
+      - name: Comment on PR with outcome
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
+        run: |
+          if [ "${{ steps.loop.outputs.result }}" = "success" ]; then
+            BODY="✅ All checks are green after automated sync and fix-up."
+          else
+            BODY="⚠️ Automated fix-up could not get this PR to green (result: \`${{ steps.loop.outputs.result || 'unknown' }}\`) - needs a human look."
+          fi
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body "$BODY"
