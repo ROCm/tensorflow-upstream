@@ -15,7 +15,6 @@
 #include "xla/python/ifrt_proxy/client/client.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -435,6 +434,9 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::ReshardArrays(
         "ReshardArrays requires arrays and specs to have same size, but got ",
         arrays.size(), " vs ", specs.size()));
   }
+  for (const auto& spec : specs) {
+    ABSL_RETURN_IF_ERROR(rpc_helper_->CheckBytesDTypeVersion(spec.dtype));
+  }
 
   auto req = std::make_unique<ReshardArraysRequest>();
   ABSL_ASSIGN_OR_RETURN(*req->mutable_array_handles(),
@@ -563,6 +565,7 @@ Client::GetDefaultPjRtLayout(xla::ifrt::DType dtype,
                              xla::ifrt::MemoryKind memory_kind) const {
   tsl::profiler::TraceMe traceme_ifrt_entrypoint(
       "IfrtProxyEntrypointGetDefaultLayout");
+  ABSL_RETURN_IF_ERROR(rpc_helper_->CheckBytesDTypeVersion(dtype));
   auto req = std::make_unique<GetDefaultLayoutRequest>();
 
   LayoutKey key{/*dtype=*/dtype,

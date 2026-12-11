@@ -1592,7 +1592,7 @@ diff --git b/python/test/BUILD b/python/test/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/test/BUILD
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,386 @@
 +load("//third_party/py/pytest:pytest_defs.bzl", "pytest_multi_tests", "pytest_test")
 +
 +package(
@@ -1661,8 +1661,6 @@ new file mode 100644
 +    "unit/runtime/test_specialize.py",
 +    "unit/test_filecheck.py",
 +    "unit/tools/test_linear_layout.py",
-+    "unit/tools/test_slice_kernel.py",
-+    "unit/tools/test_stable_toposort.py",
 +    # go/keep-sorted end
 +]
 +
@@ -1986,7 +1984,7 @@ diff --git b/python/tutorials/BUILD b/python/tutorials/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/tutorials/BUILD
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,204 @@
 +load("@rules_python//python:defs.bzl", "py_library")
 +load("@rules_python//python:defs.bzl", "py_test")
 +
@@ -2022,6 +2020,7 @@ new file mode 100644
 +        "10-block-scaled-matmul.py",
 +    ],
 +    strict_deps = False,
++    type_checking = False,
 +    visibility = ["//third_party/py/triton:__subpackages__"],
 +    deps = [
 +        "//third_party/py/pytest",
@@ -2037,6 +2036,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2049,6 +2049,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2061,6 +2062,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2073,6 +2075,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2083,9 +2086,9 @@ new file mode 100644
 +    name = "05-layer-norm",
 +    srcs = ["05-layer-norm.py"],
 +    strict_deps = False,
-+    # Test is 2% flaky b/497760029
-+    tags = _requires_gpu_sm90 + ["notap"],
++    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2099,6 +2102,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/pytest",
 +        "//third_party/py/torch:pytorch",
@@ -2116,6 +2120,7 @@ new file mode 100644
 +        "notap",
 +    ],
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2128,6 +2133,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2141,6 +2147,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2154,6 +2161,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm100,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2167,6 +2175,7 @@ new file mode 100644
 +    strict_deps = False,
 +    tags = _requires_gpu_sm90,
 +    target_compatible_with = _requires_config_cuda,
++    type_checking = False,
 +    deps = [
 +        "//third_party/py/torch:pytorch",
 +        "//third_party/py/triton",
@@ -2185,7 +2194,7 @@ diff --git b/test/BUILD b/test/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/test/BUILD
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,112 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +
 +# copybara:uncomment_begin
@@ -2215,7 +2224,6 @@ new file mode 100644
 +#     exclude = [
 +#         "Conversion/amd/dedup-by-constancy.mlir",  # AMD-specific, broken
 +#         "Conversion/amd/wmma-v2-shortcut.mlir",  # AMD-specific, broken on it's first integeration.
-+#         "TritonGPU/optimize_epilogue.mlir",  # TODO: b/346283526 - AMD-specific, triggering UBSAN
 +#     ],
 +#     size_override = {
 +#         # Runs two full consan pipelines over ~80 split-input cases; under ASAN this
@@ -2304,7 +2312,7 @@ diff --git b/third_party/amd/BUILD b/third_party/amd/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/amd/BUILD
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,403 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 +
@@ -2448,8 +2456,10 @@ new file mode 100644
 +        ":triton_amdgpu_ops_inc_gen",
 +        ":triton_amdgpu_types_inc_gen",
 +        "@llvm-project//llvm:Support",
++        "@llvm-project//llvm:TargetParser",
 +        "@llvm-project//mlir:IR",
 +        "@llvm-project//mlir:LLVMDialect",
++        "@llvm-project//mlir:ROCDLDialect",
 +        "@llvm-project//mlir:SCFDialect",
 +        "@llvm-project//mlir:Support",
 +        "@llvm-project//mlir:TensorDialect",
@@ -3904,7 +3914,7 @@ diff --git b/unittest/BUILD b/unittest/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/unittest/BUILD
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,142 @@
 +load("@rules_cc//cc:cc_test.bzl", "cc_test")
 +load("//tools/build_defs/build_test:build_test.bzl", "build_test")
 +
@@ -3922,9 +3932,14 @@ new file mode 100644
 +cc_test(
 +    name = "AnalysisTest",
 +    srcs = glob(["Analysis/*.cpp"]),
++    copts = select({
++        "@triton//:compiler_is_msvc": [],
++        "//conditions:default": ["-Wno-ctad-maybe-unsupported"],
++    }),
 +    deps = [
 +        "@com_google_googletest//:gtest_main",
 +        "@llvm-project//llvm:Support",
++        "@llvm-project//mlir:Analysis",
 +        "@llvm-project//mlir:IR",
 +        "@llvm-project//mlir:Parser",
 +        "@triton//:TritonDialects",
