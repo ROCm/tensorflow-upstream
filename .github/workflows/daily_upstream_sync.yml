@@ -464,7 +464,12 @@ jobs:
       debug_pr_number: ${{ needs.check-and-create-debug-branch.outputs.debug_pr_number }}
       debug_branch: ${{ needs.check-and-create-debug-branch.outputs.debug_branch }}
       base_sync_branch: ${{ needs.create-sync-branch.outputs.branch }}
-      max_iterations: ${{ fromJSON(env.MAX_FIX_ITERATIONS) }}
+      # Literal, not `env.MAX_FIX_ITERATIONS` (kept in sync with that env
+      # var by hand): the top-level `env` context isn't available inside a
+      # reusable-workflow call's `with:` block - GitHub Actions rejects it
+      # with "Unrecognized named-value: 'env'" at evaluation time, since
+      # `with:` is resolved before any job/step environment exists.
+      max_iterations: 8
       # human_instructions/already_handled_marker left at their empty
       # defaults: this is the automatic path, and report-outcome below
       # (not triage_debug_pr.yml) is what comments on a PR - the sync PR,
