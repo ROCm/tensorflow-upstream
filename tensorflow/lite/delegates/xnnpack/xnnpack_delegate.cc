@@ -86,6 +86,7 @@ const float kConstantClampData = 0.f;
 
 constexpr char kOdmlSDPA[] = "odml.scaled_dot_product_attention";
 constexpr char kOdmlRmsNorm[] = "odml.rms_norm";
+constexpr char kOdmlSwiglu[] = "odml.swiglu";
 
 // Use this to create a maybe unique_ptr that owns its data.
 auto kOwned = [](auto* v) { delete v; };
@@ -130,25 +131,108 @@ void CopyTensorDataInt32OrInt64(int64_t* dst, const TfLiteTensor& tensor,
   }
 }
 
-bool CheckFp16Scale(TfLiteContext* context, const TfLiteTensor& tensor, int t,
+// Populates `out` from legacy `kTfLiteBlockwiseQuantization` or symmetric
+// last-dim `kTfLiteBlockwiseQuantizationV2` (`block_shape == [1, ..., 1, B]`).
+bool GetBlockwiseQuantization(const TfLiteTensor& tensor,
+                              TfLiteBlockwiseQuantization* out) {
+  if (tensor.quantization.params == nullptr) return false;
+  if (tensor.quantization.type == kTfLiteBlockwiseQuantization) {
+    *out = *static_cast<const TfLiteBlockwiseQuantization*>(
+        tensor.quantization.params);
+    return true;
+  }
+  if (tensor.quantization.type != kTfLiteBlockwiseQuantizationV2) return false;
+  const auto* v2 = static_cast<const TfLiteBlockwiseQuantizationV2*>(
+      tensor.quantization.params);
+  if (v2->zero_point != kTfLiteOptionalTensor) return false;
+  int32_t blocksize = v2->blocksize;
+  if (v2->block_shape != nullptr && v2->block_shape->size > 0) {
+    const int rank = v2->block_shape->size;
+    if (rank < 2 || (tensor.dims != nullptr && tensor.dims->size != rank)) {
+      return false;
+    }
+    for (int d = 0; d < rank - 1; ++d) {
+      if (v2->block_shape->data[d] != 1) return false;
+    }
+    blocksize = v2->block_shape->data[rank - 1];
+  }
+  *out = {v2->scale, v2->zero_point, blocksize, v2->quantized_dimension};
+  return true;
+}
+
+bool CheckFp16Scale(TfLiteContext* logging_context, const TfLiteTensor* tensors,
+                    size_t tensors_size, const TfLiteTensor& tensor, int t,
                     const TfLiteBlockwiseQuantization* quantization_params) {
-  const TfLiteTensor& scale = context->tensors[quantization_params->scale];
-  int num_scales = NumElements(&scale);
+  if (quantization_params == nullptr || quantization_params->scale < 0 ||
+      static_cast<size_t>(quantization_params->scale) >= tensors_size) {
+    return false;
+  }
+  const TfLiteTensor& scale = tensors[quantization_params->scale];
+  if (scale.type != kTfLiteFloat16 || scale.allocation_type != kTfLiteMmapRo ||
+      scale.dims == nullptr || scale.data.raw_const == nullptr) {
+    return false;
+  }
+  const int64_t num_scales = NumElements(&scale);
+  if (num_scales <= 0 ||
+      scale.bytes < static_cast<size_t>(num_scales) * sizeof(uint16_t)) {
+    return false;
+  }
   std::vector<float> dequantized_scale(num_scales);
-  DequantizeFloat16(reinterpret_cast<uint16_t*>(scale.data.data),
+  DequantizeFloat16(reinterpret_cast<const uint16_t*>(scale.data.raw_const),
                     dequantized_scale.data(), num_scales);
-  for (int i = 0; i < num_scales; i++) {
+  for (int64_t i = 0; i < num_scales; i++) {
     // Allow 0.0 for all-zero/near-zero blocks; non-zero FP16 subnormals are
     // normal in FP32, while negative/Inf/NaN remain rejected.
     const float s = dequantized_scale[i];
     if (s < 0.0f || (s != 0.0f && !std::isnormal(s))) {
-      TF_LITE_KERNEL_LOG(context,
-                         "unsupported scale value (%f) in channel %d for "
-                         "%s tensor %d in XNNPACK delegate",
-                         dequantized_scale[i], i,
-                         TfLiteTypeGetName(tensor.type), t);
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "unsupported scale value (%f) in channel %" PRId64
+          " for %s tensor %d in XNNPACK delegate",
+          dequantized_scale[i], i, TfLiteTypeGetName(tensor.type), t);
       return false;
     }
+  }
+  return true;
+}
+
+bool ValidateBlockwiseQuantization(TfLiteContext* logging_context,
+                                   const TfLiteTensor* tensors,
+                                   size_t tensors_size,
+                                   const TfLiteTensor& tensor, int t,
+                                   int expected_quantized_dimension,
+                                   TfLiteBlockwiseQuantization* out) {
+  if (tensor.type != kTfLiteInt4 || !GetBlockwiseQuantization(tensor, out) ||
+      out->quantized_dimension != expected_quantized_dimension ||
+      out->blocksize <= 0 || out->blocksize % 32 != 0) {
+    return false;
+  }
+  if (tensor.dims == nullptr || tensor.dims->size != 2) {
+    return false;
+  }
+  const int32_t output_channels = tensor.dims->data[0];
+  const int32_t input_channels = tensor.dims->data[1];
+  if (output_channels <= 0 || input_channels <= 0 ||
+      input_channels % out->blocksize != 0) {
+    return false;
+  }
+  if (!CheckFp16Scale(logging_context, tensors, tensors_size, tensor, t, out)) {
+    return false;
+  }
+  const TfLiteTensor& scale = tensors[out->scale];
+  const int32_t blocks_per_row = input_channels / out->blocksize;
+  const int64_t expected_num_scales =
+      static_cast<int64_t>(output_channels) * blocks_per_row;
+  if (tensor.quantization.type == kTfLiteBlockwiseQuantizationV2) {
+    if (scale.dims->size != 2 || scale.dims->data[0] != output_channels ||
+        scale.dims->data[1] != blocks_per_row) {
+      return false;
+    }
+  } else if (NumElements(&scale) != expected_num_scales ||
+             (scale.dims->size == 2 &&
+              (scale.dims->data[0] != output_channels ||
+               scale.dims->data[1] != blocks_per_row))) {
+    return false;
   }
   return true;
 }
@@ -157,37 +241,37 @@ bool CheckAffineQuantization(
     TfLiteContext* context, const TfLiteTensor& tensor, int t,
     const TfLiteAffineQuantization& quantization_params) {
   if (quantization_params.scale == nullptr) {
-    TF_LITE_KERNEL_LOG(context,
-                       "missing scale quantization parameters for %s "
-                       "tensor %d in XNNPACK delegate",
-                       TfLiteTypeGetName(tensor.type), t);
+    TF_LITE_MAYBE_KERNEL_LOG(context,
+                             "missing scale quantization parameters for %s "
+                             "tensor %d in XNNPACK delegate",
+                             TfLiteTypeGetName(tensor.type), t);
     return false;
   }
   if (quantization_params.zero_point == nullptr) {
-    TF_LITE_KERNEL_LOG(context,
-                       "missing zero point quantization parameters for "
-                       "%s tensor %d in XNNPACK delegate",
-                       TfLiteTypeGetName(tensor.type), t);
+    TF_LITE_MAYBE_KERNEL_LOG(context,
+                             "missing zero point quantization parameters for "
+                             "%s tensor %d in XNNPACK delegate",
+                             TfLiteTypeGetName(tensor.type), t);
     return false;
   }
   if (quantization_params.scale->size != quantization_params.zero_point->size &&
       quantization_params.zero_point->size != 1) {
-    TF_LITE_KERNEL_LOG(context,
-                       "mismatching number of scale (%d) and zero "
-                       "point (%d) quantization parameters for %s "
-                       "tensor %d in XNNPACK delegate",
-                       quantization_params.scale->size,
-                       quantization_params.zero_point->size,
-                       TfLiteTypeGetName(tensor.type), t);
+    TF_LITE_MAYBE_KERNEL_LOG(context,
+                             "mismatching number of scale (%d) and zero "
+                             "point (%d) quantization parameters for %s "
+                             "tensor %d in XNNPACK delegate",
+                             quantization_params.scale->size,
+                             quantization_params.zero_point->size,
+                             TfLiteTypeGetName(tensor.type), t);
     return false;
   }
   for (int i = 0; i < quantization_params.scale->size; i++) {
     const float scale = quantization_params.scale->data[i];
     if (!std::isnormal(scale) || scale <= 0.0f) {
-      TF_LITE_KERNEL_LOG(context,
-                         "unsupported scale value (%f) in channel %d for "
-                         "%s tensor %d in XNNPACK delegate",
-                         scale, i, TfLiteTypeGetName(tensor.type), t);
+      TF_LITE_MAYBE_KERNEL_LOG(context,
+                               "unsupported scale value (%f) in channel %d for "
+                               "%s tensor %d in XNNPACK delegate",
+                               scale, i, TfLiteTypeGetName(tensor.type), t);
       return false;
     }
   }
@@ -200,10 +284,10 @@ bool CheckZeroPointForPerTensorQuantization(
   // The single zero point must be within the provided min-max range.
   const int zero_point = quantization_zero_point.data[0];
   if (zero_point < min_value || zero_point > max_value) {
-    TF_LITE_KERNEL_LOG(context,
-                       "unsupported zero-point value (%d) for %s tensor "
-                       "%d in XNNPACK delegate",
-                       zero_point, TfLiteTypeGetName(tensor.type), t);
+    TF_LITE_MAYBE_KERNEL_LOG(context,
+                             "unsupported zero-point value (%d) for %s tensor "
+                             "%d in XNNPACK delegate",
+                             zero_point, TfLiteTypeGetName(tensor.type), t);
     return false;
   }
   return true;
@@ -227,10 +311,11 @@ bool CheckZeroPointForPerChannelQuantization(
   for (int c = 0; c < quantization_zero_point.size; c++) {
     const int zero_point = quantization_zero_point.data[c];
     if (zero_point != 0 && (tensor.type != kTfLiteInt4 || zero_point != 8)) {
-      TF_LITE_KERNEL_LOG(context,
-                         "unsupported zero-point value (%d) in channel %d of "
-                         "%s tensor %d in XNNPACK delegate",
-                         zero_point, c, TfLiteTypeGetName(tensor.type), t);
+      TF_LITE_MAYBE_KERNEL_LOG(
+          context,
+          "unsupported zero-point value (%d) in channel %d of "
+          "%s tensor %d in XNNPACK delegate",
+          zero_point, c, TfLiteTypeGetName(tensor.type), t);
       return false;
     }
   }
@@ -246,27 +331,27 @@ xnn_datatype GetXNNPackDatatype(TfLiteContext* context,
       return xnn_datatype_fp16;
     case kTfLiteUInt8: {
       if (tensor.quantization.type != kTfLiteAffineQuantization) {
-        TF_LITE_KERNEL_LOG(context,
-                           "unsupported quantization type %d for UINT8 "
-                           "tensor %d in XNNPACK delegate",
-                           tensor.quantization.type, t);
+        TF_LITE_MAYBE_KERNEL_LOG(context,
+                                 "unsupported quantization type %d for UINT8 "
+                                 "tensor %d in XNNPACK delegate",
+                                 tensor.quantization.type, t);
         return xnn_datatype_invalid;
       }
       const auto quantization_params =
           static_cast<const TfLiteAffineQuantization*>(
               tensor.quantization.params);
       if (quantization_params == nullptr) {
-        TF_LITE_KERNEL_LOG(context,
-                           "missing quantization parameters for affine "
-                           "quantized tensor %d in XNNPACK delegate",
-                           t);
+        TF_LITE_MAYBE_KERNEL_LOG(context,
+                                 "missing quantization parameters for affine "
+                                 "quantized tensor %d in XNNPACK delegate",
+                                 t);
         return xnn_datatype_invalid;
       }
       if (!CheckAffineQuantization(context, tensor, t, *quantization_params)) {
         return xnn_datatype_invalid;
       }
       if (quantization_params->scale->size != 1) {
-        TF_LITE_KERNEL_LOG(
+        TF_LITE_MAYBE_KERNEL_LOG(
             context,
             "unsupported number (%d) of scale quantization parameters for "
             "UINT8 tensor %d in XNNPACK delegate",
@@ -291,10 +376,11 @@ xnn_datatype GetXNNPackDatatype(TfLiteContext* context,
               static_cast<const TfLiteAffineQuantization*>(
                   tensor.quantization.params);
           if (quantization_params == nullptr) {
-            TF_LITE_KERNEL_LOG(context,
-                               "missing quantization parameters for affine "
-                               "quantized tensor %d in XNNPACK delegate",
-                               t);
+            TF_LITE_MAYBE_KERNEL_LOG(
+                context,
+                "missing quantization parameters for affine "
+                "quantized tensor %d in XNNPACK delegate",
+                t);
             return xnn_datatype_invalid;
           }
           if (!CheckAffineQuantization(context, tensor, t,
@@ -325,7 +411,7 @@ xnn_datatype GetXNNPackDatatype(TfLiteContext* context,
                 }
                 return xnn_datatype_qint2;
               default:
-                TF_LITE_KERNEL_LOG(
+                TF_LITE_MAYBE_KERNEL_LOG(
                     context,
                     "unsupported tensor type %d for tensorwise "
                     "quantization of tensor %d in XNNPACK delegate",
@@ -343,7 +429,7 @@ xnn_datatype GetXNNPackDatatype(TfLiteContext* context,
               return xnn_datatype_invalid;
             }
           } else {
-            TF_LITE_KERNEL_LOG(
+            TF_LITE_MAYBE_KERNEL_LOG(
                 context,
                 "mismatching number of quantization parameters %d and outer "
                 "dimension %d for INT8 tensor %d in XNNPACK delegate",
@@ -362,71 +448,57 @@ xnn_datatype GetXNNPackDatatype(TfLiteContext* context,
               TFL_UNREACHABLE();
           }
         }
-        case kTfLiteBlockwiseQuantization: {
-          if (tensor.type != kTfLiteInt4) {
-            TF_LITE_KERNEL_LOG(context,
-                               "unsupported tensor type %d for blockwise "
-                               "quantized tensor %d in XNNPACK delegate",
-                               tensor.type, t);
-            return xnn_datatype_invalid;
-          }
-          const auto quantization_params =
-              reinterpret_cast<const TfLiteBlockwiseQuantization*>(
-                  tensor.quantization.params);
-          if (!CheckFp16Scale(context, tensor, t, quantization_params)) {
-            return xnn_datatype_invalid;
-          }
-          int64_t num_scales =
-              NumElements(&context->tensors[quantization_params->scale]);
-          int64_t num_filter_elements = NumElements(&tensor);
-          if (num_filter_elements / num_scales !=
-              quantization_params->blocksize) {
-            TF_LITE_KERNEL_LOG(
+        case kTfLiteBlockwiseQuantization:
+        case kTfLiteBlockwiseQuantizationV2: {
+          TfLiteBlockwiseQuantization quantization_params;
+          if (context == nullptr ||
+              !ValidateBlockwiseQuantization(
+                  context, context->tensors, context->tensors_size, tensor, t,
+                  /*expected_quantized_dimension=*/0, &quantization_params)) {
+            TF_LITE_MAYBE_KERNEL_LOG(
                 context,
-                "Unsupported combination of filter elements %" PRId64
-                " number of scales %" PRId64 " and blocksize %" PRId32
-                " for %s tensor %d in XNNPACK delegate",
-                num_filter_elements, num_scales, quantization_params->blocksize,
-                tensor.name, t);
+                "unsupported blockwise quantization parameters "
+                "for %s tensor %d in XNNPACK delegate",
+                TfLiteTypeGetName(tensor.type), t);
             return xnn_datatype_invalid;
           }
           return xnn_datatype_qbint4;
         }
         default:
-          TF_LITE_KERNEL_LOG(context,
-                             "unsupported quantization type %d for %s "
-                             "tensor %d in XNNPACK delegate",
-                             tensor.quantization.type,
-                             TfLiteTypeGetName(tensor.type), t);
+          TF_LITE_MAYBE_KERNEL_LOG(context,
+                                   "unsupported quantization type %d for %s "
+                                   "tensor %d in XNNPACK delegate",
+                                   tensor.quantization.type,
+                                   TfLiteTypeGetName(tensor.type), t);
           return xnn_datatype_invalid;
       }
     }
     case kTfLiteInt32: {
       if (tensor.quantization.type != kTfLiteAffineQuantization) {
-        TF_LITE_KERNEL_LOG(context,
-                           "unsupported quantization type %d for INT32 "
-                           "tensor %d in XNNPACK delegate",
-                           tensor.quantization.type, t);
+        TF_LITE_MAYBE_KERNEL_LOG(context,
+                                 "unsupported quantization type %d for INT32 "
+                                 "tensor %d in XNNPACK delegate",
+                                 tensor.quantization.type, t);
         return xnn_datatype_invalid;
       }
       const auto quantization_params =
           static_cast<const TfLiteAffineQuantization*>(
               tensor.quantization.params);
       if (quantization_params == nullptr) {
-        TF_LITE_KERNEL_LOG(context,
-                           "missing quantization parameters for affine "
-                           "quantized tensor %d in XNNPACK delegate",
-                           t);
+        TF_LITE_MAYBE_KERNEL_LOG(context,
+                                 "missing quantization parameters for affine "
+                                 "quantized tensor %d in XNNPACK delegate",
+                                 t);
         return xnn_datatype_invalid;
       }
       if (!CheckAffineQuantization(context, tensor, t, *quantization_params)) {
         return xnn_datatype_invalid;
       }
       if (quantization_params->quantized_dimension != 0) {
-        TF_LITE_KERNEL_LOG(context,
-                           "unsupported quantized dimension %d for INT32 "
-                           "tensor %d in XNNPACK delegate",
-                           quantization_params->quantized_dimension, t);
+        TF_LITE_MAYBE_KERNEL_LOG(context,
+                                 "unsupported quantized dimension %d for INT32 "
+                                 "tensor %d in XNNPACK delegate",
+                                 quantization_params->quantized_dimension, t);
         return xnn_datatype_invalid;
       }
       // Note, for INT32 tensors, the zero-point values for per-tensor
@@ -444,7 +516,7 @@ xnn_datatype GetXNNPackDatatype(TfLiteContext* context,
         // Per-channel quantization
         return xnn_datatype_qcint32;
       } else {
-        TF_LITE_KERNEL_LOG(
+        TF_LITE_MAYBE_KERNEL_LOG(
             context,
             "mismatching number of quantization parameters %d and outer "
             "dimension %d for INT32 tensor %d in XNNPACK delegate",
@@ -607,16 +679,17 @@ TfLiteStatus DefineXNNPACKValue(TfLiteContext* context, xnn_subgraph_t subgraph,
           dims.data(), data, external_id, flags, xnnpack_id);
       break;
     case xnn_datatype_qbint4: {
-      const auto* quantization_params =
-          reinterpret_cast<const TfLiteBlockwiseQuantization*>(
-              tensor.quantization.params);
+      TfLiteBlockwiseQuantization quantization_params;
+      if (!GetBlockwiseQuantization(tensor, &quantization_params)) {
+        return kTfLiteError;
+      }
       const TfLiteTensor& scale_tensor =
-          context->tensors[quantization_params->scale];
+          context->tensors[quantization_params.scale];
       status = xnn_define_blockwise_quantized_tensor_value_v2(
           subgraph, datatype, 0,
           reinterpret_cast<const uint16_t*>(scale_tensor.data.data),
-          dims.size(), quantization_params->quantized_dimension,
-          quantization_params->blocksize, dims.data(), data, external_id, flags,
+          dims.size(), quantization_params.quantized_dimension,
+          quantization_params.blocksize, dims.data(), data, external_id, flags,
           xnn_datatype_fp16, xnnpack_id);
       break;
     }
@@ -2607,6 +2680,8 @@ class Subgraph {
 
   static TfLiteStatus CheckTensorFilterType(const Delegate& delegate,
                                             TfLiteContext* context,
+                                            const TfLiteTensor* tensors,
+                                            size_t tensors_size,
                                             const TfLiteTensor& tensor,
                                             int expected_quantized_dimension,
                                             int tensor_index, int node_index) {
@@ -2660,24 +2735,17 @@ class Subgraph {
               }
               break;
             }
-            case kTfLiteBlockwiseQuantization: {
-              const TfLiteBlockwiseQuantization* quantization_params =
-                  reinterpret_cast<const TfLiteBlockwiseQuantization*>(
-                      tensor.quantization.params);
-              if (quantization_params->scale == kTfLiteOptionalTensor) {
+            case kTfLiteBlockwiseQuantization:
+            case kTfLiteBlockwiseQuantizationV2: {
+              TfLiteBlockwiseQuantization quantization_params;
+              if (!ValidateBlockwiseQuantization(
+                      context, tensors, tensors_size, tensor, tensor_index,
+                      expected_quantized_dimension, &quantization_params)) {
                 TF_LITE_MAYBE_KERNEL_LOG(
                     context,
-                    "missing scale quantization parameters in "
+                    "unsupported blockwise quantization parameters in "
                     "tensor #%d in node #%d",
                     tensor_index, node_index);
-                return kTfLiteError;
-              }
-              if (quantization_params->blocksize % 32 != 0) {
-                TF_LITE_MAYBE_KERNEL_LOG(
-                    context,
-                    "Blocksize %" PRId32
-                    " must be multiple of 32 in tensor #%d in node #%d",
-                    quantization_params->blocksize, tensor_index, node_index);
                 return kTfLiteError;
               }
               break;
@@ -3222,6 +3290,7 @@ class Subgraph {
 #endif
     switch (registration->builtin_code) {
       case kTfLiteBuiltinAbs:
+      case kTfLiteBuiltinCast:
       case kTfLiteBuiltinCeil:
       case kTfLiteBuiltinCos:
       case kTfLiteBuiltinDequantize:
@@ -3246,7 +3315,8 @@ class Subgraph {
       case kTfLiteBuiltinTanh:
         return VisitUnaryNode(subgraph, delegate, logging_context, node_index,
                               node, (BuiltinOperator)registration->builtin_code,
-                              context->tensors, input_output_tensors);
+                              context->tensors, quasi_static_tensors,
+                              input_output_tensors);
 
       case kTfLiteBuiltinAdd:
       case kTfLiteBuiltinDiv:
@@ -3322,10 +3392,10 @@ class Subgraph {
         const TfLiteFullyConnectedParams* fc_params =
             static_cast<const TfLiteFullyConnectedParams*>(node->builtin_data);
 
-        return VisitFullyConnectedNode(subgraph, delegate, logging_context,
-                                       node_index, node, context->tensors,
-                                       fc_params, quasi_static_tensors,
-                                       input_output_tensors, enable_fp16);
+        return VisitFullyConnectedNode(
+            subgraph, delegate, logging_context, node_index, node,
+            context->tensors, context->tensors_size, fc_params,
+            quasi_static_tensors, input_output_tensors, enable_fp16);
       }
       case kTfLiteBuiltinMaxPool2d: {
         const TfLitePoolParams* pool_params =
@@ -3451,6 +3521,12 @@ class Subgraph {
               input_output_tensors);
         } else if (strcmp(composite_params->name, kOdmlRmsNorm) == 0) {
           return VisitRmsNormCompositeNode(
+              subgraph, logging_context, node_index, node, context->tensors,
+              context->tensors_size, composite_params->attributes,
+              composite_params->attributes_size, input_output_tensors,
+              enable_fp16);
+        } else if (strcmp(composite_params->name, kOdmlSwiglu) == 0) {
+          return VisitSwigluCompositeNode(
               subgraph, logging_context, node_index, node, context->tensors,
               context->tensors_size, composite_params->attributes,
               composite_params->attributes_size, input_output_tensors,
@@ -3627,6 +3703,9 @@ class Subgraph {
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
       const TfLiteTensor* tensors, const TfLiteBatchMatMulParams* params,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
+    TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(
+        logging_context, node, 2, 1, BuiltinOperator_BATCH_MATMUL, node_index));
+
     // Check the input tensor types.
     const TfLiteTensor& input_a = tensors[node->inputs->data[0]];
     TF_LITE_ENSURE_STATUS(CheckTensorFloatOrQUInt8Type(
@@ -3647,26 +3726,31 @@ class Subgraph {
     const bool dynamically_quantized =
         (input_a.type == kTfLiteFloat32 && input_b.type == kTfLiteInt8);
 
-    if (input_b.type == kTfLiteInt8 && !dynamically_quantized) {
-      // We don't support non-zero zero points for the RHS of statically
-      // quantized BMM.
-      TfLiteAffineQuantization* quant_params_b =
-          reinterpret_cast<TfLiteAffineQuantization*>(
+    if (input_b.type == kTfLiteInt8) {
+      // We don't support non-zero zero points for the RHS of quantized BMM
+      // (either statically or dynamically quantized).
+      bool has_nonzero_zero_point = input_b.params.zero_point != 0;
+      const TfLiteAffineQuantization* quant_params_b =
+          reinterpret_cast<const TfLiteAffineQuantization*>(
               input_b.quantization.params);
-      if (quant_params_b) {
-        const int num_quant_params = quant_params_b->scale->size;
-        const int zero_point_b = num_quant_params > 1
-                                     ? quant_params_b->zero_point->data[0]
-                                     : input_b.params.zero_point;
-        if (zero_point_b != 0) {
-          TF_LITE_MAYBE_KERNEL_LOG(
-              logging_context,
-              "failed to delegate %s node #%d. non-zero zero point %d of "
-              "input 1 (%d) is not supported.",
-              EnumNameBuiltinOperator(BuiltinOperator_BATCH_MATMUL), node_index,
-              zero_point_b, node->inputs->data[1]);
-          return kTfLiteError;
+      if (!has_nonzero_zero_point && quant_params_b != nullptr &&
+          quant_params_b->zero_point != nullptr) {
+        const TfLiteIntArray* zero_points = quant_params_b->zero_point;
+        for (int i = 0; i < zero_points->size; ++i) {
+          if (zero_points->data[i] != 0) {
+            has_nonzero_zero_point = true;
+            break;
+          }
         }
+      }
+      if (has_nonzero_zero_point) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "failed to delegate %s node #%d. non-zero zero point of "
+            "input 1 (%d) is not supported.",
+            EnumNameBuiltinOperator(BuiltinOperator_BATCH_MATMUL), node_index,
+            node->inputs->data[1]);
+        return kTfLiteError;
       }
     }
 
@@ -3675,8 +3759,33 @@ class Subgraph {
     TF_LITE_ENSURE_STATUS(
         CheckTensorFloatOrQUInt8Type(delegate, logging_context, output_tensor,
                                      node->outputs->data[0], node_index));
+    const xnn_datatype output_datatype = GetXNNPackDatatype(
+        logging_context, output_tensor, node->outputs->data[0]);
 
-    if ((input_a_datatype != input_b_datatype) && !dynamically_quantized) {
+    if (input_a_datatype == xnn_datatype_invalid ||
+        input_b_datatype == xnn_datatype_invalid ||
+        output_datatype == xnn_datatype_invalid ||
+        input_a_datatype == xnn_datatype_quint8 ||
+        input_b_datatype == xnn_datatype_quint8 ||
+        output_datatype == xnn_datatype_quint8) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "unsupported tensor datatype in BATCH_MATMUL operator #%d",
+          node_index);
+      return kTfLiteError;
+    }
+
+    if (dynamically_quantized) {
+      if (output_datatype != xnn_datatype_fp32 ||
+          (input_b_datatype != xnn_datatype_qint8 &&
+           input_b_datatype != xnn_datatype_qcint8)) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "unsupported mixed types in BATCH_MATMUL operator #%d", node_index);
+        return kTfLiteError;
+      }
+    } else if (input_a_datatype != input_b_datatype ||
+               output_datatype != input_a_datatype) {
       TF_LITE_MAYBE_KERNEL_LOG(
           logging_context,
           "unsupported mixed types in BATCH_MATMUL operator #%d", node_index);
@@ -4638,12 +4747,20 @@ class Subgraph {
       xnn_subgraph_t subgraph, const Delegate& delegate,
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
       tflite::BuiltinOperator op_type, const TfLiteTensor* tensors,
+      const std::unordered_set<int>& quasi_static_tensors,
       const std::unordered_map<int, uint32_t>& input_output_tensors) {
     // Get the input and output tensors.
     TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(logging_context, node, 1, 1,
                                                    op_type, node_index));
     const int input_id = node->inputs->data[0];
     const int output_id = node->outputs->data[0];
+    if (input_id < 0 || output_id < 0) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "invalid tensor index (input=%d, output=%d) in %s node #%d", input_id,
+          output_id, EnumNameBuiltinOperator(op_type), node_index);
+      return kTfLiteError;
+    }
     const TfLiteTensor& input_tensor = tensors[input_id];
     const TfLiteTensor& output_tensor = tensors[output_id];
 
@@ -4676,6 +4793,31 @@ class Subgraph {
         TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
             logging_context, output_tensor, output_id, node_index));
         break;
+      case BuiltinOperator_CAST: {
+        // Reject constant inputs to preserve TFLite constant caching and avoid
+        // PACK_TO_FP16 mismatches under FORCE_FP16.
+        if (input_tensor.allocation_type == kTfLiteMmapRo ||
+            input_tensor.allocation_type == kTfLitePersistentRo ||
+            quasi_static_tensors.count(input_id) != 0) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "constant input tensor %d is not delegated in CAST node #%d",
+              input_id, node_index);
+          return kTfLiteError;
+        }
+        // Only delegate dynamic FP16/FP32 float casts: XNNPACK float->int
+        // rounds while TFLite truncates, and XNNPACK qint8/quint8 convert
+        // applies scale/zero_point while TFLite CAST does not.
+        TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
+            logging_context, input_tensor, input_id, node_index));
+        TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
+            logging_context, output_tensor, output_id, node_index));
+        TF_LITE_ENSURE_STATUS(
+            CheckTensorShape(logging_context, output_tensor, /*min_num_dims=*/0,
+                             /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, output_id,
+                             op_type, node_index));
+        break;
+      }
       case BuiltinOperator_DEQUANTIZE:
         TF_LITE_ENSURE_STATUS(CheckTensorQInt8OrQUInt8Type(
             delegate, logging_context, input_tensor, input_id, node_index));
@@ -4809,6 +4951,7 @@ class Subgraph {
         case BuiltinOperator_COS:
           unary_op_type = xnn_unary_cosine;
           break;
+        case BuiltinOperator_CAST:
         case BuiltinOperator_DEQUANTIZE:
         case BuiltinOperator_QUANTIZE:
           unary_op_type = xnn_unary_convert;
@@ -4982,7 +5125,8 @@ class Subgraph {
   static TfLiteStatus VisitFullyConnectedNode(
       xnn_subgraph_t subgraph, const Delegate& delegate,
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
-      TfLiteTensor* tensors, const TfLiteFullyConnectedParams* fc_params,
+      TfLiteTensor* tensors, size_t tensors_size,
+      const TfLiteFullyConnectedParams* fc_params,
       const std::unordered_set<int>& quasi_static_tensors,
       const std::unordered_map<int, uint32_t>& input_output_tensors,
       bool enable_fp16) {
@@ -5019,7 +5163,7 @@ class Subgraph {
     if (!(delegate.support_dynamic_fully_connected_operator() &&
           filter_tensor.type == kTfLiteFloat32)) {
       TF_LITE_ENSURE_STATUS(CheckTensorFilterType(
-          delegate, logging_context, filter_tensor,
+          delegate, logging_context, tensors, tensors_size, filter_tensor,
           /*expected_quantized_dimension=*/0, filter_tensor_id, node_index));
       if (quasi_static_tensors.count(filter_tensor_id) == 0) {
         TF_LITE_ENSURE_STATUS(CheckTensorStaticAllocation(
@@ -5086,6 +5230,17 @@ class Subgraph {
       TF_LITE_MAYBE_KERNEL_LOG(
           logging_context,
           "unsupported mixed types in FULLY_CONNECTED operator #%d",
+          node_index);
+      return kTfLiteError;
+    }
+
+    if (!dynamically_quantized &&
+        (filter_tensor.quantization.type == kTfLiteBlockwiseQuantization ||
+         filter_tensor.quantization.type == kTfLiteBlockwiseQuantizationV2)) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "blockwise quantized weights are only supported for dynamically "
+          "quantized FULLY_CONNECTED operator #%d",
           node_index);
       return kTfLiteError;
     }
@@ -5230,16 +5385,18 @@ class Subgraph {
             break;
           }
           case xnn_datatype_qbint4: {
-            const auto* quantization_params =
-                reinterpret_cast<const TfLiteBlockwiseQuantization*>(
-                    tensors[filter_tensor_id].quantization.params);
+            TfLiteBlockwiseQuantization quantization_params;
+            if (!GetBlockwiseQuantization(tensors[filter_tensor_id],
+                                          &quantization_params)) {
+              return kTfLiteError;
+            }
             const TfLiteTensor& scale_tensor =
-                tensors[quantization_params->scale];
+                tensors[quantization_params.scale];
             status = xnn_define_blockwise_quantized_tensor_value_v2(
                 subgraph, filter_datatype, 0,
                 reinterpret_cast<const uint16_t*>(scale_tensor.data.data),
-                filter_dims.size(), quantization_params->quantized_dimension,
-                quantization_params->blocksize, filter_dims.data(),
+                filter_dims.size(), quantization_params.quantized_dimension,
+                quantization_params.blocksize, filter_dims.data(),
                 GetTensorData<int8_t>(&filter_tensor), XNN_INVALID_VALUE_ID,
                 /*flags=*/0, xnn_datatype_fp16, &kernel_id);
             break;
@@ -6781,6 +6938,294 @@ class Subgraph {
     return kTfLiteOk;
   }
 
+  // Lowers `odml.swiglu` STABLEHLO_COMPOSITE into XNNPACK subgraph ops:
+  //   1. Split (1-input form `[..., 2*N]` only):
+  //        `gate, up = xnn_define_even_split(x, split_dim=-1)`
+  //      (2-input form uses `gate = input[0]`, `up = input[1]` directly.)
+  //   2. Gate activation (selected by `activation` attribute):
+  //      - `"silu"` (default):
+  //          `sig = xnn_unary_sigmoid(gate)`
+  //          `act_gate = xnn_binary_multiply(gate, sig)`
+  //      - `"gelu_tanh"` / `"gelu_pytorch_tanh"`:
+  //          `act_gate = xnn_unary_approxgelu(gate)`
+  //      - `"gelu"`:
+  //          `act_gate = xnn_unary_gelu(gate)`
+  //   3. Gated product:
+  //        `output = xnn_binary_multiply(act_gate, up)`
+  static TfLiteStatus VisitSwigluCompositeNode(
+      xnn_subgraph_t subgraph, TfLiteContext* logging_context, int node_index,
+      TfLiteNode* node, const TfLiteTensor* tensors, size_t tensors_size,
+      const uint8_t* buffer, const size_t buffer_size,
+      const std::unordered_map<int, uint32_t>& input_output_tensors,
+      bool enable_fp16) {
+    TF_LITE_ENSURE_STATUS(CheckNumInputsAndOutputs(
+        logging_context, node, 1, 2, 1, BuiltinOperator_STABLEHLO_COMPOSITE,
+        node_index));
+
+    const int input0_id = node->inputs->data[0];
+    const int output_id = node->outputs->data[0];
+    if (input0_id < 0 || static_cast<size_t>(input0_id) >= tensors_size ||
+        output_id < 0 || static_cast<size_t>(output_id) >= tensors_size) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context, "invalid tensor index in odml.swiglu operator #%d",
+          node_index);
+      return kTfLiteError;
+    }
+    const TfLiteTensor& input0_tensor = tensors[input0_id];
+    const TfLiteTensor& output_tensor = tensors[output_id];
+
+    TF_LITE_ENSURE_STATUS(CheckTensorFloatType(logging_context, input0_tensor,
+                                               input0_id, node_index));
+    if (input0_tensor.dims == nullptr || output_tensor.dims == nullptr) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context, "missing tensor shape in odml.swiglu operator #%d",
+          node_index);
+      return kTfLiteError;
+    }
+    TF_LITE_ENSURE_STATUS(
+        CheckTensorShape(logging_context, input0_tensor, /*min_num_dims=*/1,
+                         /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, input0_id,
+                         BuiltinOperator_STABLEHLO_COMPOSITE, node_index));
+    TF_LITE_ENSURE_STATUS(CheckTensorFloatType(logging_context, output_tensor,
+                                               output_id, node_index));
+    TF_LITE_ENSURE_STATUS(
+        CheckTensorShape(logging_context, output_tensor, /*min_num_dims=*/1,
+                         /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, output_id,
+                         BuiltinOperator_STABLEHLO_COMPOSITE, node_index));
+    if (input0_tensor.type != output_tensor.type) {
+      TF_LITE_MAYBE_KERNEL_LOG(
+          logging_context,
+          "unsupported mixed types in odml.swiglu operator #%d", node_index);
+      return kTfLiteError;
+    }
+
+    const bool has_second_input =
+        node->inputs->size >= 2 &&
+        node->inputs->data[1] != kTfLiteOptionalTensor;
+    if (has_second_input) {
+      const int input1_id = node->inputs->data[1];
+      if (input1_id < 0 || static_cast<size_t>(input1_id) >= tensors_size) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "invalid second input tensor index (%d) in odml.swiglu operator "
+            "#%d",
+            input1_id, node_index);
+        return kTfLiteError;
+      }
+      const TfLiteTensor& input1_tensor = tensors[input1_id];
+      TF_LITE_ENSURE_STATUS(CheckTensorFloatType(logging_context, input1_tensor,
+                                                 input1_id, node_index));
+      if (input1_tensor.dims == nullptr) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "missing second input shape in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      TF_LITE_ENSURE_STATUS(
+          CheckTensorShape(logging_context, input1_tensor, /*min_num_dims=*/1,
+                           /*max_num_dims=*/XNN_MAX_TENSOR_DIMS, input1_id,
+                           BuiltinOperator_STABLEHLO_COMPOSITE, node_index));
+      if (input1_tensor.type != input0_tensor.type) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "unsupported mixed second input type in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      if (!HaveSameShapes(&input0_tensor, &output_tensor) ||
+          !HaveSameShapes(&input1_tensor, &output_tensor)) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "mismatching input and output shapes in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+    } else {
+      const int rank = NumDimensions(&input0_tensor);
+      if (rank != NumDimensions(&output_tensor)) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "mismatching input and output ranks in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      for (int i = 0; i < rank - 1; ++i) {
+        if (SizeOfDimension(&input0_tensor, i) !=
+            SizeOfDimension(&output_tensor, i)) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "mismatching leading dimensions in odml.swiglu operator #%d",
+              node_index);
+          return kTfLiteError;
+        }
+      }
+      const int in_last = SizeOfDimension(&input0_tensor, rank - 1);
+      const int out_last = SizeOfDimension(&output_tensor, rank - 1);
+      if (out_last <= 0 || in_last % 2 != 0 || in_last / 2 != out_last) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "unsupported split dimensions (%d -> %d) in odml.swiglu operator "
+            "#%d",
+            in_last, out_last, node_index);
+        return kTfLiteError;
+      }
+    }
+
+    enum class GluActivation { kSilu, kGeluTanh, kGelu };
+    GluActivation activation = GluActivation::kSilu;
+    if (buffer != nullptr && buffer_size > 0) {
+      if (!flexbuffers::VerifyBuffer(buffer, buffer_size)) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context,
+            "malformed attributes flexbuffer in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      const flexbuffers::Reference root =
+          flexbuffers::GetRoot(buffer, buffer_size);
+      if (!root.IsMap()) {
+        TF_LITE_MAYBE_KERNEL_LOG(
+            logging_context, "non-map attributes in odml.swiglu operator #%d",
+            node_index);
+        return kTfLiteError;
+      }
+      const flexbuffers::Map flexbuffer_map = root.AsMap();
+      const flexbuffers::TypedVector keys = flexbuffer_map.Keys();
+      for (size_t i = 0; i < keys.size(); ++i) {
+        const char* key = keys[i].AsKey();
+        if (key == nullptr ||
+            (strcmp(key, "gate_size") != 0 && strcmp(key, "activation") != 0)) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "unsupported attribute \"%s\" in odml.swiglu operator #%d",
+              key != nullptr ? key : "", node_index);
+          return kTfLiteError;
+        }
+      }
+      const flexbuffers::Reference gate_size_ref = flexbuffer_map["gate_size"];
+      if (!gate_size_ref.IsNull()) {
+        if (!gate_size_ref.IsInt()) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "non-integer gate_size attribute in odml.swiglu operator #%d",
+              node_index);
+          return kTfLiteError;
+        }
+        const int64_t gate_size = gate_size_ref.AsInt64();
+        const int out_last =
+            SizeOfDimension(&output_tensor, NumDimensions(&output_tensor) - 1);
+        if (gate_size <= 0 || gate_size != out_last) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "unsupported gate_size attribute (%lld) in odml.swiglu operator "
+              "#%d",
+              static_cast<long long>(gate_size), node_index);
+          return kTfLiteError;
+        }
+      }
+      const flexbuffers::Reference act_ref = flexbuffer_map["activation"];
+      if (!act_ref.IsNull()) {
+        if (!act_ref.IsString()) {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "non-string activation attribute in odml.swiglu operator #%d",
+              node_index);
+          return kTfLiteError;
+        }
+        const std::string act_str = act_ref.AsString().str();
+        if (act_str == "silu") {
+          activation = GluActivation::kSilu;
+        } else if (act_str == "gelu_tanh" || act_str == "gelu_pytorch_tanh") {
+          activation = GluActivation::kGeluTanh;
+        } else if (act_str == "gelu") {
+          activation = GluActivation::kGelu;
+        } else {
+          TF_LITE_MAYBE_KERNEL_LOG(
+              logging_context,
+              "unsupported activation attribute \"%s\" in odml.swiglu operator "
+              "#%d",
+              act_str.c_str(), node_index);
+          return kTfLiteError;
+        }
+      }
+    }
+
+    if (subgraph != nullptr) {
+      const uint32_t xnn_input0_id = input_output_tensors.at(input0_id);
+      const uint32_t xnn_output_id = input_output_tensors.at(output_id);
+      const xnn_datatype datatype =
+          (enable_fp16 || input0_tensor.type == kTfLiteFloat16)
+              ? xnn_datatype_fp16
+              : xnn_datatype_fp32;
+
+      auto define_temp_tensor = [&](uint32_t* id) {
+        return xnn_define_tensor_value(subgraph, datatype, /*num_dims=*/0,
+                                       /*dims=*/nullptr, /*data=*/nullptr,
+                                       XNN_INVALID_VALUE_ID, /*flags=*/0, id);
+      };
+
+      uint32_t gate_id = XNN_INVALID_VALUE_ID;
+      uint32_t up_id = XNN_INVALID_VALUE_ID;
+      if (has_second_input) {
+        gate_id = xnn_input0_id;
+        up_id = input_output_tensors.at(node->inputs->data[1]);
+      } else {
+        TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                          define_temp_tensor(&gate_id));
+        TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                          define_temp_tensor(&up_id));
+        const uint32_t split_outputs[2] = {gate_id, up_id};
+        TF_LITE_ENSURE_EQ(
+            logging_context, xnn_status_success,
+            xnn_define_even_split(subgraph, /*split_dim=*/-1, xnn_input0_id,
+                                  /*num_outputs=*/2, split_outputs,
+                                  /*flags=*/0));
+      }
+
+      uint32_t act_gate_id = XNN_INVALID_VALUE_ID;
+      TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                        define_temp_tensor(&act_gate_id));
+      switch (activation) {
+        case GluActivation::kSilu: {
+          uint32_t sig_id = XNN_INVALID_VALUE_ID;
+          TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
+                            define_temp_tensor(&sig_id));
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_unary(subgraph, xnn_unary_sigmoid, /*params=*/nullptr,
+                               gate_id, sig_id, /*flags=*/0));
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_binary(subgraph, xnn_binary_multiply,
+                                /*params=*/nullptr, gate_id, sig_id,
+                                act_gate_id, /*flags=*/0));
+          break;
+        }
+        case GluActivation::kGeluTanh:
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_unary(subgraph, xnn_unary_approxgelu,
+                               /*params=*/nullptr, gate_id, act_gate_id,
+                               /*flags=*/0));
+          break;
+        case GluActivation::kGelu:
+          TF_LITE_ENSURE_EQ(
+              logging_context, xnn_status_success,
+              xnn_define_unary(subgraph, xnn_unary_gelu, /*params=*/nullptr,
+                               gate_id, act_gate_id, /*flags=*/0));
+          break;
+      }
+
+      TF_LITE_ENSURE_EQ(
+          logging_context, xnn_status_success,
+          xnn_define_binary(subgraph, xnn_binary_multiply, /*params=*/nullptr,
+                            act_gate_id, up_id, xnn_output_id, /*flags=*/0));
+    }
+
+    return kTfLiteOk;
+  }
+
   static TfLiteStatus VisitScaledDotAttentionCompositeNode(
       xnn_subgraph_t subgraph, const Delegate& delegate,
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
@@ -7743,9 +8188,12 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
 
       bool is_supported_int8_tensor = input_tensor.type == kTfLiteInt8;
       if (is_supported_int8_tensor) {
+        // Only affine quantization is unpacked below; other quantization
+        // types (e.g. blockwise) have differently laid out parameters.
         const auto* quant_params = static_cast<const TfLiteAffineQuantization*>(
             input_tensor.quantization.params);
-        if (quant_params == nullptr) {
+        if (input_tensor.quantization.type != kTfLiteAffineQuantization ||
+            quant_params == nullptr) {
           is_supported_int8_tensor = false;
         }
       }
