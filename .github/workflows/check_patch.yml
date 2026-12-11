@@ -1,0 +1,110 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Purely deterministic: checks out a candidate branch and runs one given
+# shell command against it, nothing else. No Claude involvement at all -
+# this is the piece that actually needs the ROCm/GPU runner, so it's the only
+# piece that runs there.
+#
+# Triggered via `workflow_dispatch` (gh workflow run), not `workflow_call`:
+# daily_upstream_sync.yml's triage job calls this from inside its own bash
+# retry loop, and a `workflow_call` reusable workflow can only be invoked as
+# a whole job, never as a step inside another job's loop. `workflow_dispatch`
+# has no such restriction, and - unlike most GITHUB_TOKEN-authored events -
+# is explicitly exempted from the "doesn't trigger new workflow runs" rule,
+# so triage can dispatch this with the plain default token. Triage finds the
+# run it just dispatched via `gh run list --workflow=check_patch.yml
+# --branch <candidate branch>` (each candidate branch is used for exactly
+# one dispatch, so this is unambiguous), polls it to completion, and reads
+# this job's own conclusion plus the uploaded log artifact as the verdict.
+name: Check Candidate Patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Candidate branch to check out - already has the proposed fix committed'
+        required: true
+        type: string
+      test_command:
+        description: 'Shell command that builds/tests only the target(s) the candidate fix touches'
+        required: true
+        type: string
+      runner_label:
+        description: 'Self-hosted ROCm/GPU runner to run the check on'
+        required: false
+        default: 'linux-tensorflow-mi250-4'
+        type: string
+      docker_image:
+        description: 'Build/test container image (must be ROCm-less; ROCm comes from the tarball) - same default rocm-ci-reusable.yml uses'
+        required: false
+        default: 'ghcr.io/rocm/jax-build-ubu24.rocmless@sha256:68854ed30b800d3e8c390f6e651721e2bead58830da1c59e1b828354eb8f077f'
+        type: string
+      rocm_tarball:
+        description: 'theRock distribution tarball URL (ROCM_DISTRO_URL) - same stable default rocm-ci.yml uses'
+        required: false
+        default: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz'
+        type: string
+      rocm_tarball_hash:
+        description: 'sha256 of the tarball (ROCM_DISTRO_HASH) - same default rocm-ci.yml uses'
+        required: false
+        default: '6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Run scoped test [${{ inputs.branch }}]
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 120
+    container:
+      image: ${{ inputs.docker_image }}  # zizmor: ignore[unpinned-images]
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: >-
+        --device /dev/kfd --device /dev/dri --group-add video
+        --cap-add SYS_PTRACE --security-opt seccomp=unconfined
+        --ipc host --network host --shm-size 64G
+    env:
+      ROCM_DISTRO_URL: ${{ inputs.rocm_tarball }}
+      ROCM_DISTRO_HASH: ${{ inputs.rocm_tarball_hash }}
+      # Taken as an env var, not spliced into the script via `${{ }}`
+      # directly - this is attacker/model-authored text, so it must be
+      # handed to the shell to interpret, never to the YAML templating
+      # layer to splice into the script text itself.
+      TEST_COMMAND: ${{ inputs.test_command }}
+    steps:
+      - name: Checkout candidate branch
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+
+      - name: Run scoped test command
+        run: |
+          set -o pipefail
+          echo "$TEST_COMMAND" | tee /tmp/check_patch_command.txt
+          bash -c "$TEST_COMMAND" 2>&1 | tee /tmp/check_patch_log.txt
+
+      - name: Upload result log
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: check-patch-log
+          path: /tmp/check_patch_log.txt
+          retention-days: 1

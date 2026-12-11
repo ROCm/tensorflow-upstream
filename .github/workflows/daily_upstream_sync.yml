@@ -1,0 +1,497 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Daily sync of tensorflow/tensorflow upstream into ROCm's develop-upstream
+# branch. First draft of the algorithm - mirrors the manual process already
+# visible in develop-upstream-sync-* branch history (create a dated branch,
+# `git merge upstream/master`, resolve conflicts, fix whatever CI turns up),
+# automated end to end:
+#
+#   1. create-sync-branch: branch develop-upstream-sync-YYYYMMDD off
+#      develop-upstream, merge tensorflow/tensorflow's master into it. If
+#      that leaves conflicts, Claude resolves them and stages the result,
+#      but nothing is committed until a separate, deterministic validation
+#      gate - same propose/check_patch.yml/decide cycle as triage below,
+#      just targeting the sync branch directly - confirms it actually
+#      builds/tests clean, before the sync PR even exists. This whole gate
+#      runs before anything in step 4 below starts. Also records the
+#      upstream commit just merged, in .github/last_synced_upstream_sha.txt,
+#      so triage-ci-fix can later narrow a regression to the specific
+#      upstream commit that introduced it. Finally, push.
+#   2. create-pr: open a PR from that branch into develop-upstream.
+#   3. check-and-create-debug-branch: watch the sync PR's checks; if red,
+#      branch <sync-branch>_fixes off it and open a debug PR based on it -
+#      all debugging and fixing happens there, never on the sync branch
+#      itself - and link it on the sync PR.
+#   4. triage: Claude investigates the debug PR's failing checks and
+#      proposes a patch + a command scoped to just the target(s) it touches,
+#      but never runs or commits it itself - Claude does not run on the
+#      ROCm/GPU runner at all. Instead triage pushes the patch to a
+#      throwaway candidate branch and dispatches check_patch.yml (a
+#      separate, purely deterministic workflow) to apply it and run that
+#      command for real on linux-tensorflow-mi250-4. Only once that comes
+#      back green does triage merge the candidate into the debug branch
+#      (which re-triggers the debug PR's own full suite as the final
+#      integration check); on red, it feeds the failure back to Claude for
+#      another attempt - up to a bounded number of iterations, or until
+#      Claude itself judges the issue unclear and gives up early.
+#
+# Pushes and PRs are made with a GitHub App installation token, not the
+# default GITHUB_TOKEN: runs/PRs created by GITHUB_TOKEN don't trigger other
+# workflows (see sync_upstream.yml in ROCm/xla for the same requirement), and
+# rocm-ci.yml's own `pull_request` trigger on develop-upstream/the sync
+# branch glob is exactly what's supposed to run the checks this workflow
+# monitors. check_patch.yml is dispatched with the plain default token
+# instead: `workflow_dispatch` is explicitly exempted from that restriction.
+name: Daily Upstream Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "tensorflow/tensorflow ref to merge"
+        required: false
+        default: "master"
+        type: string
+  schedule:
+    # 05:17 UTC daily - off the hour on purpose, see rocm-ci-weekly.yml's
+    # own cron comment for why (avoids the GitHub-wide :00 stampede).
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO_URL: https://github.com/tensorflow/tensorflow.git
+  BASE_BRANCH: develop-upstream
+  MAX_FIX_ITERATIONS: 8
+  MAX_CONFLICT_ITERATIONS: 5
+
+concurrency:
+  group: daily-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  create-sync-branch:
+    name: Create sync branch and merge upstream
+    runs-on: linux-tensorflow-cpu
+    permissions:
+      contents: write
+      # check_patch.yml is dispatched (workflow_dispatch, exempt from the
+      # "GITHUB_TOKEN doesn't trigger workflows" restriction) to validate a
+      # conflict resolution before it's ever committed to the sync branch.
+      actions: write
+    outputs:
+      branch: ${{ steps.vars.outputs.branch }}
+      had_conflicts: ${{ steps.merge.outputs.had_conflicts }}
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout develop-upstream
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "rocm-tf-ci[bot]"
+          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      - name: Compute sync branch name and create it
+        id: vars
+        run: |
+          set -euo pipefail
+          # Random suffix, not something derived from the commit/date: two
+          # runs on the same day (e.g. a manual workflow_dispatch re-run)
+          # must never collide, even against an unmoved develop-upstream.
+          HASH="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          BRANCH="develop-upstream-sync-$(date -u +%Y%m%d)-$HASH"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            echo "::error::Branch $BRANCH already exists on origin - extremely unlikely random collision, just retry." >&2
+            exit 1
+          fi
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          git checkout -b "$BRANCH"
+
+      - name: Merge tensorflow/tensorflow upstream
+        id: merge
+        run: |
+          set -euo pipefail
+          git remote add tf-upstream "${{ env.UPSTREAM_REPO_URL }}"
+          git fetch tf-upstream "${{ inputs.upstream_ref || 'master' }}"
+          echo "pre_merge_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "new_upstream_sha=$(git rev-parse tf-upstream/${{ inputs.upstream_ref || 'master' }})" >> "$GITHUB_OUTPUT"
+          if git merge --no-edit "tf-upstream/${{ inputs.upstream_ref || 'master' }}"; then
+            echo "had_conflicts=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "had_conflicts=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Claude Code CLI
+        if: steps.merge.outputs.had_conflicts == 'true'
+        run: npm install -g @anthropic-ai/claude-code
+
+      # Only runs when the merge actually left conflict markers behind.
+      # Scoped to resolving the conflict, not fixing CI - that's triage's
+      # job, once a PR and real check failures exist. A separate gate from
+      # triage's own: this one runs before the sync PR even exists, so a
+      # resolution is validated before anything depends on it, not after.
+      # Same propose/validate shape as triage_debug_pr.yml (Claude never
+      # builds/tests itself; check_patch.yml does, on mi250), but commits
+      # land directly on this sync branch once validated - never a separate
+      # debug branch, since there's no debug PR yet at this point.
+      - name: Resolve and validate merge conflicts in a loop
+        id: resolve
+        if: steps.merge.outputs.had_conflicts == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          SYNC_BRANCH: ${{ steps.vars.outputs.branch }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+          PRE_MERGE_SHA: ${{ steps.merge.outputs.pre_merge_sha }}
+          MAX_ITERATIONS: ${{ env.MAX_CONFLICT_ITERATIONS }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_API_KEY: "sk-ant-dummy-gateway-key"
+          ANTHROPIC_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "Claude-Sonnet-4.6"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+        run: |
+          set -euo pipefail
+          PATCH_FILE="$RUNNER_TEMP/claude_fix.patch"
+          FEEDBACK_FILE="$RUNNER_TEMP/last_conflict_attempt_log.txt"
+          : > "$FEEDBACK_FILE"
+
+          # Fixed, not Claude-authored: at this stage we only need to know
+          # the merge resolution compiles, not that every test passes (full
+          # correctness is triage's job later, once there's a real debug PR
+          # and real CI failures to go on) - so every attempt builds
+          # everything buildable (`bazel build`, never `bazel test`: it
+          # compiles/links test binaries without running them), in
+          # check_patch.yml's own job, which already uses the identical
+          # rocmless container/device setup and ROCM_DISTRO_URL/HASH
+          # real per-PR CI does. $ROCM_DISTRO_URL/$ROCM_DISTRO_HASH below
+          # are deliberately unexpanded here (single-quoted) - they resolve
+          # inside check_patch.yml's own job, which sets them.
+          BUILD_COMMAND='bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.bazelrc build -k --config=rocm_ci_hermetic --config=rocm_cache --config=sigbuild_local_cache --repo_env=ROCM_DISTRO_URL="$ROCM_DISTRO_URL" --repo_env=ROCM_DISTRO_HASH="$ROCM_DISTRO_HASH" --repo_env=ROCM_PATH="" -- //tensorflow/...'
+
+          for i in $(seq 1 "$MAX_ITERATIONS"); do
+            if [ "$i" -gt 1 ]; then
+              echo "::group::Attempt $i/$MAX_ITERATIONS - redoing the merge for a clean conflict state"
+              git reset --hard "$PRE_MERGE_SHA"
+              git merge --no-edit "tf-upstream/$UPSTREAM_REF" || true
+              echo "::endgroup::"
+            fi
+
+            # Stage the raw conflicted content (markers and all) as-is -
+            # not a real resolution, just a diffable baseline, so the
+            # skill's own `git diff` captures only its resolution, not the
+            # entire upstream merge.
+            git add -A
+            rm -f "$PATCH_FILE"
+
+            echo "::group::Attempt $i/$MAX_ITERATIONS - asking Claude to resolve conflicts"
+            PROMPT="$(cat <<EOF
+          OUTPUT_DIR (substitute this literal path verbatim everywhere the
+          skill tells you to write a file "under OUTPUT_DIR" - never write
+          or reference a shell variable like \$RUNNER_TEMP yourself): $RUNNER_TEMP
+
+          $(if [ -s "$FEEDBACK_FILE" ]; then printf 'PREVIOUS ATTEMPT FEEDBACK (a previous resolution failed to build - read it and adapt, do not just repeat it):\n\n'; cat "$FEEDBACK_FILE"; printf '\n'; fi)Run the /resolve-merge-conflict skill, using the values below as
+          its arguments: CI repo, sync branch, upstream ref, attempt, max
+          attempts, in that order.
+          CI_REPO: $REPOSITORY
+          SYNC_BRANCH: $SYNC_BRANCH
+          UPSTREAM_REF: $UPSTREAM_REF
+          ATTEMPT: $i
+          MAX_ATTEMPTS: $MAX_ITERATIONS
+          EOF
+          )"
+
+            claude -p "$PROMPT" \
+              --allowedTools "Skill,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+              --max-turns 60
+            echo "::endgroup::"
+
+            if [ ! -s "$PATCH_FILE" ]; then
+              echo "::warning::Attempt $i produced no patch - treating as unresolved." >&2
+              continue
+            fi
+
+            echo "::group::Attempt $i/$MAX_ITERATIONS - applying patch, committing, and building on mi250"
+            # Discard Claude's live working-tree edits and re-apply them as
+            # the captured patch instead, onto the same staged baseline -
+            # same verify-by-reapplying shape triage_debug_pr.yml uses, and
+            # the only way the committed result is exactly what the patch
+            # says rather than whatever's incidentally sitting on disk.
+            git checkout -- .
+            if ! git apply --check "$PATCH_FILE"; then
+              echo "::warning::Proposed patch does not apply cleanly - treating as unresolved." >&2
+              continue
+            fi
+            git apply "$PATCH_FILE"
+            git add -A
+            git commit -m "Resolve merge conflicts (automated, attempt $i)"
+            CANDIDATE_BRANCH="${SYNC_BRANCH}-conflict-check-${GITHUB_RUN_ID}-${i}"
+            git push origin "HEAD:$CANDIDATE_BRANCH"
+
+            gh workflow run check_patch.yml --repo "$REPOSITORY" --ref "$CANDIDATE_BRANCH" \
+              -f "branch=$CANDIDATE_BRANCH" -f "test_command=$BUILD_COMMAND"
+
+            RUN_ID=""
+            for _ in $(seq 1 30); do
+              sleep 5
+              RUN_ID="$(gh run list --repo "$REPOSITORY" --workflow check_patch.yml --branch "$CANDIDATE_BRANCH" --json databaseId --jq '.[0].databaseId // empty')"
+              [ -n "$RUN_ID" ] && break
+            done
+            if [ -z "$RUN_ID" ]; then
+              echo "::error::check_patch.yml never started for $CANDIDATE_BRANCH." >&2
+              git push origin --delete "$CANDIDATE_BRANCH" || true
+              echo "::endgroup::"
+              exit 1
+            fi
+
+            gh run watch "$RUN_ID" --repo "$REPOSITORY" || true
+            CONCLUSION="$(gh run view "$RUN_ID" --repo "$REPOSITORY" --json conclusion --jq .conclusion)"
+            git push origin --delete "$CANDIDATE_BRANCH" || true
+            echo "::endgroup::"
+
+            if [ "$CONCLUSION" = "success" ]; then
+              echo "Conflict resolution builds clean on attempt $i."
+              exit 0
+            fi
+
+            echo "::warning::Candidate resolution failed to build (conclusion: $CONCLUSION) - retrying." >&2
+            rm -rf "$RUNNER_TEMP/check-patch-log"
+            gh run download "$RUN_ID" --repo "$REPOSITORY" -n check-patch-log -D "$RUNNER_TEMP/check-patch-log" 2>/dev/null || true
+            : > "$FEEDBACK_FILE"
+            if [ -f "$RUNNER_TEMP/check-patch-log/check_patch_log.txt" ]; then
+              tail -c 4000 "$RUNNER_TEMP/check-patch-log/check_patch_log.txt" >> "$FEEDBACK_FILE"
+            fi
+          done
+
+          echo "::error::Could not validate a conflict resolution after $MAX_ITERATIONS attempts - needs a human to resolve $SYNC_BRANCH manually." >&2
+          exit 1
+
+      # Always runs (conflicts or not) - gives triage-ci-fix a reliable,
+      # merge-strategy-independent record of "which upstream commit this
+      # sync, and the previous one, actually merged" (see that skill's
+      # Step 1.5), via this file's own git history rather than parsing
+      # develop-upstream's commit graph (which a squash-merge of the sync
+      # PR would flatten away).
+      - name: Record synced upstream commit
+        run: |
+          set -euo pipefail
+          mkdir -p .github
+          echo "${{ steps.merge.outputs.new_upstream_sha }}" > .github/last_synced_upstream_sha.txt
+          git add .github/last_synced_upstream_sha.txt
+          git commit -m "Record synced upstream commit ${{ steps.merge.outputs.new_upstream_sha }}" --allow-empty
+
+      - name: Push synced branch
+        run: git push origin "${{ steps.vars.outputs.branch }}"
+
+  create-pr:
+    name: Open sync PR
+    needs: create-sync-branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Open pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
+        run: |
+          set -euo pipefail
+          PR_URL=$(gh pr create \
+            --repo "${{ github.repository }}" \
+            --base "${{ env.BASE_BRANCH }}" \
+            --head "$BRANCH" \
+            --title "Daily sync: merge tensorflow/tensorflow into ${{ env.BASE_BRANCH }} ($(date -u +%Y-%m-%d))" \
+            --body "Automated daily sync of tensorflow/tensorflow's \`${{ inputs.upstream_ref || 'master' }}\` into \`${{ env.BASE_BRANCH }}\`.$( [ '${{ needs.create-sync-branch.outputs.had_conflicts }}' = 'true' ] && echo ' Merge conflicts were resolved automatically - please double check the merge commit.' )" \
+            2>&1) || {
+              echo "::error::gh pr create failed: $PR_URL" >&2
+              exit 1
+            }
+          echo "pr_number=${PR_URL##*/}" >> "$GITHUB_OUTPUT"
+
+  check-and-create-debug-branch:
+    name: Check sync PR, create debug branch if red
+    needs: [create-sync-branch, create-pr]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      outcome: ${{ steps.initial_check.outputs.outcome }}
+      debug_branch: ${{ steps.debug_pr.outputs.branch }}
+      debug_pr_number: ${{ steps.debug_pr.outputs.pr_number }}
+      debug_pr_url: ${{ steps.debug_pr.outputs.pr_url }}
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          # Needs both: contents to push the debug branch (via the checkout
+          # step's persisted credentials), pull-requests because opening the
+          # debug PR below must itself trigger checks - exactly what the
+          # default GITHUB_TOKEN can't do, same reason the sync PR needs it.
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout sync branch
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ needs.create-sync-branch.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "rocm-tf-ci[bot]"
+          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      - name: Wait for initial checks on the sync PR
+        id: initial_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
+        run: |
+          if gh pr checks "$PR_NUMBER" --repo "${{ github.repository }}" --watch; then
+            echo "outcome=green" >> "$GITHUB_OUTPUT"
+          else
+            echo "outcome=red" >> "$GITHUB_OUTPUT"
+          fi
+
+      # All debugging and fixing happens on its own branch/PR, never on the
+      # sync branch directly: keeps the sync PR's history to just the merge
+      # commit, and gives fix-up commits their own review surface, based on
+      # the sync branch rather than develop-upstream.
+      - name: Create debug branch and PR
+        id: debug_pr
+        if: steps.initial_check.outputs.outcome == 'red'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
+          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          DEBUG_BRANCH="${BRANCH}_fixes"
+          git checkout -b "$DEBUG_BRANCH"
+          git push origin "$DEBUG_BRANCH"
+          PR_URL=$(gh pr create \
+            --repo "${{ github.repository }}" \
+            --base "$BRANCH" \
+            --head "$DEBUG_BRANCH" \
+            --title "Fix CI failures on sync PR #$PR_NUMBER" \
+            --body "Debugging branch for the red checks on #$PR_NUMBER. Fixes land here first against \`$BRANCH\`, not on the sync branch directly - merge this back into \`$BRANCH\` once it's green.")
+          echo "branch=$DEBUG_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "pr_number=${PR_URL##*/}" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Link debug branch/PR on the sync PR
+        if: steps.initial_check.outputs.outcome == 'red'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body \
+            "🔧 Checks are red - opened ${{ steps.debug_pr.outputs.pr_url }} (branch \`${{ steps.debug_pr.outputs.branch }}\`) to investigate and fix. Debugging happens there, not on this PR directly."
+
+  # Everything in here only runs for a red sync PR. The loop body (Claude
+  # proposes, check_patch.yml validates on mi250, merge-or-retry) lives in
+  # triage_debug_pr.yml - shared with claude_agent.yml's own
+  # respond-debug-pr-mention job, for a human's @claude follow-up on this
+  # same debug PR.
+  triage:
+    name: Triage debug PR failures
+    needs: [create-sync-branch, create-pr, check-and-create-debug-branch]
+    if: needs.check-and-create-debug-branch.outputs.outcome == 'red'
+    uses: ./.github/workflows/triage_debug_pr.yml
+    with:
+      repository: ${{ github.repository }}
+      sync_pr_number: ${{ needs.create-pr.outputs.pr_number }}
+      debug_pr_number: ${{ needs.check-and-create-debug-branch.outputs.debug_pr_number }}
+      debug_branch: ${{ needs.check-and-create-debug-branch.outputs.debug_branch }}
+      base_sync_branch: ${{ needs.create-sync-branch.outputs.branch }}
+      max_iterations: ${{ fromJSON(env.MAX_FIX_ITERATIONS) }}
+      # human_instructions/already_handled_marker left at their empty
+      # defaults: this is the automatic path, and report-outcome below
+      # (not triage_debug_pr.yml) is what comments on a PR - the sync PR,
+      # not the debug PR - for this path.
+    secrets: inherit
+
+  report-outcome:
+    name: Comment outcome on the sync PR
+    needs: [create-sync-branch, create-pr, check-and-create-debug-branch, triage]
+    # Runs whether triage ran or was skipped (green from the start) - but
+    # not if it stopped because the sync PR itself was closed/merged
+    # mid-debug, where commenting on it is just noise.
+    if: ${{ !cancelled() && needs.triage.outputs.result != 'sync_pr_closed' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment outcome on the sync PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
+        run: |
+          if [ "${{ needs.check-and-create-debug-branch.outputs.outcome }}" = "green" ]; then
+            BODY="✅ All checks are green after the sync - no fixes needed."
+          elif [ "${{ needs.triage.outputs.result }}" = "success" ]; then
+            BODY="✅ ${{ needs.check-and-create-debug-branch.outputs.debug_pr_url }} is green - merge it into \`${{ needs.create-sync-branch.outputs.branch }}\` to bring this PR to green too."
+          else
+            BODY="⚠️ ${{ needs.check-and-create-debug-branch.outputs.debug_pr_url }} could not be gotten to green automatically (result: \`${{ needs.triage.outputs.result || 'unknown' }}\`) - needs a human look."
+          fi
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body "$BODY"
