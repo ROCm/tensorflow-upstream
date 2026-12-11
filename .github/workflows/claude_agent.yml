@@ -1,0 +1,256 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Reacts to an authorized collaborator posting a new `@claude <instructions>`
+# comment on any issue or PR in this repo - mirrors ROCm/xla's
+# rocm_infra_agent.yml, adapted for this repo's own, much simpler pipeline
+# (no nightly monitor, no rocmless/RBE toolchain, no main/rocm-dev-infra
+# branch split - just the daily sync PR and the debug PRs it spawns).
+#
+# A target is classified as `ci_failure` (a debug PR daily_upstream_sync.yml
+# itself opened - base branch matches the develop-upstream-sync-* glob, head
+# branch ends in _fixes) or `general` (an ordinary issue, or any other PR -
+# including the sync PR itself), and dispatched to the matching path:
+#   - ci_failure -> triage_debug_pr.yml, the exact same propose/validate/
+#     apply loop daily_upstream_sync.yml's own `triage` job uses
+#     automatically, just with the human's instructions folded into the
+#     first attempt.
+#   - general -> the respond-to-issue skill (investigate/answer, or
+#     propose a patch for a deterministic step to apply directly - no
+#     check_patch.yml validation, since there's no CI-failure target to
+#     validate against, same as upstream's own respond-to-issue).
+name: Claude Agent
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  collect-mention-target:
+    name: Classify @claude mention
+    if: >
+      contains(github.event.comment.body, '@claude') &&
+      contains(fromJson('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      issue_number: ${{ steps.classify.outputs.issue_number }}
+      is_pr_followup: ${{ steps.classify.outputs.is_pr_followup }}
+      push_branch: ${{ steps.classify.outputs.push_branch }}
+      sync_pr_number: ${{ steps.classify.outputs.sync_pr_number }}
+      debug_branch: ${{ steps.classify.outputs.debug_branch }}
+      base_sync_branch: ${{ steps.classify.outputs.base_sync_branch }}
+      instructions: ${{ steps.classify.outputs.instructions }}
+      instructions_hash: ${{ steps.classify.outputs.instructions_hash }}
+    steps:
+      - name: Classify this mention
+        id: classify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+        run: |
+          set -euo pipefail
+          echo "issue_number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+          # Comment IDs are already unique and immutable - used directly as
+          # the dedup key instead of hashing the body text.
+          echo "instructions_hash=$COMMENT_ID" >> "$GITHUB_OUTPUT"
+          {
+            echo "instructions<<INSTRUCTIONS_EOF"
+            printf '%s' "$COMMENT_BODY"
+            echo
+            echo "INSTRUCTIONS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$IS_PR" != "true" ]; then
+            echo "classification=general" >> "$GITHUB_OUTPUT"
+            echo "is_pr_followup=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PR_JSON="$(gh pr view "$ISSUE_NUMBER" --repo "$REPOSITORY" --json headRefName,baseRefName)"
+          HEAD_REF="$(jq -r .headRefName <<<"$PR_JSON")"
+          BASE_REF="$(jq -r .baseRefName <<<"$PR_JSON")"
+
+          case "$HEAD_REF" in
+            *_fixes)
+              case "$BASE_REF" in
+                develop-upstream-sync-*)
+                  echo "classification=ci_failure" >> "$GITHUB_OUTPUT"
+                  echo "debug_branch=$HEAD_REF" >> "$GITHUB_OUTPUT"
+                  echo "base_sync_branch=$BASE_REF" >> "$GITHUB_OUTPUT"
+                  SYNC_PR_NUMBER="$(gh pr list --repo "$REPOSITORY" --head "$BASE_REF" --base develop-upstream --state all --json number --jq '.[0].number // empty')"
+                  if [ -z "$SYNC_PR_NUMBER" ]; then
+                    echo "::error::Could not find the sync PR for debug branch $HEAD_REF (base $BASE_REF)." >&2
+                    exit 1
+                  fi
+                  echo "sync_pr_number=$SYNC_PR_NUMBER" >> "$GITHUB_OUTPUT"
+                  exit 0
+                  ;;
+              esac
+              ;;
+          esac
+
+          echo "classification=general" >> "$GITHUB_OUTPUT"
+          echo "is_pr_followup=true" >> "$GITHUB_OUTPUT"
+          echo "push_branch=$HEAD_REF" >> "$GITHUB_OUTPUT"
+
+  respond-debug-pr-mention:
+    name: "Respond: debug PR mention"
+    needs: collect-mention-target
+    if: needs.collect-mention-target.outputs.classification == 'ci_failure'
+    uses: ./.github/workflows/triage_debug_pr.yml
+    with:
+      repository: ${{ github.repository }}
+      sync_pr_number: ${{ needs.collect-mention-target.outputs.sync_pr_number }}
+      debug_pr_number: ${{ needs.collect-mention-target.outputs.issue_number }}
+      debug_branch: ${{ needs.collect-mention-target.outputs.debug_branch }}
+      base_sync_branch: ${{ needs.collect-mention-target.outputs.base_sync_branch }}
+      human_instructions: ${{ needs.collect-mention-target.outputs.instructions }}
+      already_handled_marker: "<!-- tf-sync-triage-mention:${{ needs.collect-mention-target.outputs.issue_number }}:${{ needs.collect-mention-target.outputs.instructions_hash }} -->"
+    secrets: inherit
+
+  respond-general-mention:
+    name: "Respond: #${{ needs.collect-mention-target.outputs.issue_number }}"
+    needs: collect-mention-target
+    if: needs.collect-mention-target.outputs.classification == 'general'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          # contents + pull-requests: pushing a PR-follow-up's branch, or
+          # opening a brand new draft PR for a plain issue, must trigger
+          # checks - same reason every other push/PR-create in this repo's
+          # pipeline uses the app token instead of the default GITHUB_TOKEN.
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ needs.collect-mention-target.outputs.is_pr_followup == 'true' && needs.collect-mention-target.outputs.push_branch || 'develop-upstream' }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "rocm-tf-ci[bot]"
+          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Ask Claude to respond
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_API_KEY: "sk-ant-dummy-gateway-key"
+          ANTHROPIC_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "Claude-Sonnet-4.6"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+        run: |
+          set -euo pipefail
+          PROMPT="$(cat <<EOF
+          OUTPUT_DIR (substitute this literal path verbatim everywhere the
+          skill tells you to write a file "under OUTPUT_DIR" - never write
+          or reference a shell variable like \$RUNNER_TEMP yourself): $RUNNER_TEMP
+
+          ${{ needs.collect-mention-target.outputs.is_pr_followup == 'true' && format('THIS IS A FOLLOW-UP COMMENT ON AN EXISTING PR (not a plain issue) - the working tree is already checked out at that PR''s own branch ({0}), and any patch you produce must be based on it. Pass this as the fifth argument below.', needs.collect-mention-target.outputs.push_branch) || '' }}
+
+          Run the /respond-to-issue skill, using the values below as its
+          arguments: CI repo, issue number, instructions, instructions
+          hash, is-pr-followup, in that order.
+          CI_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.collect-mention-target.outputs.issue_number }}
+          INSTRUCTIONS: ${{ needs.collect-mention-target.outputs.instructions }}
+          INSTRUCTIONS_HASH: ${{ needs.collect-mention-target.outputs.instructions_hash }}
+          IS_PR_FOLLOWUP: ${{ needs.collect-mention-target.outputs.is_pr_followup }}
+          EOF
+          )"
+
+          claude -p "$PROMPT" \
+            --allowedTools "Skill,Bash(gh issue view *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh search prs *),Bash(gh run view *),Bash(git log *),Bash(git show *),Bash(git blame *),Bash(git diff *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+            --max-turns 80
+
+      - name: Check what Claude produced
+        id: check
+        run: |
+          [ -s "$RUNNER_TEMP/claude_fix.patch" ] && echo "has_patch=true" >> "$GITHUB_OUTPUT" || echo "has_patch=false" >> "$GITHUB_OUTPUT"
+          [ -s "$RUNNER_TEMP/claude_response.txt" ] && echo "has_response=true" >> "$GITHUB_OUTPUT" || echo "has_response=false" >> "$GITHUB_OUTPUT"
+
+      - name: Apply patch and push or open a draft PR, if one was produced
+        id: apply
+        if: steps.check.outputs.has_patch == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          ISSUE_NUMBER: ${{ needs.collect-mention-target.outputs.issue_number }}
+          IS_PR_FOLLOWUP: ${{ needs.collect-mention-target.outputs.is_pr_followup }}
+          PUSH_BRANCH: ${{ needs.collect-mention-target.outputs.push_branch }}
+        run: |
+          set -euo pipefail
+          PATCH_FILE="$RUNNER_TEMP/claude_fix.patch"
+          PR_TITLE="$(jq -r '.pr_title // "[WIP] Automated change"' "$RUNNER_TEMP/claude_result.json")"
+
+          if ! git apply --check "$PATCH_FILE"; then
+            echo "::error::Proposed patch no longer applies cleanly - needs a human look." >&2
+            exit 1
+          fi
+          git apply "$PATCH_FILE"
+          git add -A
+
+          if [ "$IS_PR_FOLLOWUP" = "true" ]; then
+            git commit -m "$PR_TITLE"
+            git push origin "$PUSH_BRANCH"
+          else
+            NEW_BRANCH="claude-fix-${ISSUE_NUMBER}-${GITHUB_RUN_ID}"
+            git checkout -b "$NEW_BRANCH"
+            git commit -m "$PR_TITLE"
+            git push origin "$NEW_BRANCH"
+            gh pr create --repo "${{ github.repository }}" --draft \
+              --base develop-upstream --head "$NEW_BRANCH" \
+              --title "$PR_TITLE" --body-file "$RUNNER_TEMP/claude_pr_body.txt"
+          fi
+
+      - name: Post Claude's response as a comment
+        if: always() && steps.check.outputs.has_response == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue comment "${{ needs.collect-mention-target.outputs.issue_number }}" \
+            --repo "${{ github.repository }}" --body-file "$RUNNER_TEMP/claude_response.txt"
