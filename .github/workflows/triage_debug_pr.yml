@@ -134,6 +134,17 @@ jobs:
           git config user.name "rocm-tf-ci[bot]"
           git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
 
+      # The rocmless build container has no Node.js/npm preinstalled -
+      # setup-node, not apt, so this doesn't depend on the image being
+      # Debian-based or root-privileged. xla's own claude-code-action never
+      # needs this at all: it runs through the Actions runner's own bundled
+      # Node.js, not anything installed on the host/container.
+      - name: Set up Node.js
+        if: steps.already_handled.outputs.result != 'already_handled'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
       - name: Install Claude Code CLI
         if: steps.already_handled.outputs.result != 'already_handled'
         run: npm install -g @anthropic-ai/claude-code
@@ -219,6 +230,8 @@ jobs:
 
             claude -p "$PROMPT" \
               --allowedTools "Skill,Bash(gh pr checks *),Bash(gh pr view *),Bash(gh run view *),Bash(gh api *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+              --add-dir "$RUNNER_TEMP" \
+              --permission-mode acceptEdits \
               --max-turns 80
             echo "::endgroup::"
 

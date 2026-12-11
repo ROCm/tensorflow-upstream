@@ -71,6 +71,13 @@ jobs:
     name: Run scoped test [${{ inputs.branch }}]
     runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 120
+    # The rocmless container's own default shell is `sh`, not `bash` - a
+    # bashism like `set -o pipefail` below fails outright ("Illegal option
+    # -o pipefail") before the command ever runs otherwise, and every
+    # candidate gets reported as a build failure regardless of content.
+    defaults:
+      run:
+        shell: bash
     container:
       image: ${{ inputs.docker_image }}  # zizmor: ignore[unpinned-images]
       credentials:

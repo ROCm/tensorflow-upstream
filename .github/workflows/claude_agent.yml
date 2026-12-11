@@ -206,6 +206,8 @@ jobs:
 
           claude -p "$PROMPT" \
             --allowedTools "Skill,Bash(gh issue view *),Bash(gh pr view *),Bash(gh pr diff *),Bash(gh search prs *),Bash(gh run view *),Bash(git log *),Bash(git show *),Bash(git blame *),Bash(git diff *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+            --add-dir "$RUNNER_TEMP" \
+            --permission-mode acceptEdits \
             --max-turns 80
 
       - name: Check what Claude produced
