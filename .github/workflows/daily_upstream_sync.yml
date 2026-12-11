@@ -28,41 +28,47 @@
 #      narrow a regression to the specific upstream commit that introduced
 #      it. Finally, push - so the branch (and, next, the PR) exist
 #      immediately, conflicts or not.
-#   2. create-pr: open a PR from that branch into develop-upstream right
-#      away, even if it still has unresolved conflicts in it.
-#   3. resolve-conflicts: only if there were conflicts - a single attempt,
+#   2. resolve-conflicts: only if there were conflicts - a single attempt,
 #      not a retry loop. Claude resolves them and writes a patch; a
 #      deterministic step applies it, commits it as a new commit on top (on
 #      the same sync branch - never a separate branch), and pushes. No
-#      local build/validation here: whatever happens next (clean or still
-#      broken) just flows into the PR's real checks and the normal
-#      debug-PR/triage path below, same as any other CI failure - no need
-#      for conflict resolution to carry its own separate retry/validation
-#      machinery when that machinery already exists for everything else.
-#   4. check-and-create-debug-branch: watch the sync PR's checks; if red,
-#      branch <sync-branch>_fixes off it and open a debug PR based on it -
-#      all debugging and fixing happens there, never on the sync branch
-#      itself - and link it on the sync PR.
-#   5. triage: Claude investigates the debug PR's failing checks and
-#      proposes a patch + a command scoped to just the target(s) it touches,
-#      but never runs or commits it itself - Claude does not run on the
-#      ROCm/GPU runner at all. Instead triage pushes the patch to a
-#      throwaway candidate branch and dispatches check_patch.yml (a
-#      separate, purely deterministic workflow) to apply it and run that
+#      local build/validation here: whatever this leaves things as (clean
+#      or still broken) just flows into triage below, same as any other CI
+#      failure - no need for conflict resolution to carry its own separate
+#      retry/validation machinery when that machinery already exists for
+#      everything else.
+#   3. triage: gets the sync branch green entirely on its own, with no PR
+#      in existence yet to open one for or watch checks on - instead it
+#      dispatches rocm-ci.yml (the real, full-suite CI) directly via
+#      workflow_dispatch against the branch itself. If that's red, Claude
+#      investigates and proposes a patch + a command scoped to just the
+#      target(s) it touches, but never runs or commits it itself - Claude
+#      does not run on the ROCm/GPU runner at all. The patch is pushed to a
+#      throwaway candidate branch and check_patch.yml (a separate, purely
+#      deterministic workflow) is dispatched to apply it and run that
 #      command for real on linux-tensorflow-mi250-4. Only once that comes
-#      back green does triage merge the candidate into the debug branch
-#      (which re-triggers the debug PR's own full suite as the final
-#      integration check); on red, it feeds the failure back to Claude for
-#      another attempt - up to a bounded number of iterations, or until
-#      Claude itself judges the issue unclear and gives up early.
+#      back green is the candidate merged into the sync branch directly and
+#      pushed (which re-dispatches the full suite to confirm); on red, the
+#      failure is fed back to Claude for another attempt - up to a bounded
+#      number of iterations shared across both full-suite checks and
+#      candidate attempts, or until Claude itself judges the issue unclear
+#      and gives up early.
+#   4. create-pr: only now, at the very end, is the one real PR opened from
+#      the sync branch into develop-upstream - reflecting whatever the
+#      final state actually is (green and ready, or still needing a human,
+#      conflicts or not) rather than existing speculatively throughout the
+#      whole process. No separate debug PR is ever created: every fix,
+#      successful or not, lands as a commit on the sync branch itself.
 #
-# Pushes and PRs are made with a GitHub App installation token, not the
-# default GITHUB_TOKEN: runs/PRs created by GITHUB_TOKEN don't trigger other
-# workflows (see sync_upstream.yml in ROCm/xla for the same requirement), and
-# rocm-ci.yml's own `pull_request` trigger on develop-upstream/the sync
-# branch glob is exactly what's supposed to run the checks this workflow
-# monitors. check_patch.yml is dispatched with the plain default token
-# instead: `workflow_dispatch` is explicitly exempted from that restriction.
+# create-pr (and nothing else) is made with a GitHub App installation
+# token, not the default GITHUB_TOKEN: PRs created by GITHUB_TOKEN don't
+# trigger other workflows (see sync_upstream.yml in ROCm/xla for the same
+# requirement), and rocm-ci.yml's own `pull_request` trigger on
+# develop-upstream is exactly what's supposed to run checks on it from
+# here on (code review, merge queue, etc.) - everything upstream of
+# create-pr already confirmed it green (or exhausted trying) via
+# workflow_dispatch directly, which is explicitly exempt from that
+# restriction, so it never needed the elevated token at all.
 name: Daily Upstream Sync
 
 on:
@@ -82,13 +88,12 @@ on:
   # real pipeline against that PR's own branch before merging, instead of
   # only finding out on the next scheduled run. create-sync-branch's own
   # checkout step picks github.head_ref over develop-upstream for this
-  # event specifically - see that step's own comment for why the rest of
-  # the pipeline (create-pr's --base, branch naming, rocm-ci.yml's trigger
-  # glob) is deliberately left untouched by this.
+  # event specifically - see that step's own comment for why create-pr's
+  # own --base is deliberately left untouched by this.
   pull_request:
     paths:
       - ".github/workflows/daily_upstream_sync.yml"
-      - ".github/workflows/triage_debug_pr.yml"
+      - ".github/workflows/fix_sync_branch.yml"
       - ".github/workflows/check_patch.yml"
       - ".github/workflows/claude_agent.yml"
       - ".github/workflows/rocm-ci.yml"
@@ -212,96 +217,32 @@ jobs:
       - name: Push synced branch
         run: git push origin "${{ steps.vars.outputs.branch }}"
 
-  create-pr:
-    name: Open sync PR
-    needs: create-sync-branch
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-    outputs:
-      pr_number: ${{ steps.pr.outputs.pr_number }}
-    steps:
-      - name: Create GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
-          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-pull-requests: write
-
-      - name: Checkout
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
-        with:
-          persist-credentials: false
-
-      - name: Open pull request
-        id: pr
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
-        run: |
-          set -euo pipefail
-          # A pull_request-triggered run is validating a pipeline/skill
-          # change (see this workflow's own `on.pull_request`), not a real
-          # daily sync - mark it clearly and keep it draft, so it's never
-          # mistaken for, or accidentally merged as, the real thing.
-          IS_TEST_RUN='${{ github.event_name == 'pull_request' }}'
-          TITLE_PREFIX=""
-          EXTRA_BODY=""
-          DRAFT_FLAG=""
-          if [ "$IS_TEST_RUN" = "true" ]; then
-            TITLE_PREFIX="[Pipeline test from #${{ github.event.pull_request.number }}] "
-            EXTRA_BODY=" Triggered by #${{ github.event.pull_request.number }} to validate a change to this sync pipeline itself - not a real daily sync, left as draft."
-            DRAFT_FLAG="--draft"
-          fi
-          PR_URL=$(gh pr create \
-            --repo "${{ github.repository }}" \
-            --base "${{ env.BASE_BRANCH }}" \
-            --head "$BRANCH" \
-            $DRAFT_FLAG \
-            --title "${TITLE_PREFIX}Daily sync: merge tensorflow/tensorflow into ${{ env.BASE_BRANCH }} ($(date -u +%Y-%m-%d))" \
-            --body "Automated daily sync of tensorflow/tensorflow's \`${{ inputs.upstream_ref || 'master' }}\` into \`${{ env.BASE_BRANCH }}\`.$( [ '${{ needs.create-sync-branch.outputs.had_conflicts }}' = 'true' ] && echo ' This merge has unresolved conflicts - an automated fix-up commit is being prepared and will land here shortly.' )${EXTRA_BODY}" \
-            2>&1) || {
-              echo "::error::gh pr create failed: $PR_URL" >&2
-              exit 1
-            }
-          echo "pr_number=${PR_URL##*/}" >> "$GITHUB_OUTPUT"
-
   # Only runs when the merge left conflicts. A single attempt, not a retry
   # loop: Claude resolves what it can and writes a patch; this step applies
   # it, commits it as a new commit on top of the already-pushed sync
   # branch, and pushes again. No local build/validation here on purpose -
   # whatever state this leaves things in (clean or still broken) just flows
-  # into the sync PR's real checks below, same as any other CI failure, so
-  # there's no need for a second, separate retry/validation mechanism just
-  # for conflicts when check-and-create-debug-branch/triage already is one.
+  # into triage below, same as any other CI failure, so there's no need for
+  # a second, separate retry/validation mechanism just for conflicts.
+  #
+  # Uses the default GITHUB_TOKEN, not a GitHub App token: nothing in this
+  # job needs to get around the "GITHUB_TOKEN doesn't trigger other
+  # workflows" restriction - there's no PR yet for this push to need to
+  # trigger checks on (triage, next, checks via workflow_dispatch directly,
+  # which is exempt from that restriction anyway).
   resolve-conflicts:
     name: Attempt to resolve merge conflicts
-    needs: [create-sync-branch, create-pr]
+    needs: create-sync-branch
     if: needs.create-sync-branch.outputs.had_conflicts == 'true'
     runs-on: linux-tensorflow-cpu
     permissions:
       contents: write
     steps:
-      - name: Create GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
-          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-
       - name: Checkout sync branch
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           ref: ${{ needs.create-sync-branch.outputs.branch }}
           fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
 
       - name: Configure git identity
@@ -323,7 +264,6 @@ jobs:
       - name: Ask Claude to resolve conflicts
         id: resolve
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
           SYNC_BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
           UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
@@ -361,11 +301,21 @@ jobs:
             --max-turns 60
 
           if [ ! -s "$PATCH_FILE" ]; then
-            echo "::warning::Claude could not produce a resolution - leaving the conflicted commit as-is for check-and-create-debug-branch/triage to pick up as a build failure." >&2
+            echo "::warning::Claude could not produce a resolution - leaving the conflicted commit as-is for triage to pick up as a build failure." >&2
             echo "resolved=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          # Claude's own edits are still live in the working tree (that's
+          # what claude_fix.patch was diffed from) - discard them and
+          # re-apply the captured patch from a clean HEAD instead, so the
+          # commit is exactly what the patch says, not whatever's
+          # incidentally sitting on disk. Skipping this step is exactly
+          # what made `git apply` fail here before: applying a diff to a
+          # tree that already reflects it can't match the patch's context
+          # lines.
+          git checkout -- .
+          git clean -fd
           if ! git apply --check "$PATCH_FILE"; then
             echo "::warning::Proposed patch does not apply cleanly - leaving the conflicted commit as-is." >&2
             echo "resolved=false" >> "$GITHUB_OUTPUT"
@@ -377,24 +327,49 @@ jobs:
           git push origin "$SYNC_BRANCH"
           echo "resolved=true" >> "$GITHUB_OUTPUT"
 
-  check-and-create-debug-branch:
-    name: Check sync PR, create debug branch if red
-    needs: [create-sync-branch, create-pr, resolve-conflicts]
-    # Runs whether resolve-conflicts ran or was skipped (no conflicts) -
-    # never gated on its own success, since even "couldn't resolve it" is a
-    # valid, expected outcome here: the sync PR's checks below just
-    # inherit the real consequence of that (red) and the normal debug-PR/
-    # triage path takes over, same as any other CI failure.
+  # Runs whether resolve-conflicts ran or was skipped (no conflicts) - never
+  # gated on its own success, since even "couldn't resolve it" is a valid,
+  # expected outcome here: fix_sync_branch.yml just finds that out for
+  # itself (the first full-CI dispatch comes back red either way) and
+  # triages it the same as any other failure. The loop body (Claude
+  # proposes, check_patch.yml validates on mi250, merge-or-retry) lives in
+  # fix_sync_branch.yml - see that file for why.
+  triage:
+    name: Get the sync branch green
+    needs: [create-sync-branch, resolve-conflicts]
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/fix_sync_branch.yml
+    # A calling job must grant at least what the called workflow's own job
+    # requests, or GitHub rejects the whole workflow as invalid at parse
+    # time ("is only allowed ...") - this has to match fix_sync_branch.yml's
+    # `fix` job permissions exactly, not just the top-level contents: read
+    # this workflow otherwise defaults to.
+    permissions:
+      contents: write
+      actions: write
+    with:
+      repository: ${{ github.repository }}
+      sync_branch: ${{ needs.create-sync-branch.outputs.branch }}
+      # Literal, not `env.MAX_FIX_ITERATIONS` (kept in sync with that env
+      # var by hand): the top-level `env` context isn't available inside a
+      # reusable-workflow call's `with:` block - GitHub Actions rejects it
+      # with "Unrecognized named-value: 'env'" at evaluation time, since
+      # `with:` is resolved before any job/step environment exists.
+      max_iterations: 8
+    secrets: inherit
+
+  # The one real PR, opened only now - reflecting whatever triage actually
+  # found, rather than existing speculatively throughout the whole process.
+  # No separate debug PR is ever created: every fix, successful or not,
+  # already landed as a commit directly on the sync branch itself.
+  create-pr:
+    name: Open sync PR
+    needs: [create-sync-branch, triage]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
-    outputs:
-      outcome: ${{ steps.initial_check.outputs.outcome }}
-      debug_branch: ${{ steps.debug_pr.outputs.branch }}
-      debug_pr_number: ${{ steps.debug_pr.outputs.pr_number }}
-      debug_pr_url: ${{ steps.debug_pr.outputs.pr_url }}
     steps:
       - name: Create GitHub App token
         id: app-token
@@ -404,131 +379,64 @@ jobs:
           private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
-          # Needs both: contents to push the debug branch (via the checkout
-          # step's persisted credentials), pull-requests because opening the
-          # debug PR below must itself trigger checks - exactly what the
-          # default GITHUB_TOKEN can't do, same reason the sync PR needs it.
-          permission-contents: write
           permission-pull-requests: write
 
-      - name: Checkout sync branch
+      - name: Checkout
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.create-sync-branch.outputs.branch }}
-          fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
-          persist-credentials: true
+          persist-credentials: false
 
-      - name: Configure git identity
-        run: |
-          git config user.name "rocm-tf-ci[bot]"
-          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
-
-      - name: Wait for initial checks on the sync PR
-        id: initial_check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
-        run: |
-          if gh pr checks "$PR_NUMBER" --repo "${{ github.repository }}" --watch; then
-            echo "outcome=green" >> "$GITHUB_OUTPUT"
-          else
-            echo "outcome=red" >> "$GITHUB_OUTPUT"
-          fi
-
-      # All debugging and fixing happens on its own branch/PR, never on the
-      # sync branch directly: keeps the sync PR's history to just the merge
-      # commit, and gives fix-up commits their own review surface, based on
-      # the sync branch rather than develop-upstream.
-      - name: Create debug branch and PR
-        id: debug_pr
-        if: steps.initial_check.outputs.outcome == 'red'
+      - name: Open pull request
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
-          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          DEBUG_BRANCH="${BRANCH}_fixes"
-          git checkout -b "$DEBUG_BRANCH"
-          git push origin "$DEBUG_BRANCH"
+          # A pull_request-triggered run is validating a pipeline/skill
+          # change (see this workflow's own `on.pull_request`), not a real
+          # daily sync - mark it clearly and keep it draft, so it's never
+          # mistaken for, or accidentally merged as, the real thing.
+          IS_TEST_RUN='${{ github.event_name == 'pull_request' }}'
+          TITLE_PREFIX=""
+          EXTRA_BODY=""
+          DRAFT_FLAG=""
+          if [ "$IS_TEST_RUN" = "true" ]; then
+            TITLE_PREFIX="[Pipeline test from #${{ github.event.pull_request.number }}] "
+            EXTRA_BODY=" Triggered by #${{ github.event.pull_request.number }} to validate a change to this sync pipeline itself - not a real daily sync, left as draft."
+            DRAFT_FLAG="--draft"
+          fi
+
+          RESULT="${{ needs.triage.outputs.result }}"
+          case "$RESULT" in
+            success)
+              OUTCOME_LINE="✅ All checks are green."
+              ;;
+            stuck)
+              OUTCOME_LINE="⚠️ Automated fixing could not find a safe resolution - needs a human look."
+              TITLE_PREFIX="${TITLE_PREFIX}[Needs attention] "
+              DRAFT_FLAG="--draft"
+              ;;
+            exhausted)
+              OUTCOME_LINE="⚠️ Automated fixing ran out of attempts without getting checks green - needs a human look."
+              TITLE_PREFIX="${TITLE_PREFIX}[Needs attention] "
+              DRAFT_FLAG="--draft"
+              ;;
+            *)
+              OUTCOME_LINE="⚠️ Unexpected triage result (\`${RESULT:-unknown}\`) - needs a human look."
+              TITLE_PREFIX="${TITLE_PREFIX}[Needs attention] "
+              DRAFT_FLAG="--draft"
+              ;;
+          esac
+
           PR_URL=$(gh pr create \
             --repo "${{ github.repository }}" \
-            --base "$BRANCH" \
-            --head "$DEBUG_BRANCH" \
-            --title "Fix CI failures on sync PR #$PR_NUMBER" \
-            --body "Debugging branch for the red checks on #$PR_NUMBER. Fixes land here first against \`$BRANCH\`, not on the sync branch directly - merge this back into \`$BRANCH\` once it's green.")
-          echo "branch=$DEBUG_BRANCH" >> "$GITHUB_OUTPUT"
-          echo "pr_number=${PR_URL##*/}" >> "$GITHUB_OUTPUT"
-          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
-
-      - name: Link debug branch/PR on the sync PR
-        if: steps.initial_check.outputs.outcome == 'red'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
-        run: |
-          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body \
-            "🔧 Checks are red - opened ${{ steps.debug_pr.outputs.pr_url }} (branch \`${{ steps.debug_pr.outputs.branch }}\`) to investigate and fix. Debugging happens there, not on this PR directly."
-
-  # Everything in here only runs for a red sync PR. The loop body (Claude
-  # proposes, check_patch.yml validates on mi250, merge-or-retry) lives in
-  # triage_debug_pr.yml - shared with claude_agent.yml's own
-  # respond-debug-pr-mention job, for a human's @claude follow-up on this
-  # same debug PR.
-  triage:
-    name: Triage debug PR failures
-    needs: [create-sync-branch, create-pr, check-and-create-debug-branch]
-    if: needs.check-and-create-debug-branch.outputs.outcome == 'red'
-    uses: ./.github/workflows/triage_debug_pr.yml
-    # A calling job must grant at least what the called workflow's own job
-    # requests, or GitHub rejects the whole workflow as invalid at parse
-    # time ("is only allowed ...") - this has to match triage_debug_pr.yml's
-    # `fix` job permissions exactly, not just the top-level contents: read
-    # this workflow otherwise defaults to.
-    permissions:
-      contents: write
-      actions: write
-      pull-requests: write
-    with:
-      repository: ${{ github.repository }}
-      sync_pr_number: ${{ needs.create-pr.outputs.pr_number }}
-      debug_pr_number: ${{ needs.check-and-create-debug-branch.outputs.debug_pr_number }}
-      debug_branch: ${{ needs.check-and-create-debug-branch.outputs.debug_branch }}
-      base_sync_branch: ${{ needs.create-sync-branch.outputs.branch }}
-      # Literal, not `env.MAX_FIX_ITERATIONS` (kept in sync with that env
-      # var by hand): the top-level `env` context isn't available inside a
-      # reusable-workflow call's `with:` block - GitHub Actions rejects it
-      # with "Unrecognized named-value: 'env'" at evaluation time, since
-      # `with:` is resolved before any job/step environment exists.
-      max_iterations: 8
-      # human_instructions/already_handled_marker left at their empty
-      # defaults: this is the automatic path, and report-outcome below
-      # (not triage_debug_pr.yml) is what comments on a PR - the sync PR,
-      # not the debug PR - for this path.
-    secrets: inherit
-
-  report-outcome:
-    name: Comment outcome on the sync PR
-    needs: [create-sync-branch, create-pr, check-and-create-debug-branch, triage]
-    # Runs whether triage ran or was skipped (green from the start) - but
-    # not if it stopped because the sync PR itself was closed/merged
-    # mid-debug, where commenting on it is just noise.
-    if: ${{ !cancelled() && needs.triage.outputs.result != 'sync_pr_closed' }}
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-    steps:
-      - name: Comment outcome on the sync PR
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ needs.create-pr.outputs.pr_number }}
-        run: |
-          if [ "${{ needs.check-and-create-debug-branch.outputs.outcome }}" = "green" ]; then
-            BODY="✅ All checks are green after the sync - no fixes needed."
-          elif [ "${{ needs.triage.outputs.result }}" = "success" ]; then
-            BODY="✅ ${{ needs.check-and-create-debug-branch.outputs.debug_pr_url }} is green - merge it into \`${{ needs.create-sync-branch.outputs.branch }}\` to bring this PR to green too."
-          else
-            BODY="⚠️ ${{ needs.check-and-create-debug-branch.outputs.debug_pr_url }} could not be gotten to green automatically (result: \`${{ needs.triage.outputs.result || 'unknown' }}\`) - needs a human look."
-          fi
-          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body "$BODY"
+            --base "${{ env.BASE_BRANCH }}" \
+            --head "$BRANCH" \
+            $DRAFT_FLAG \
+            --title "${TITLE_PREFIX}Daily sync: merge tensorflow/tensorflow into ${{ env.BASE_BRANCH }} ($(date -u +%Y-%m-%d))" \
+            --body "Automated daily sync of tensorflow/tensorflow's \`${{ inputs.upstream_ref || 'master' }}\` into \`${{ env.BASE_BRANCH }}\`. ${OUTCOME_LINE}${EXTRA_BODY}" \
+            2>&1) || {
+              echo "::error::gh pr create failed: $PR_URL" >&2
+              exit 1
+            }
+          echo "Opened $PR_URL"
