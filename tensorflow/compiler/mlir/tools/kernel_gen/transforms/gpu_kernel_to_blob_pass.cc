@@ -29,15 +29,12 @@ limitations under the License.
 #include "mlir/Transforms/DialectConversion.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/tools/kernel_gen/transforms/gpu_asm_opts_util.h"
 #include "tensorflow/compiler/mlir/tools/kernel_gen/transforms/passes.h"
-<<<<<<< HEAD
 #include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/path.h"
 #include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/statusor.h"
-=======
 #include "xla/backends/gpu/target_lowering/target_constants.h"
->>>>>>> tf-upstream/master
 #include "xla/debug_options_flags.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/stream_executor/device_description.h"

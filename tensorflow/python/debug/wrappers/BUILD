@@ -111,14 +111,8 @@ py_test(
     size = "medium",
     srcs = ["framework_test.py"],
     strict_deps = True,
-<<<<<<< HEAD
     tags = [],
-=======
-    tags = [
-        "no_rocm",
-    ],
     type_checking = False,
->>>>>>> tf-upstream/master
     deps = [
         ":framework",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
