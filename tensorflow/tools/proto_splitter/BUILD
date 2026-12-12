@@ -18,7 +18,7 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:proto.bzl", "py_proto_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load(
     "//tensorflow:tensorflow.bzl",
     "if_oss",
@@ -80,9 +80,10 @@ cc_library(
 #
 # copybara:uncomment_end
 
-pytype_strict_library(
+py_library(
     name = "split",
     srcs = ["split.py"],
+    type_checking = True,
     deps = [
         ":chunk_proto_py",
         ":util",
@@ -94,9 +95,10 @@ pytype_strict_library(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "version",
     srcs = ["version.py"],
+    type_checking = True,
 )
 
 py_test(
@@ -107,6 +109,7 @@ py_test(
         "no_mac",  # b/291933687
         "no_windows",  # b/291001524
     ],
+    type_checking = False,
     deps = [
         ":chunk_proto_py",
         ":split",
@@ -119,15 +122,17 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "constants",
     srcs = ["constants.py"],
+    type_checking = True,
     visibility = ["//visibility:public"],
 )
 
-pytype_strict_library(
+py_library(
     name = "split_graph_def",
     srcs = ["split_graph_def.py"],
+    type_checking = True,
     deps = [
         ":constants",
         ":split",
@@ -145,6 +150,7 @@ py_test(
         "no_mac",  # b/291933687
         "no_windows",  # b/291001524
     ],
+    type_checking = False,
     deps = [
         ":chunk_proto_py",
         ":constants",
@@ -157,9 +163,10 @@ py_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "util",
     srcs = ["util.py"],
+    type_checking = True,
     deps = [":chunk_proto_py"],
 )
 
@@ -167,6 +174,7 @@ py_test(
     name = "util_test",
     srcs = ["util_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":util",
         #internal proto upb dep
