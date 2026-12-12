@@ -14,7 +14,6 @@
 # ==============================================================================
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
 
 # Description: Sparse CSR support for TensorFlow.
 load("//tensorflow:tensorflow.bzl", "tf_gen_op_wrapper_py")
@@ -44,6 +43,7 @@ py_library(
     name = "sparse_py",
     srcs = ["sparse.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":conjugate_gradient",
         ":sparse_csr_matrix_grad",
@@ -55,6 +55,7 @@ py_library(
     name = "sparse_csr_matrix_grad",
     srcs = ["sparse_csr_matrix_grad.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":sparse_csr_matrix_ops",
         "//tensorflow/python/framework:ops",
@@ -70,11 +71,13 @@ py_library(
     name = "__init__",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
-pytype_strict_library(
+py_library(
     name = "conjugate_gradient",
     srcs = ["conjugate_gradient.py"],
+    type_checking = True,
     deps = [
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
@@ -92,6 +95,7 @@ py_library(
     name = "sparse_csr_matrix_ops",
     srcs = ["sparse_csr_matrix_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":gen_sparse_csr_matrix_ops",
         "//tensorflow/python/eager:context",

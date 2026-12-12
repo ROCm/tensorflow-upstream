@@ -27,6 +27,7 @@ py_library(
     name = "feature_column_py",
     srcs = ["feature_column_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":feature_column",
         ":feature_column_v2",
@@ -39,6 +40,7 @@ py_library(
     name = "feature_column",
     srcs = ["feature_column.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":utils",
         "//tensorflow/python/eager:context",
@@ -81,6 +83,7 @@ py_library(
         "feature_column_v2.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":feature_column",
         ":feature_column_v2_types",
@@ -130,6 +133,7 @@ py_library(
         "serialization.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":feature_column_v2_types",
         "//tensorflow/python/ops:init_ops",
@@ -146,6 +150,7 @@ py_library(
     name = "sequence_feature_column",
     srcs = ["sequence_feature_column.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":feature_column_v2",
         ":serialization",
@@ -197,6 +202,7 @@ py_library(
     srcs = ["feature_column_test.py"],
     data = [":vocabulary_testdata"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":feature_column",
         ":feature_column_v2",
@@ -240,6 +246,7 @@ py_library(
     srcs = ["feature_column_v2_test.py"],
     data = [":vocabulary_testdata"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":feature_column",
         ":feature_column_v2",
@@ -271,6 +278,7 @@ py_library(
     name = "utils",
     srcs = ["utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:ops",
@@ -311,6 +319,7 @@ py_test(
     srcs = ["sequence_feature_column_integration_test.py"],
     strict_deps = True,
     tags = ["no_pip"],
+    type_checking = False,
     deps = [
         ":feature_column_v2",
         ":sequence_feature_column",
@@ -336,6 +345,7 @@ py_library(
     name = "feature_column_v2_types",
     srcs = ["feature_column_v2_types.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/util:tf_export"],
 )
 

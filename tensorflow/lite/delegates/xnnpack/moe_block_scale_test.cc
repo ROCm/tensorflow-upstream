@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "fp16.h"  // from @FP16
 
 namespace tflite {
 namespace xnnpack {
@@ -302,6 +303,114 @@ TEST_F(DequantizeInt4Test, DotProductMatchesDequantizedRow) {
       scales.data() + 1 * layout.groups_per_row, layout, kInputChannels,
       input.data());
   EXPECT_THAT(dot, FloatNear(-125.0f, 1e-5f));
+}
+
+TEST_F(DequantizeInt8Test, BlockwiseFp16ScalesDequantizeAndDot) {
+  const std::vector<int8_t> weights = Weights();
+  const std::vector<float> fp32_scales = {1.0f, 10.0f, -1.0f, -10.0f,
+                                          2.0f, 20.0f, -2.0f, -20.0f};
+  std::vector<uint16_t> fp16_scales;
+  fp16_scales.reserve(fp32_scales.size());
+  for (float s : fp32_scales) {
+    fp16_scales.push_back(fp16_ieee_from_fp32_value(s));
+  }
+
+  std::vector<float> dst(kOutputChannels * kInputChannels, 0.0f);
+  CopyAndDequantizeExpertWeightRowsInt8(
+      weights.data(), fp16_scales.data(), fp16_scales.size(), kNumExperts,
+      /*expert=*/0, kOutputChannels, kInputChannels, dst.data());
+  EXPECT_THAT(
+      dst, ElementsAre(1.0f, 2.0f, 30.0f, 40.0f, 42.0f, 44.0f, 460.0f, 480.0f));
+
+  const std::vector<float> input = {0.5f, 1.5f, -2.0f, 0.25f};
+  const BlockScaleLayout layout = ResolveBlockScaleLayout(
+      fp16_scales.size(), kOutputChannels * kNumExperts, kInputChannels);
+  const size_t row_idx = 1 * kNumExperts + 0;
+  const float dot = DotDequantizeExpertWeightRowInt8(
+      weights.data() + row_idx * kInputChannels,
+      fp16_scales.data() + row_idx * layout.groups_per_row, layout,
+      kInputChannels, input.data());
+  EXPECT_THAT(dot, FloatNear(-713.0f, 1e-5f));
+}
+
+TEST_F(DequantizeInt4Test, BlockwiseFp16ScalesDequantizeAndDot) {
+  const std::vector<int8_t> weights = PackedWeights();
+  const std::vector<float> fp32_scales = {1.0f, 10.0f, 5.0f, 50.0f};
+  std::vector<uint16_t> fp16_scales;
+  fp16_scales.reserve(fp32_scales.size());
+  for (float s : fp32_scales) {
+    fp16_scales.push_back(fp16_ieee_from_fp32_value(s));
+  }
+
+  std::vector<float> dst(kInputChannels, 0.0f);
+  CopyAndDequantizeExpertWeightRowsInt4(
+      weights.data(), fp16_scales.data(), fp16_scales.size(), kNumExperts,
+      /*expert=*/1, kOutputChannels, kInputChannels, dst.data());
+  EXPECT_THAT(dst, ElementsAre(-5.0f, -10.0f, -150.0f, -200.0f));
+
+  const std::vector<float> input = {2.0f, -1.0f, 0.5f, 0.25f};
+  const BlockScaleLayout layout = ResolveBlockScaleLayout(
+      fp16_scales.size(), kOutputChannels * kNumExperts, kInputChannels);
+  const float dot = DotDequantizeExpertWeightRowInt4(
+      weights.data() + (1 * kInputChannels) / 2,
+      fp16_scales.data() + 1 * layout.groups_per_row, layout, kInputChannels,
+      input.data());
+  EXPECT_THAT(dot, FloatNear(-125.0f, 1e-5f));
+}
+
+class DequantizeInt2Test : public ::testing::Test {
+ protected:
+  static constexpr size_t kNumExperts = 2;
+  static constexpr size_t kOutputChannels = 1;
+  static constexpr size_t kInputChannels = 4;
+
+  // Four 2-bit signed values per byte, LSB first.
+  // Row 0: {-2, -1, 0, 1} -> bits 10, 11, 00, 01 -> 0b01_00_11_10 = 0x4E.
+  // Row 1: {1, 0, -1, -2} -> bits 01, 00, 11, 10 -> 0b10_11_00_01 = 0xB1.
+  std::vector<int8_t> PackedWeights() const {
+    return {
+        static_cast<int8_t>(0x4E),  // row 0
+        static_cast<int8_t>(0xB1),  // row 1
+    };
+  }
+};
+
+TEST_F(DequantizeInt2Test, UnpacksSymmetricAndCenteredWithPerChannelScale) {
+  const std::vector<int8_t> weights = PackedWeights();
+  const std::vector<float> scales = {2.0f, 4.0f};
+  std::vector<float> dst(kInputChannels, 0.0f);
+
+  // Symmetric (zero_point = 0): {-2, -1, 0, 1} * 2 = {-4, -2, 0, 2}.
+  CopyAndDequantizeExpertWeightRowsInt2Range(
+      weights.data(), scales.data(), scales.size(), kNumExperts, /*expert=*/0,
+      kOutputChannels, /*out_begin=*/0, /*out_end=*/1, kInputChannels,
+      /*zero_point=*/0.0f, dst.data());
+  EXPECT_THAT(dst, ElementsAre(-4.0f, -2.0f, 0.0f, 2.0f));
+
+  // Centered (zero_point = -0.5): {-1.5, -0.5, 0.5, 1.5} * 2 = {-3, -1, 1, 3}.
+  CopyAndDequantizeExpertWeightRowsInt2Range(
+      weights.data(), scales.data(), scales.size(), kNumExperts, /*expert=*/0,
+      kOutputChannels, /*out_begin=*/0, /*out_end=*/1, kInputChannels,
+      /*zero_point=*/-0.5f, dst.data());
+  EXPECT_THAT(dst, ElementsAre(-3.0f, -1.0f, 1.0f, 3.0f));
+}
+
+TEST_F(DequantizeInt2Test, CenteredDotProductMatchesDequantizedRow) {
+  const std::vector<int8_t> weights = PackedWeights();
+  const std::vector<float> scales = {2.0f, 10.0f,   // row 0
+                                     4.0f, 20.0f};  // row 1
+  const std::vector<float> input = {1.0f, 2.0f, -1.0f, 0.5f};
+  const BlockScaleLayout layout = ResolveBlockScaleLayout(
+      scales.size(), kOutputChannels * kNumExperts, kInputChannels);
+
+  // Row 1 = {1, 0, -1, -2}, centered (q + 0.5) = {1.5, 0.5, -0.5, -1.5}.
+  // Scales {4, 4, 20, 20} -> dequantized = {6, 2, -10, -30}.
+  // Dot with {1, 2, -1, 0.5} = 6 + 4 + 10 - 15 = 5.
+  const float dot = DotDequantizeExpertWeightRowInt2(
+      weights.data() + (1 * kInputChannels) / 4,
+      scales.data() + 1 * layout.groups_per_row, layout, kInputChannels,
+      /*zero_point=*/-0.5f, input.data());
+  EXPECT_THAT(dot, FloatNear(5.0f, 1e-5f));
 }
 
 }  // namespace

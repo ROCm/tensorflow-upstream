@@ -3060,13 +3060,23 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
             }
 
             int64_t scan_dim_size = operands[0]->shape().dimensions(scan_dim);
+            auto insert_scan_dim =
+                [&](const Shape& s) -> absl::StatusOr<Shape> {
+              if (scan_dim > static_cast<int64_t>(s.dimensions().size())) {
+                return InvalidArgument(
+                    "scan dimension %d is out of range for output element of "
+                    "rank %d",
+                    scan_dim, s.dimensions().size());
+              }
+              return ShapeUtil::InsertDimensionAtIndex(s, scan_dim,
+                                                       scan_dim_size);
+            };
             const Shape& root_shape = computation->root_instruction()->shape();
             if (!root_shape.IsTuple()) {
               if (*num_carries > 0) {
                 return root_shape;
               }
-              return ShapeUtil::InsertDimensionAtIndex(root_shape, scan_dim,
-                                                       scan_dim_size);
+              return insert_scan_dim(root_shape);
             }
 
             std::vector<Shape> result_shapes;
@@ -3075,8 +3085,7 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
             for (int i = 0; i < root_shapes.size(); ++i) {
               Shape result_shape = root_shapes[i];
               if (i + *num_carries < root_shapes.size()) {
-                result_shape = ShapeUtil::InsertDimensionAtIndex(
-                    result_shape, scan_dim, scan_dim_size);
+                ABSL_ASSIGN_OR_RETURN(result_shape, insert_scan_dim(result_shape));
               }
               result_shapes.emplace_back(std::move(result_shape));
             }
@@ -5463,8 +5472,8 @@ bool HloParserImpl::SetValueInLiteralHelper(LocTy loc, ParsedElemT value,
   const ParsedElemComponentT parsed_real_value = GetReal(value);
   auto literal_real_value =
       static_cast<LiteralNativeComponentT>(parsed_real_value);
-  if (std::is_floating_point_v<ParsedElemT> ||
-      std::is_same_v<ParsedElemT, std::complex<double>>) {
+  if constexpr (std::is_floating_point_v<ParsedElemT> ||
+                std::is_same_v<ParsedElemT, std::complex<double>>) {
     if (!handle_nan(parsed_real_value, &literal_real_value)) {
       return false;
     }
@@ -5473,7 +5482,7 @@ bool HloParserImpl::SetValueInLiteralHelper(LocTy loc, ParsedElemT value,
   auto literal_imag_value =
       static_cast<LiteralNativeComponentT>(parsed_imag_value);
   if constexpr (std::is_same_v<ParsedElemT, std::complex<double>>) {
-    if (!handle_nan(parsed_real_value, &literal_imag_value)) {
+    if (!handle_nan(parsed_imag_value, &literal_imag_value)) {
       return false;
     }
   }
@@ -6044,8 +6053,7 @@ bool HloParserImpl::ParseSubAttributes(
   // Check that all required attrs were seen.
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("sub-attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6069,8 +6077,7 @@ bool HloParserImpl::ParseAttributes(
 
   // Check that all required attrs were seen.
   for (const auto& attr_it : attrs) {
-    if (attr_it.second.required &&
-        seen_attrs.find(attr_it.first) == seen_attrs.end()) {
+    if (attr_it.second.required && !seen_attrs.contains(attr_it.first)) {
       return Error(loc, StrFormat("attribute %s is expected but not seen",
                                   attr_it.first));
     }
@@ -6155,8 +6162,10 @@ bool HloParserImpl::ParseAttributeHelper(
         if (!ParseDouble(&result)) {
           return false;
         }
-        if (result > std::numeric_limits<float>::max() ||
-            result < std::numeric_limits<float>::lowest()) {
+        // Infinities are valid floats; finite values must fit.
+        if (std::isfinite(result) &&
+            (result > std::numeric_limits<float>::max() ||
+             result < std::numeric_limits<float>::lowest())) {
           return Error(attr_loc, "value out of range for float");
         }
         static_cast<optional<float>*>(attr_out_ptr)
@@ -6614,7 +6623,7 @@ bool HloParserImpl::CopyAttributeToProtoMessage(
 
   for (const auto& p : attrs) {
     const std::string& name = p.first;
-    if (non_proto_attrs.find(name) != non_proto_attrs.end()) {
+    if (non_proto_attrs.contains(name)) {
       continue;
     }
     const tsl::protobuf::FieldDescriptor* fd =
@@ -6711,7 +6720,7 @@ bool HloParserImpl::ParseAttributesAsProtoMessage(
     // If an attribute is both specified within 'non_proto_attrs' and an
     // attribute of the proto message, we prefer the attribute of the proto
     // message.
-    if (attrs.find(attr_name) == attrs.end()) {
+    if (!attrs.contains(attr_name)) {
       non_proto_attrs_names.insert(attr_name);
       attrs[attr_name] = p.second;
     }
@@ -7906,6 +7915,17 @@ bool HloParserImpl::ParseTensorBlockScalingConfig(
         for (int64_t b : block_sizes) {
           result->add_block_sizes(b);
         }
+      } else if (attribute == "scale_subdimensions") {
+        std::vector<std::vector<int64_t>> scale_subdimensions;
+        if (!ParseInt64ListList(TokKind::kLbrace, TokKind::kRbrace,
+                                TokKind::kComma, &scale_subdimensions)) {
+          return Error(lexer_.GetLoc(),
+                       "expects scale_subdimensions as list of int64 lists");
+        }
+        for (const auto& subdims : scale_subdimensions) {
+          result->add_scale_subdimensions()->mutable_dimensions()->Assign(
+              subdims.begin(), subdims.end());
+        }
       } else {
         return Error(lexer_.GetLoc(), "unknown attribute");
       }
@@ -8289,6 +8309,8 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   optional<std::string> deduplicated_name;
   optional<std::string> scheduling_name;
   optional<std::string> metadata_payload;
+  optional<float> scheduler_cost_us;
+  optional<std::string> scheduler_cost_source;
   attrs["op_type"] = {/*required=*/false, AttrTy::kString, &op_type};
   attrs["op_name"] = {/*required=*/false, AttrTy::kString, &op_name};
   attrs["source_file"] = {/*required=*/false, AttrTy::kString, &source_file};
@@ -8308,6 +8330,10 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
                              &stack_frame_id};
   attrs["metadata_payload"] = {/*required=*/false, AttrTy::kString,
                                &metadata_payload};
+  attrs["scheduler_cost_us"] = {/*required=*/false, AttrTy::kFloat,
+                                &scheduler_cost_us};
+  attrs["scheduler_cost_source"] = {/*required=*/false, AttrTy::kString,
+                                    &scheduler_cost_source};
   if (!ParseSubAttributes(attrs)) {
     return false;
   }
@@ -8348,6 +8374,12 @@ bool HloParserImpl::ParseMetadata(OpMetadata& metadata) {
   }
   if (stack_frame_id) {
     metadata.set_stack_frame_id(*stack_frame_id);
+  }
+  if (scheduler_cost_us) {
+    metadata.set_scheduler_cost_us(*scheduler_cost_us);
+  }
+  if (scheduler_cost_source) {
+    metadata.set_scheduler_cost_source(*scheduler_cost_source);
   }
   if (metadata_payload) {
     metadata.mutable_metadata_payload()->set_value(*metadata_payload);
