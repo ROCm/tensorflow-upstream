@@ -457,12 +457,7 @@ llvm::Error IrCompiler::RunIrPasses(llvm::Module& module,
   llvm::Triple target_triple(target_machine->getTargetTriple());
   auto target_library_info_impl =
       std::make_unique<llvm::TargetLibraryInfoImpl>(target_triple);
-<<<<<<< HEAD
-  target_library_info_impl->addVectorizableFunctions(
-      PolynomialApproximationsVectorization());
-=======
 
->>>>>>> tf-upstream/master
   int prefer_vector_width = 0;
   for (const auto& func : module) {
     if (func.hasFnAttribute("prefer-vector-width")) {
