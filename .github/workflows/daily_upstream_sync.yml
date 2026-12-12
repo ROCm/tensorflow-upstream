@@ -84,12 +84,23 @@ on:
     # own cron comment for why (avoids the GitHub-wide :00 stampede).
     - cron: "17 5 * * *"
   # Lets a PR that touches this pipeline's own moving parts (its own
-  # workflow files, or any skill Claude invokes as part of it) exercise the
-  # real pipeline against that PR's own branch before merging, instead of
-  # only finding out on the next scheduled run. create-sync-branch's own
-  # checkout step picks github.head_ref over develop-upstream for this
-  # event specifically - see that step's own comment for why create-pr's
-  # own --base is deliberately left untouched by this.
+  # workflow files, or any skill Claude invokes as part of it) smoke-test
+  # the sync logic itself - not that PR's own pending edits. create-sync-branch
+  # always checks out develop-upstream (never the triggering PR's branch),
+  # so this exercises develop-upstream's already-merged skill/workflow
+  # content, same as a real daily run, just on demand. That's also what
+  # keeps this self-terminating: the resulting sync-branch PR's diff is
+  # just develop-upstream plus today's upstream merge, which never touches
+  # these paths, so it never re-matches this filter and chains into
+  # another run - unlike an earlier version of this trigger, which checked
+  # out the triggering PR's own branch and so carried that PR's workflow-file
+  # diff into every generated PR, re-matching the filter forever (ran
+  # unattended all night across ROCm/tensorflow-upstream #3285-#3359 before
+  # anyone noticed - see that incident). If you need to validate this PR's
+  # own pending skill/workflow edits specifically, that needs a different
+  # mechanism (e.g. overlaying .claude/skills/ from the PR branch onto the
+  # sync branch's working directory) - this trigger deliberately doesn't do
+  # that.
   pull_request:
     paths:
       - ".github/workflows/daily_upstream_sync.yml"
@@ -108,10 +119,7 @@ env:
   MAX_FIX_ITERATIONS: 8
 
 concurrency:
-  # Per-PR group for a pull_request-triggered test run, so it never queues
-  # behind (or blocks) the real scheduled daily sync, or another PR's own
-  # test run.
-  group: ${{ github.event_name == 'pull_request' && format('daily-upstream-sync-pr-{0}', github.event.pull_request.number) || 'daily-upstream-sync' }}
+  group: daily-upstream-sync
   cancel-in-progress: false
 
 jobs:
@@ -135,18 +143,10 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # On a pull_request-triggered test run, branch off that PR's own
-      # branch (not develop-upstream) - so a skill/workflow edit in the PR
-      # is actually what runs, not whatever's already merged. Everything
-      # downstream is deliberately left alone: create-pr still opens
-      # against env.BASE_BRANCH, so the resulting PR still matches
-      # rocm-ci.yml's own trigger glob and gets real checks, same as a
-      # normal daily sync - its diff just also includes the triggering
-      # PR's own commits, which is expected for a pipeline test run.
-      - name: Checkout base ref
+      - name: Checkout develop-upstream
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.head_ref || env.BASE_BRANCH }}
+          ref: ${{ env.BASE_BRANCH }}
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
@@ -392,20 +392,26 @@ jobs:
           BRANCH: ${{ needs.create-sync-branch.outputs.branch }}
         run: |
           set -euo pipefail
-          # A pull_request-triggered run is validating a pipeline/skill
-          # change (see this workflow's own `on.pull_request`), not a real
+          # BRANCH is develop-upstream-sync-<date>-<hash> (see
+          # create-sync-branch's own "Compute sync branch name" step) -
+          # reused here verbatim so the PR title always matches its own
+          # branch name.
+          SYNC_DATE="$(echo "$BRANCH" | sed -E 's/^develop-upstream-sync-([0-9]{8})-.*/\1/')"
+          SYNC_HASH="$(echo "$BRANCH" | sed -E 's/^develop-upstream-sync-[0-9]{8}-//')"
+
+          # A pull_request-triggered run is smoke-testing the sync logic
+          # itself (see this workflow's own `on.pull_request`), not a real
           # daily sync - mark it clearly and keep it draft, so it's never
           # mistaken for, or accidentally merged as, the real thing.
-          IS_TEST_RUN='${{ github.event_name == 'pull_request' }}'
-          TITLE_PREFIX=""
           EXTRA_BODY=""
-          DRAFT_FLAG=""
-          if [ "$IS_TEST_RUN" = "true" ]; then
+          if [ "${{ github.event_name == 'pull_request' }}" = "true" ]; then
             TITLE_PREFIX="[Pipeline test from #${{ github.event.pull_request.number }}] "
-            EXTRA_BODY=" Triggered by #${{ github.event.pull_request.number }} to validate a change to this sync pipeline itself - not a real daily sync, left as draft."
+            EXTRA_BODY=" Triggered by #${{ github.event.pull_request.number }} to smoke-test this sync pipeline itself (against develop-upstream's own content, not that PR's pending edits) - not a real daily sync, left as draft."
             DRAFT_FLAG="--draft"
+          else
+            TITLE_PREFIX=""
+            DRAFT_FLAG=""
           fi
-
           RESULT="${{ needs.triage.outputs.result }}"
           case "$RESULT" in
             success)
@@ -433,7 +439,7 @@ jobs:
             --base "${{ env.BASE_BRANCH }}" \
             --head "$BRANCH" \
             $DRAFT_FLAG \
-            --title "${TITLE_PREFIX}Daily sync: merge tensorflow/tensorflow into ${{ env.BASE_BRANCH }} ($(date -u +%Y-%m-%d))" \
+            --title "${TITLE_PREFIX}Daily upstream sync ${SYNC_DATE}_${SYNC_HASH}" \
             --body "Automated daily sync of tensorflow/tensorflow's \`${{ inputs.upstream_ref || 'master' }}\` into \`${{ env.BASE_BRANCH }}\`. ${OUTCOME_LINE}${EXTRA_BODY}" \
             2>&1) || {
               echo "::error::gh pr create failed: $PR_URL" >&2

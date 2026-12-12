@@ -133,7 +133,7 @@ jobs:
                 exit 1
               fi
 
-              gh run watch "$RUN_ID" --repo "$REPOSITORY" || true
+              gh run watch "$RUN_ID" --repo "$REPOSITORY" --interval 300 || true
               CONCLUSION="$(gh run view "$RUN_ID" --repo "$REPOSITORY" --json conclusion --jq .conclusion)"
               echo "::endgroup::"
 
@@ -230,7 +230,7 @@ jobs:
               exit 1
             fi
 
-            gh run watch "$CHECK_RUN_ID" --repo "$REPOSITORY" || true
+            gh run watch "$CHECK_RUN_ID" --repo "$REPOSITORY" --interval 60 || true
             CHECK_CONCLUSION="$(gh run view "$CHECK_RUN_ID" --repo "$REPOSITORY" --json conclusion --jq .conclusion)"
             git push origin --delete "$CANDIDATE_BRANCH" || true
             echo "::endgroup::"
