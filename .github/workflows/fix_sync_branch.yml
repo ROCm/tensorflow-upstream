@@ -1,0 +1,263 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Called by daily_upstream_sync.yml's `triage` job. Gets a sync branch to
+# green entirely on its own - no PR exists yet at this point (create-pr
+# only runs after this finishes, either way), so there's nothing to watch
+# via `gh pr checks`: instead this dispatches rocm-ci.yml (the real,
+# full-suite CI) directly via workflow_dispatch against the branch itself.
+#
+# Per "real" state of the branch (i.e. once per push that actually lands),
+# the cycle is:
+#   - dispatch + watch rocm-ci.yml on SYNC_BRANCH.
+#   - if green, done.
+#   - if red, ask Claude (via the triage-ci-fix skill) to investigate that
+#     run and propose a patch + a command scoped to just the target(s) it
+#     touches - it never commits, pushes, or builds/tests anything itself.
+#   - push that patch to a throwaway candidate branch and dispatch
+#     check_patch.yml (fast, scoped) to validate it for real on
+#     linux-tensorflow-mi250-4, without waiting on the full suite.
+#   - only once that comes back green is the candidate merged into
+#     SYNC_BRANCH and pushed, which starts the cycle over (re-dispatch the
+#     full suite to confirm); on red, the failure is fed back to Claude for
+#     another attempt against the same still-failing full-suite run.
+#   - bounded by a single shared iteration budget across both the
+#     candidate attempts and the full-suite re-checks.
+#
+# Dispatching both rocm-ci.yml and check_patch.yml uses the plain default
+# GITHUB_TOKEN throughout (no GitHub App token anywhere in this file):
+# workflow_dispatch is explicitly exempted from the "GITHUB_TOKEN doesn't
+# trigger other workflows" restriction, and - unlike daily_upstream_sync.yml's
+# own create-pr - nothing in this workflow ever opens a PR or otherwise
+# needs to get around that restriction another way.
+name: Fix Sync Branch
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: 'owner/repo the sync branch lives in'
+        required: true
+        type: string
+      sync_branch:
+        description: 'Branch to get green - fixes are committed and pushed here, only once validated'
+        required: true
+        type: string
+      max_iterations:
+        description: 'Upper bound on propose/validate attempts (shared with full-suite re-checks)'
+        required: false
+        default: 8
+        type: number
+    outputs:
+      result:
+        description: 'success | stuck | exhausted'
+        value: ${{ jobs.fix.outputs.result }}
+
+jobs:
+  fix:
+    name: Get the sync branch green
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      result: ${{ steps.loop.outputs.result }}
+    steps:
+      - name: Checkout sync branch
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ inputs.sync_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "rocm-tf-ci[bot]"
+          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Get the branch green in a loop
+        id: loop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ inputs.repository }}
+          SYNC_BRANCH: ${{ inputs.sync_branch }}
+          MAX_ITERATIONS: ${{ inputs.max_iterations }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_API_KEY: "sk-ant-dummy-gateway-key"
+          ANTHROPIC_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "Claude-Sonnet-4.6"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+        run: |
+          set -euo pipefail
+          PATCH_FILE="$RUNNER_TEMP/claude_fix.patch"
+          TEST_CMD_FILE="$RUNNER_TEMP/claude_test_command.txt"
+          FEEDBACK_FILE="$RUNNER_TEMP/last_attempt_log.txt"
+          : > "$FEEDBACK_FILE"
+          NEED_FULL_CHECK=true
+          FAILING_RUN_ID=""
+
+          for i in $(seq 1 "$MAX_ITERATIONS"); do
+            if [ "$NEED_FULL_CHECK" = "true" ]; then
+              echo "::group::Attempt $i/$MAX_ITERATIONS - dispatching full CI on $SYNC_BRANCH"
+              gh workflow run rocm-ci.yml --repo "$REPOSITORY" --ref "$SYNC_BRANCH"
+
+              RUN_ID=""
+              for _ in $(seq 1 30); do
+                sleep 5
+                RUN_ID="$(gh run list --repo "$REPOSITORY" --workflow rocm-ci.yml --branch "$SYNC_BRANCH" --json databaseId --jq '.[0].databaseId // empty')"
+                [ -n "$RUN_ID" ] && break
+              done
+              if [ -z "$RUN_ID" ]; then
+                echo "::error::rocm-ci.yml never started for $SYNC_BRANCH." >&2
+                echo "result=stuck" >> "$GITHUB_OUTPUT"
+                exit 1
+              fi
+
+              gh run watch "$RUN_ID" --repo "$REPOSITORY" --interval 300 || true
+              CONCLUSION="$(gh run view "$RUN_ID" --repo "$REPOSITORY" --json conclusion --jq .conclusion)"
+              echo "::endgroup::"
+
+              if [ "$CONCLUSION" = "success" ]; then
+                echo "$SYNC_BRANCH is green."
+                echo "result=success" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+
+              FAILING_RUN_ID="$RUN_ID"
+              NEED_FULL_CHECK=false
+              : > "$FEEDBACK_FILE"
+            fi
+
+            # Clean HEAD before every attempt - a previous attempt may have
+            # left Claude's own live edits sitting in the working tree (see
+            # the reset right after its turn below for why that matters).
+            git checkout -- .
+            git clean -fd
+            rm -f "$PATCH_FILE" "$TEST_CMD_FILE"
+
+            echo "::group::Attempt $i/$MAX_ITERATIONS - asking Claude to propose a fix"
+            PROMPT="$(cat <<EOF
+          OUTPUT_DIR (substitute this literal path verbatim everywhere the
+          skill tells you to write a file "under OUTPUT_DIR" - never write
+          or reference a shell variable like \$RUNNER_TEMP yourself): $RUNNER_TEMP
+
+          $(if [ -s "$FEEDBACK_FILE" ]; then printf 'PREVIOUS ATTEMPT FEEDBACK (a previous candidate fix failed this scoped test - read it and adapt, do not just repeat it):\n\n'; cat "$FEEDBACK_FILE"; printf '\n'; fi)Run the /triage-ci-fix skill, using the values below as its
+          arguments: CI repo, sync branch, failing run id, attempt, max
+          attempts, in that order.
+          CI_REPO: $REPOSITORY
+          SYNC_BRANCH: $SYNC_BRANCH
+          FAILING_RUN_ID: $FAILING_RUN_ID
+          ATTEMPT: $i
+          MAX_ATTEMPTS: $MAX_ITERATIONS
+          EOF
+          )"
+
+            claude -p "$PROMPT" \
+              --allowedTools "Skill,Bash(gh run view *),Bash(gh api *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+              --add-dir "$RUNNER_TEMP" \
+              --permission-mode acceptEdits \
+              --max-turns 80
+            echo "::endgroup::"
+
+            if [ ! -s "$PATCH_FILE" ] || [ ! -s "$TEST_CMD_FILE" ]; then
+              echo "::error::Claude found no fix to try - stopping for a human to look at $SYNC_BRANCH (failing run: $FAILING_RUN_ID)." >&2
+              echo "result=stuck" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            echo "::group::Attempt $i/$MAX_ITERATIONS - validating candidate on mi250"
+            # Claude's own edits are still live in the working tree (that's
+            # what claude_fix.patch was diffed from) - discard them and
+            # re-apply the captured patch from a clean HEAD instead, so
+            # what gets pushed is exactly what the patch says. `git
+            # checkout "$SYNC_BRANCH"` alone does NOT do this: it's a
+            # no-op for working-tree content when already on that branch.
+            git checkout -- .
+            git clean -fd
+            CANDIDATE_BRANCH="${SYNC_BRANCH}-check-${GITHUB_RUN_ID}-${i}"
+            git checkout -b "$CANDIDATE_BRANCH"
+            if ! git apply --check "$PATCH_FILE"; then
+              echo "::warning::Proposed patch does not apply cleanly - discarding and retrying." >&2
+              git checkout "$SYNC_BRANCH"
+              git branch -D "$CANDIDATE_BRANCH"
+              echo "::endgroup::"
+              continue
+            fi
+            git apply "$PATCH_FILE"
+            git add -A
+            git commit -m "Candidate fix (automated, attempt $i)"
+            git push origin "$CANDIDATE_BRANCH"
+            TEST_COMMAND="$(cat "$TEST_CMD_FILE")"
+
+            # --ref is the candidate branch itself (not just the `branch`
+            # input): that's what makes the dispatched run's own head
+            # branch equal to it, which is how the polling below finds the
+            # one run this dispatch just created.
+            gh workflow run check_patch.yml --repo "$REPOSITORY" --ref "$CANDIDATE_BRANCH" \
+              -f "branch=$CANDIDATE_BRANCH" -f "test_command=$TEST_COMMAND"
+
+            CHECK_RUN_ID=""
+            for _ in $(seq 1 30); do
+              sleep 5
+              CHECK_RUN_ID="$(gh run list --repo "$REPOSITORY" --workflow check_patch.yml --branch "$CANDIDATE_BRANCH" --json databaseId --jq '.[0].databaseId // empty')"
+              [ -n "$CHECK_RUN_ID" ] && break
+            done
+            if [ -z "$CHECK_RUN_ID" ]; then
+              echo "::error::check_patch.yml never started for $CANDIDATE_BRANCH." >&2
+              git push origin --delete "$CANDIDATE_BRANCH" || true
+              echo "::endgroup::"
+              echo "result=stuck" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            gh run watch "$CHECK_RUN_ID" --repo "$REPOSITORY" --interval 60 || true
+            CHECK_CONCLUSION="$(gh run view "$CHECK_RUN_ID" --repo "$REPOSITORY" --json conclusion --jq .conclusion)"
+            git push origin --delete "$CANDIDATE_BRANCH" || true
+            echo "::endgroup::"
+
+            if [ "$CHECK_CONCLUSION" = "success" ]; then
+              echo "::group::Attempt $i/$MAX_ITERATIONS - candidate passed, merging into $SYNC_BRANCH"
+              git checkout "$SYNC_BRANCH"
+              git merge --ff-only "$CANDIDATE_BRANCH"
+              git push origin "$SYNC_BRANCH"
+              git branch -D "$CANDIDATE_BRANCH"
+              NEED_FULL_CHECK=true
+              echo "::endgroup::"
+              # Loop back around: NEED_FULL_CHECK=true re-dispatches
+              # rocm-ci.yml to confirm the full suite also passes now.
+            else
+              echo "::warning::Candidate failed its scoped check (conclusion: $CHECK_CONCLUSION) - discarding, not merged." >&2
+              rm -rf "$RUNNER_TEMP/check-patch-log"
+              gh run download "$CHECK_RUN_ID" --repo "$REPOSITORY" -n check-patch-log -D "$RUNNER_TEMP/check-patch-log" 2>/dev/null || true
+              : > "$FEEDBACK_FILE"
+              if [ -f "$RUNNER_TEMP/check-patch-log/check_patch_log.txt" ]; then
+                tail -c 4000 "$RUNNER_TEMP/check-patch-log/check_patch_log.txt" >> "$FEEDBACK_FILE"
+              fi
+              git checkout "$SYNC_BRANCH"
+              git branch -D "$CANDIDATE_BRANCH"
+            fi
+          done
+
+          echo "::error::Exhausted $MAX_ITERATIONS attempts without getting $SYNC_BRANCH green." >&2
+          echo "result=exhausted" >> "$GITHUB_OUTPUT"
+          exit 1

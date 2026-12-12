@@ -25,7 +25,6 @@ on:
   pull_request:
     branches:
       - develop-upstream
-      - 'develop-upstream-sync-*'
       - r2.21-rocm-enhanced
       - r2.20-rocm-enhanced
   workflow_call:
