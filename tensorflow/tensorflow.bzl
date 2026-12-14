@@ -1583,6 +1583,7 @@ def tf_gen_op_wrapper_py(
     kwargs = {}
     if py_lib_rule == _plain_py_library:
         kwargs["strict_deps"] = False
+        kwargs["type_checking"] = False
     py_lib_rule(
         name = generated_target_name,
         srcs = [out],
@@ -2438,6 +2439,7 @@ def tf_custom_op_py_library(
         **kwargs):
     _ignore = [kernels]
     _make_tags_mutable(kwargs)
+    kwargs.setdefault("type_checking", False)
     _plain_py_library(
         name = name,
         data = dso,
@@ -2692,6 +2694,7 @@ def py_test(
         _make_tags_mutable(kwargs)
         if test_rule == _plain_py_test:
             kwargs["strict_deps"] = False
+            kwargs.setdefault("type_checking", False)
         test_rule(
             deps = select({
                 "//conditions:default": deps,
@@ -3626,6 +3629,9 @@ def tfcompile_dfsan_enabled():
     return False
 
 def tfcompile_dfsan_abilists():
+    return []
+
+def tfcompile_msan_flags():
     return []
 
 def tfcompile_friends():

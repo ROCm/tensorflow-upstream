@@ -63,7 +63,13 @@ namespace {
 
 using ::tensorflow::serving::internal::kLazyCancellationReasonDeadlineExceeded;
 using ::tensorflow::serving::internal::kLazyCancellationReasonRpcCancelled;
+using ::tensorflow::serving::internal::kPriorityQueueEvictionReasonCriticality;
+using ::tensorflow::serving::internal::
+    kPriorityQueueEvictionReasonLatencyPriority;
+using ::testing::AllOf;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::Pair;
 using ::tsl::monitoring::testing::CellReader;
 
 class FakeTask : public BatchTask {
@@ -86,6 +92,18 @@ class FakeTask : public BatchTask {
 
   tsl::criticality::Criticality criticality() const override {
     return criticality_;
+  }
+
+  int32_t latency_priority() const override { return latency_priority_; }
+  void set_latency_priority(int32_t latency_priority) {
+    latency_priority_ = latency_priority;
+  }
+
+  std::optional<int64_t> admission_order() const override {
+    return admission_order_;
+  }
+  void set_admission_order(std::optional<int64_t> admission_order) {
+    admission_order_ = admission_order;
   }
 
   bool is_subtask() const override { return is_subtask_; }
@@ -115,6 +133,8 @@ class FakeTask : public BatchTask {
  private:
   const size_t size_;
   const tsl::criticality::Criticality criticality_;
+  int32_t latency_priority_ = 0;
+  std::optional<int64_t> admission_order_;
   std::shared_ptr<absl::Notification> done_notification_;
   std::shared_ptr<absl::Status> status_storage_;
   bool is_subtask_ = false;
@@ -288,6 +308,10 @@ class SharedBatchSchedulerTestBase {
         for (int i = 0; i < num_batches; i++) {
           (*output_tasks)[i] = std::make_unique<FakeTask>(
               task_sizes[i], owned_input_task->criticality());
+          (*output_tasks)[i]->set_latency_priority(
+              owned_input_task->latency_priority());
+          (*output_tasks)[i]->set_admission_order(
+              owned_input_task->admission_order());
           (*output_tasks)[i]->set_is_subtask(true);
         }
 
@@ -4048,13 +4072,143 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest, TaskLargerThanQueueDepth) {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
                           CreateQueue(scheduler, options, callback));
 
-  // Task size 6 > 5. Should fail with specific error message.
-  absl::Status status = ScheduleTask(/*task_size=*/6, queue.get(),
-                                     tsl::criticality::Criticality::kCritical);
-  EXPECT_EQ(absl::StatusCode::kUnavailable, status.code());
+  // Task size 6 > 5. Should fail with permanent error.
   EXPECT_THAT(
-      status.message(),
-      ::testing::HasSubstr("task size 6 is larger than the max queue depth 5"));
+      ScheduleTask(/*task_size=*/6, queue.get(),
+                   tsl::criticality::Criticality::kCritical),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Task size 6 is larger than the max queue depth 5")));
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       TaskLargerThanQueueDepthDoesNotEvict) {
+  using tsl::criticality::Criticality;
+  // Use a thread pool of 1 and a blocker task to keep tasks enqueued.
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Scheduler> scheduler,
+                          CreateSharedBatchScheduler(/*num_batch_threads=*/1));
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/10,
+      /*batch_timeout_micros=*/1000, /*max_queue_depth=*/5);
+
+  absl::Notification block_thread, thread_blocked;
+  auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+    if (!thread_blocked.HasBeenNotified()) {
+      // Blocker task
+      thread_blocked.Notify();
+      block_thread.WaitForNotification();
+    }
+    for (int i = 0; i < batch->num_tasks(); ++i) {
+      batch->mutable_task(i)->FinishTask(absl::OkStatus());
+    }
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
+                          CreateQueue(scheduler, options, callback));
+
+  TF_ASSERT_OK(
+      ScheduleTask(/*task_size=*/1, queue.get(), Criticality::kCritical));
+  thread_blocked.WaitForNotification();
+
+  // Enqueue two low priority tasks. Total size 4 <= 5.
+  auto done_notification1 = std::make_shared<absl::Notification>();
+  auto status1 = std::make_shared<absl::Status>();
+  auto task1 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification1, status1);
+  TF_EXPECT_OK(queue->Schedule(&task1));
+
+  auto done_notification2 = std::make_shared<absl::Notification>();
+  auto status2 = std::make_shared<absl::Status>();
+  auto task2 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification2, status2);
+  TF_EXPECT_OK(queue->Schedule(&task2));
+
+  // Task size 6 > 5 cannot be admitted no matter how many tasks are evicted,
+  // so it must be rejected with a permanent error without evicting the low
+  // priority tasks or taking ownership of the rejected task.
+  auto oversized_task =
+      std::make_unique<FakeTask>(/*size=*/6, Criticality::kCritical);
+  EXPECT_THAT(
+      queue->Schedule(&oversized_task),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Task size 6 is larger than the max queue depth 5")));
+  EXPECT_NE(oversized_task, nullptr);
+  EXPECT_FALSE(done_notification1->HasBeenNotified());
+  EXPECT_FALSE(done_notification2->HasBeenNotified());
+  EXPECT_EQ(queue->NumEnqueuedTasks(), 2);
+  EXPECT_EQ(queue->SchedulingCapacity(), 1);
+
+  // Unblock and verify that the low priority tasks complete successfully.
+  block_thread.Notify();
+  done_notification1->WaitForNotification();
+  TF_EXPECT_OK(*status1);
+  done_notification2->WaitForNotification();
+  TF_EXPECT_OK(*status2);
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       TaskEqualToQueueDepthEvictsAndSucceeds) {
+  using tsl::criticality::Criticality;
+  // Use a thread pool of 1 and a blocker task to keep tasks enqueued.
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<Scheduler> scheduler,
+                          CreateSharedBatchScheduler(/*num_batch_threads=*/1));
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/10,
+      /*batch_timeout_micros=*/1000, /*max_queue_depth=*/5);
+
+  absl::Notification block_thread, thread_blocked;
+  auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+    if (!thread_blocked.HasBeenNotified()) {
+      // Blocker task
+      thread_blocked.Notify();
+      block_thread.WaitForNotification();
+    }
+    for (int i = 0; i < batch->num_tasks(); ++i) {
+      batch->mutable_task(i)->FinishTask(absl::OkStatus());
+    }
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
+                          CreateQueue(scheduler, options, callback));
+
+  TF_ASSERT_OK(
+      ScheduleTask(/*task_size=*/1, queue.get(), Criticality::kCritical));
+  thread_blocked.WaitForNotification();
+
+  // Enqueue two low priority tasks. Total size 4 <= 5.
+  auto done_notification1 = std::make_shared<absl::Notification>();
+  auto status1 = std::make_shared<absl::Status>();
+  auto task1 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification1, status1);
+  TF_EXPECT_OK(queue->Schedule(&task1));
+
+  auto done_notification2 = std::make_shared<absl::Notification>();
+  auto status2 = std::make_shared<absl::Status>();
+  auto task2 = std::make_unique<FakeTask>(/*size=*/2, Criticality::kSheddable,
+                                          done_notification2, status2);
+  TF_EXPECT_OK(queue->Schedule(&task2));
+
+  // Task size 5 == max_queue_depth fits once both lower-priority tasks are
+  // evicted.
+  auto done_notification3 = std::make_shared<absl::Notification>();
+  auto status3 = std::make_shared<absl::Status>();
+  auto task3 = std::make_unique<FakeTask>(/*size=*/5, Criticality::kCritical,
+                                          done_notification3, status3);
+  TF_EXPECT_OK(queue->Schedule(&task3));
+  EXPECT_EQ(task3, nullptr);
+
+  done_notification1->WaitForNotification();
+  EXPECT_THAT(*status1, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               HasSubstr("Task evicted")));
+  done_notification2->WaitForNotification();
+  EXPECT_THAT(*status2, absl_testing::StatusIs(absl::StatusCode::kUnavailable,
+                                               HasSubstr("Task evicted")));
+  EXPECT_EQ(queue->NumEnqueuedTasks(), 1);
+  EXPECT_EQ(queue->SchedulingCapacity(), 0);
+
+  // Unblock and verify that the admitted high priority task completes.
+  block_thread.Notify();
+  done_notification3->WaitForNotification();
+  TF_EXPECT_OK(*status3);
 }
 
 TEST_P(SharedBatchSchedulerPriorityAwareTest, EvictionOfLowestPriorityTasks) {
@@ -4705,6 +4859,195 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest,
       batch_processed.WaitForNotificationWithTimeout(absl::Seconds(10)));
 }
 
+// Tests that CloseAndWaitUntilEmpty() returns when ScheduleBatch() empties the
+// queue without a batch, as its last tasks were lazily cancelled.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       LazyCancellationThatEmptiesQueueWakesUpClose) {
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/4, /*batch_timeout_micros=*/0,
+      /*max_queue_depth=*/10);
+  options.priority_aware_scheduler_options.enable_lazy_cancellation_filtering =
+      true;
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  auto expired_task = std::make_unique<FakeTask>(
+      /*size=*/1, tsl::criticality::Criticality::kCritical);
+  expired_task->set_deadline(absl::Now() - absl::Seconds(1));
+  TF_ASSERT_OK(queue.Schedule(&expired_task));
+  auto cancelled_task = std::make_unique<FakeTask>(
+      /*size=*/1, tsl::criticality::Criticality::kCritical);
+  cancelled_task->set_cancelled(true);
+  TF_ASSERT_OK(queue.Schedule(&cancelled_task));
+
+  std::unique_ptr<Thread> close_thread(Env::Default()->StartThread(
+      {}, "CloseThread", [&queue] { queue.CloseAndWaitUntilEmpty(); }));
+  while (!queue.closed()) {
+    Env::Default()->SleepForMicroseconds(100);
+  }
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+  // Wait for CloseAndWaitUntilEmpty() to return.
+  close_thread.reset();
+  EXPECT_TRUE(queue.IsEmpty());
+  // ScheduleBatch() can run again once CloseAndWaitUntilEmpty() has returned.
+  // It must not use the notification of CloseAndWaitUntilEmpty() then, which
+  // is destroyed. Only sanitizer builds detect it if it does.
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+}
+
+// Returns a split function that fails. If `*consume_task` is true, it first
+// consumes the task, which a split function should not do when it fails, and
+// makes the first of two subtasks, which it gives `subtask_status`.
+SplitFunc FailingSplitFunc(const bool* consume_task,
+                           std::shared_ptr<absl::Status> subtask_status) {
+  return [consume_task, subtask_status](
+             std::unique_ptr<FakeTask>* input_task, int first_output_task_size,
+             int input_batch_size_limit,
+             std::vector<std::unique_ptr<FakeTask>>* output_tasks) {
+    if (*consume_task) {
+      output_tasks->resize(2);
+      (*output_tasks)[0] = std::make_unique<FakeTask>(
+          first_output_task_size, (*input_task)->criticality(),
+          /*done_notification=*/nullptr, subtask_status);
+      input_task->reset();
+    }
+    return absl::InternalError("Split failed");
+  };
+}
+
+// Tests that when the split function fails, the task is not put back in the
+// queue. It is finished with the error if the split function left it.
+// Otherwise, the subtasks that the split function made are finished with the
+// error.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       SplitFailureFinishesTaskOrSubtasks) {
+  if (!enable_input_batch_split()) {
+    return;
+  }
+
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/4, /*batch_timeout_micros=*/0,
+      /*max_queue_depth=*/10);
+  bool consume_task = false;
+  auto subtask_status = std::make_shared<absl::Status>();
+  options.split_input_task_func =
+      FailingSplitFunc(&consume_task, subtask_status);
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  auto task_status = std::make_shared<absl::Status>();
+  auto task = std::make_unique<FakeTask>(
+      /*size=*/6, tsl::criticality::Criticality::kCritical,
+      /*done_notification=*/nullptr, task_status);
+  TF_ASSERT_OK(queue.Schedule(&task));
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+  EXPECT_EQ(queue.NumEnqueuedTasks(), 0);
+  EXPECT_EQ(task_status->code(), absl::StatusCode::kInternal);
+
+  consume_task = true;
+  task = std::make_unique<FakeTask>(
+      /*size=*/6, tsl::criticality::Criticality::kCritical);
+  TF_ASSERT_OK(queue.Schedule(&task));
+  EXPECT_EQ(queue.ScheduleBatch(), nullptr);
+  EXPECT_EQ(queue.NumEnqueuedTasks(), 0);
+  EXPECT_EQ(subtask_status->code(), absl::StatusCode::kInternal);
+}
+
+// Tests that when the split function fails for the task at the head of the
+// queue, the batch is filled from the tasks behind it.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       SplitFailureFillsBatchFromTasksBehind) {
+  if (!enable_input_batch_split()) {
+    return;
+  }
+
+  QueueOptions options = CreatePriorityAwareQueueOptions(
+      /*max_execution_batch_size=*/4, /*batch_timeout_micros=*/0,
+      /*max_queue_depth=*/10);
+  const bool consume_task = false;
+  options.split_input_task_func =
+      FailingSplitFunc(&consume_task, /*subtask_status=*/nullptr);
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  // The task of the highest priority does not fit in a batch, so the queue
+  // splits it, which fails. The two tasks behind it make up a batch.
+  auto task_status = std::make_shared<absl::Status>();
+  auto task = std::make_unique<FakeTask>(
+      /*size=*/6, tsl::criticality::Criticality::kCriticalPlus,
+      /*done_notification=*/nullptr, task_status);
+  TF_ASSERT_OK(queue.Schedule(&task));
+  for (int i = 0; i < 2; ++i) {
+    task = std::make_unique<FakeTask>(/*size=*/2,
+                                      tsl::criticality::Criticality::kCritical);
+    TF_ASSERT_OK(queue.Schedule(&task));
+  }
+
+  std::unique_ptr<Batch<FakeTask>> batch = queue.ScheduleBatch();
+  EXPECT_EQ(task_status->code(), absl::StatusCode::kInternal);
+  ASSERT_NE(batch, nullptr);
+  EXPECT_EQ(batch->num_tasks(), 2);
+  EXPECT_EQ(batch->size(), 4);
+  queue.ProcessBatch(std::move(batch), /*padding_task=*/{});
+  EXPECT_TRUE(queue.IsEmpty());
+}
+
+// Tests that when the split of a low priority task that is merged into the
+// open batch fails, the task is not dropped. It is finished with the error if
+// the split function left it. Otherwise, the subtasks that the split function
+// made are finished with the error.
+TEST(SharedBatchSchedulerPriorityMergeTest,
+     SplitFailureFinishesTaskOrSubtasks) {
+  bool consume_task = false;
+  auto subtask_status = std::make_shared<absl::Status>();
+  QueueOptions options = CreateQueueOptions(
+      /*max_execution_batch_size=*/4, /*input_batch_size_limit=*/4,
+      /*batch_timeout_micros=*/0, /*max_enqueued_batches=*/2,
+      /*enable_large_batch_splitting=*/true,
+      FailingSplitFunc(&consume_task, subtask_status),
+      /*enable_priority_queue=*/true);
+  options.low_priority_queue_options.max_execution_batch_size = 4;
+  options.low_priority_queue_options.input_batch_size_limit = 4;
+  options.low_priority_queue_options.batch_timeout_micros = 0;
+  options.low_priority_queue_options.max_enqueued_batches = 2;
+  options.mixed_priority_batching_policy =
+      MixedPriorityBatchingPolicy::kPriorityMerge;
+  internal::Queue<FakeTask> queue(
+      options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>> batch) {}, [] {}, [] {});
+
+  // Schedules a high priority task of size 2 and a low priority task of size
+  // 3 with `low_priority_status`, and forms a batch. The low priority task
+  // does not fit in the space that the high priority task leaves in the batch,
+  // so the queue splits it when it merges it into the batch.
+  auto schedule_tasks_and_process_batch =
+      [&queue](std::shared_ptr<absl::Status> low_priority_status) {
+        auto high_priority_task = std::make_unique<FakeTask>(
+            /*size=*/2, tsl::criticality::Criticality::kCritical);
+        TF_ASSERT_OK(queue.Schedule(&high_priority_task));
+        auto low_priority_task = std::make_unique<FakeTask>(
+            /*size=*/3, tsl::criticality::Criticality::kSheddable,
+            /*done_notification=*/nullptr, std::move(low_priority_status));
+        TF_ASSERT_OK(queue.Schedule(&low_priority_task));
+        std::unique_ptr<Batch<FakeTask>> batch = queue.ScheduleBatch();
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->size(), 2);
+        queue.ProcessBatch(std::move(batch), /*padding_task=*/{});
+        EXPECT_TRUE(queue.IsEmpty());
+      };
+
+  auto task_status = std::make_shared<absl::Status>();
+  schedule_tasks_and_process_batch(task_status);
+  EXPECT_EQ(task_status->code(), absl::StatusCode::kInternal);
+
+  consume_task = true;
+  schedule_tasks_and_process_batch(/*low_priority_status=*/nullptr);
+  EXPECT_EQ(subtask_status->code(), absl::StatusCode::kInternal);
+}
+
 TEST_P(SharedBatchSchedulerPriorityAwareTest, PreventDoubleSplitting) {
   if (!enable_input_batch_split()) {
     return;
@@ -5188,8 +5531,481 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest, OverridesDisablePaddingToFalse) {
   stop_teardown.Notify();
 }
 
+std::unique_ptr<FakeTask> MakePriorityTask(
+    size_t size, tsl::criticality::Criticality criticality,
+    int32_t latency_priority, std::optional<int64_t> admission_order,
+    std::shared_ptr<absl::Status> status_storage = nullptr) {
+  auto task = std::make_unique<FakeTask>(size, criticality,
+                                         /*done_notification=*/nullptr,
+                                         std::move(status_storage));
+  task->set_latency_priority(latency_priority);
+  task->set_admission_order(admission_order);
+  return task;
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       OrdersByCriticalityLatencyPriorityAndAdmissionOrder) {
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    std::vector<size_t> processed_task_sizes;
+    absl::Notification batch_processed;
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      for (int i = 0; i < batch->num_tasks(); ++i) {
+        processed_task_sizes.push_back(batch->task(i).size());
+      }
+      batch_processed.Notify();
+    };
+
+    // Delay batch threads startup so that all the tasks are scheduled before
+    // the threads start.
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Scheduler> scheduler,
+        CreateSharedBatchScheduler(
+            /*num_batch_threads=*/1, &env, /*rank_queues=*/false,
+            /*use_global_scheduler=*/false,
+            /*batch_threads_startup_delay_micros=*/100));
+
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/100,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/100);
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
+                            CreateQueue(scheduler, options, callback));
+
+    // The tasks are identified by their size.
+    auto schedule = [&](size_t size, Criticality criticality,
+                        int32_t latency_priority,
+                        std::optional<int64_t> admission_order) {
+      auto task = MakePriorityTask(size, criticality, latency_priority,
+                                   admission_order);
+      TF_EXPECT_OK(queue->Schedule(&task));
+    };
+    schedule(1, Criticality::kSheddable, 0, std::nullopt);
+    schedule(2, Criticality::kCritical, 0, std::nullopt);
+    schedule(3, Criticality::kCritical, 0, 5);
+    schedule(4, Criticality::kCritical, 0, 5);
+    schedule(5, Criticality::kCritical, 0, -1);
+    schedule(6, Criticality::kCritical, 0, 0);
+    schedule(7, Criticality::kCritical, 1, std::nullopt);
+    // A latency priority other than 1 is treated as 0.
+    schedule(8, Criticality::kCritical, 2, std::nullopt);
+    schedule(9, Criticality::kCriticalPlus, 0, std::nullopt);
+    schedule(10, Criticality::kSheddable, 1, std::nullopt);
+
+    env.BlockUntilThreadsAsleep(1);
+    env.AdvanceByMicroseconds(2000);
+    batch_processed.WaitForNotification();
+
+    // Higher criticality tasks first, then higher latency priority ones, then
+    // lower admission order ones with the tasks without one last, then the
+    // tasks scheduled first.
+    EXPECT_THAT(processed_task_sizes,
+                ElementsAre(9, 7, 5, 6, 3, 4, 2, 8, 10, 1));
+
+    start_teardown.Notify();
+  }
+  stop_teardown.Notify();
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       EvictsOnlyLowerPriorityBandsAndPicksVictimByAdmissionOrder) {
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    CellReader<int64_t> evicted_task_count_reader(
+        "/tensorflow/serving/batching/priority_queue_evicted_task_count");
+    CellReader<int64_t> evicted_task_size_reader(
+        "/tensorflow/serving/batching/priority_queue_evicted_task_size");
+
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Scheduler> scheduler,
+        CreateSharedBatchScheduler(/*num_batch_threads=*/1, &env));
+
+    // The tasks stay in the queue until teardown: they do not fill a batch and
+    // the clock does not reach the batch timeout.
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/10,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/3);
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Queue> queue,
+        CreateQueue(scheduler, options,
+                    [](std::unique_ptr<Batch<FakeTask>> batch) {}));
+
+    // Schedules a task of size 1 with the given priority metadata and optional
+    // eviction status sink.
+    auto schedule = [&](Criticality criticality, int32_t latency_priority,
+                        std::optional<int64_t> admission_order,
+                        std::shared_ptr<absl::Status> eviction_status) {
+      auto task = MakePriorityTask(/*size=*/1, criticality, latency_priority,
+                                   admission_order, std::move(eviction_status));
+      return queue->Schedule(&task);
+    };
+
+    // Fill the queue with three (kCritical, LP=0) tasks: two with
+    // admission_order=2 at distinct timestamps and one with no admission order.
+    auto first_status = std::make_shared<absl::Status>();
+    TF_EXPECT_OK(schedule(Criticality::kCritical, 0, 2, first_status));
+    env.AdvanceByMicroseconds(1);
+    auto second_status = std::make_shared<absl::Status>();
+    TF_EXPECT_OK(schedule(Criticality::kCritical, 0, 2, second_status));
+    auto third_status = std::make_shared<absl::Status>();
+    TF_EXPECT_OK(
+        schedule(Criticality::kCritical, 0, std::nullopt, third_status));
+
+    // Tasks of the same (criticality, latency_priority) are rejected even when
+    // they have a smaller admission order (or have one while queued tasks have
+    // none): admission_order does not trigger intra-band eviction.
+    EXPECT_EQ(schedule(Criticality::kCritical, 0, std::nullopt, nullptr).code(),
+              absl::StatusCode::kUnavailable);
+    EXPECT_EQ(schedule(Criticality::kCritical, 0, 1, nullptr).code(),
+              absl::StatusCode::kUnavailable);
+    TF_EXPECT_OK(*first_status);
+    TF_EXPECT_OK(*second_status);
+    TF_EXPECT_OK(*third_status);
+    EXPECT_EQ(evicted_task_count_reader.Delta(
+                  std::string(kPriorityQueueEvictionReasonCriticality)),
+              0);
+    EXPECT_EQ(evicted_task_count_reader.Delta(
+                  std::string(kPriorityQueueEvictionReasonLatencyPriority)),
+              0);
+
+    // A task with higher latency priority (LP=1) evicts the LP=0 task that
+    // would be processed last: the third task, which has no admission order.
+    auto lp1_first_status = std::make_shared<absl::Status>();
+    TF_EXPECT_OK(
+        schedule(Criticality::kCritical, 1, std::nullopt, lp1_first_status));
+    EXPECT_THAT(*third_status,
+                absl_testing::StatusIs(
+                    absl::StatusCode::kUnavailable,
+                    AllOf(HasSubstr("Task evicted due to priority queue full."),
+                          HasSubstr("higher_latency_priority"))));
+    TF_EXPECT_OK(*first_status);
+    TF_EXPECT_OK(*second_status);
+
+    // A second LP=1 task evicts the remaining LP=0 task that would be
+    // processed last: the second task, which has the same admission order as
+    // the first task but arrived later.
+    auto lp1_second_status = std::make_shared<absl::Status>();
+    TF_EXPECT_OK(schedule(Criticality::kCritical, 1, 5, lp1_second_status));
+    EXPECT_THAT(*second_status,
+                absl_testing::StatusIs(
+                    absl::StatusCode::kUnavailable,
+                    AllOf(HasSubstr("Task evicted due to priority queue full."),
+                          HasSubstr("higher_latency_priority"))));
+    TF_EXPECT_OK(*first_status);
+    EXPECT_EQ(evicted_task_count_reader.Delta(
+                  std::string(kPriorityQueueEvictionReasonLatencyPriority)),
+              2);
+    EXPECT_EQ(evicted_task_size_reader.Delta(
+                  std::string(kPriorityQueueEvictionReasonLatencyPriority)),
+              2);
+
+    // A task with higher criticality (kCriticalPlus, LP=0) evicts the lowest
+    // (criticality, latency_priority) task: the remaining (kCritical, LP=0)
+    // task (`first_status`), reporting higher_criticality as the reason.
+    TF_EXPECT_OK(
+        schedule(Criticality::kCriticalPlus, 0, std::nullopt, nullptr));
+    EXPECT_THAT(*first_status,
+                absl_testing::StatusIs(
+                    absl::StatusCode::kUnavailable,
+                    AllOf(HasSubstr("Task evicted due to priority queue full."),
+                          HasSubstr("higher_criticality"))));
+    TF_EXPECT_OK(*lp1_first_status);
+    TF_EXPECT_OK(*lp1_second_status);
+
+    // Another kCriticalPlus task evicts the (kCritical, LP=1) task with no
+    // admission order (`lp1_first_status`), keeping `lp1_second_status`.
+    TF_EXPECT_OK(
+        schedule(Criticality::kCriticalPlus, 0, std::nullopt, nullptr));
+    EXPECT_THAT(*lp1_first_status,
+                absl_testing::StatusIs(
+                    absl::StatusCode::kUnavailable,
+                    AllOf(HasSubstr("Task evicted due to priority queue full."),
+                          HasSubstr("higher_criticality"))));
+    TF_EXPECT_OK(*lp1_second_status);
+    EXPECT_EQ(evicted_task_count_reader.Delta(
+                  std::string(kPriorityQueueEvictionReasonCriticality)),
+              2);
+    EXPECT_EQ(evicted_task_size_reader.Delta(
+                  std::string(kPriorityQueueEvictionReasonCriticality)),
+              2);
+
+    start_teardown.Notify();
+  }
+  stop_teardown.Notify();
+}
+
+// Tests that a task times out even if it is not at the head of the queue.
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       TimeoutOfTaskBehindLowerAdmissionOrderTask) {
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    std::vector<size_t> processed_task_sizes;
+    absl::Notification batch_processed;
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      for (int i = 0; i < batch->num_tasks(); ++i) {
+        processed_task_sizes.push_back(batch->task(i).size());
+      }
+      batch_processed.Notify();
+    };
+
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Scheduler> scheduler,
+        CreateSharedBatchScheduler(/*num_batch_threads=*/1, &env));
+
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/10,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/10);
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
+                            CreateQueue(scheduler, options, callback));
+
+    // The tasks are identified by their size.
+    auto older_task = MakePriorityTask(/*size=*/1, Criticality::kCritical,
+                                       /*latency_priority=*/0,
+                                       /*admission_order=*/2);
+    TF_EXPECT_OK(queue->Schedule(&older_task));
+
+    env.AdvanceByMicroseconds(600);
+    auto newer_task = MakePriorityTask(/*size=*/2, Criticality::kCritical,
+                                       /*latency_priority=*/0,
+                                       /*admission_order=*/1);
+    TF_EXPECT_OK(queue->Schedule(&newer_task));
+
+    // The older task times out. The newer one is ahead of it in the queue and
+    // has not timed out.
+    env.AdvanceByMicroseconds(401);
+    EXPECT_TRUE(
+        batch_processed.WaitForNotificationWithTimeout(absl::Seconds(10)));
+    EXPECT_THAT(processed_task_sizes, ElementsAre(2, 1));
+
+    start_teardown.Notify();
+  }
+  stop_teardown.Notify();
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       SplitTaskKeepsLatencyPriorityAndAdmissionOrder) {
+  if (!enable_input_batch_split()) {
+    return;
+  }
+
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    // The admission order and size of the tasks of each batch.
+    std::vector<std::vector<std::pair<int64_t, size_t>>> batches;
+    absl::Notification all_processed;
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      std::vector<std::pair<int64_t, size_t>>& tasks = batches.emplace_back();
+      for (int i = 0; i < batch->num_tasks(); ++i) {
+        tasks.emplace_back(*batch->task(i).admission_order(),
+                           batch->task(i).size());
+      }
+      if (batches.size() == 3) all_processed.Notify();
+    };
+
+    // Delay batch threads startup so that all the tasks are scheduled before
+    // the threads start.
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Scheduler> scheduler,
+        CreateSharedBatchScheduler(
+            /*num_batch_threads=*/1, &env, /*rank_queues=*/false,
+            /*use_global_scheduler=*/false,
+            /*batch_threads_startup_delay_micros=*/100));
+
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/4,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/20);
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Queue> queue,
+                            CreateQueue(scheduler, options, callback));
+
+    auto first_task = MakePriorityTask(/*size=*/6, Criticality::kCritical,
+                                       /*latency_priority=*/1,
+                                       /*admission_order=*/1);
+    TF_EXPECT_OK(queue->Schedule(&first_task));
+    auto second_task = MakePriorityTask(/*size=*/4, Criticality::kCritical,
+                                        /*latency_priority=*/1,
+                                        /*admission_order=*/2);
+    TF_EXPECT_OK(queue->Schedule(&second_task));
+
+    env.BlockUntilThreadsAsleep(1);
+    env.AdvanceByMicroseconds(2000);
+    all_processed.WaitForNotification();
+
+    // The rest of the first task, which does not fit in the first batch, is
+    // processed before the second task.
+    EXPECT_THAT(batches, ElementsAre(ElementsAre(Pair(1, 4)),
+                                     ElementsAre(Pair(1, 2), Pair(2, 2)),
+                                     ElementsAre(Pair(2, 2))));
+
+    start_teardown.Notify();
+  }
+  stop_teardown.Notify();
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       RankQueuesByLatencyPriorityAndAdmissionOrder) {
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    std::vector<size_t> processed_task_sizes;
+    absl::Notification all_processed;
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      processed_task_sizes.push_back(batch->task(0).size());
+      if (processed_task_sizes.size() == 3) all_processed.Notify();
+    };
+
+    // Rank queues = true.
+    // Delay batch threads startup so that all the tasks are scheduled before
+    // the threads start.
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Scheduler> scheduler,
+        CreateSharedBatchScheduler(
+            /*num_batch_threads=*/1, &env,
+            /*rank_queues=*/true, /*use_global_scheduler=*/false,
+            /*batch_threads_startup_delay_micros=*/100));
+
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/10,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/20);
+    std::vector<std::unique_ptr<Queue>> queues(3);
+    for (std::unique_ptr<Queue>& queue : queues) {
+      TF_ASSERT_OK_AND_ASSIGN(queue, CreateQueue(scheduler, options, callback));
+    }
+
+    // Each queue has one task, identified by its size.
+    auto task = MakePriorityTask(/*size=*/1, Criticality::kCritical,
+                                 /*latency_priority=*/0, /*admission_order=*/2);
+    TF_EXPECT_OK(queues[0]->Schedule(&task));
+    task = MakePriorityTask(/*size=*/2, Criticality::kCritical,
+                            /*latency_priority=*/0, /*admission_order=*/1);
+    TF_EXPECT_OK(queues[1]->Schedule(&task));
+    task = MakePriorityTask(/*size=*/3, Criticality::kCritical,
+                            /*latency_priority=*/1, /*admission_order=*/3);
+    TF_EXPECT_OK(queues[2]->Schedule(&task));
+
+    env.BlockUntilThreadsAsleep(1);
+    env.AdvanceByMicroseconds(2000);
+    all_processed.WaitForNotification();
+
+    // The queue of the higher latency priority task first, then the queue of
+    // the lower admission order task.
+    EXPECT_THAT(processed_task_sizes, ElementsAre(3, 2, 1));
+
+    start_teardown.Notify();
+  }
+  stop_teardown.Notify();
+}
+
+TEST_P(SharedBatchSchedulerPriorityAwareTest,
+       PriorityQueueStateSumsLatencyPriorities) {
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<Scheduler> scheduler,
+        CreateSharedBatchScheduler(/*num_batch_threads=*/1, &env));
+
+    // The tasks stay in the queue until teardown: they do not fill a batch and
+    // the clock does not advance.
+    QueueOptions options = CreatePriorityAwareQueueOptions(
+        /*max_execution_batch_size=*/10,
+        /*batch_timeout_micros=*/1000, /*max_queue_depth=*/10);
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Queue> queue,
+        CreateQueue(scheduler, options,
+                    [](std::unique_ptr<Batch<FakeTask>> batch) {}));
+
+    auto task = MakePriorityTask(/*size=*/2, Criticality::kCritical,
+                                 /*latency_priority=*/0, std::nullopt);
+    TF_EXPECT_OK(queue->Schedule(&task));
+    task = MakePriorityTask(/*size=*/3, Criticality::kCritical,
+                            /*latency_priority=*/1, std::nullopt);
+    TF_EXPECT_OK(queue->Schedule(&task));
+
+    std::optional<PriorityQueueState> state = queue->GetPriorityQueueState();
+    EXPECT_TRUE(state.has_value());
+    if (state.has_value()) {
+      EXPECT_EQ(state->num_tasks.at(Criticality::kCritical), 2);
+      EXPECT_EQ(state->size.at(Criticality::kCritical), 5);
+    }
+
+    start_teardown.Notify();
+  }
+  stop_teardown.Notify();
+}
+
 INSTANTIATE_TEST_SUITE_P(Parameter, SharedBatchSchedulerPriorityAwareTest,
                          ::testing::Bool());
+
+// A task type that does not derive from BatchTask has no criticality, latency
+// priority, or admission order. The priority-aware scheduler should process
+// such tasks in FIFO order.
+TEST(SharedBatchSchedulerPriorityAwareCriticalitylessTaskTest,
+     SchedulesTasksInFifoOrder) {
+  using CriticalitylessScheduler =
+      SharedBatchScheduler<FakeTaskWithoutCriticality>;
+
+  bool callback_called = false;
+  auto callback =
+      [&](std::unique_ptr<Batch<FakeTaskWithoutCriticality>> batch) {
+        callback_called = true;
+        ASSERT_TRUE(batch->IsClosed());
+        ASSERT_EQ(3, batch->num_tasks());
+        EXPECT_EQ(2, batch->task(0).size());
+        EXPECT_EQ(3, batch->task(1).size());
+        EXPECT_EQ(5, batch->task(2).size());
+      };
+  {
+    CriticalitylessScheduler::Options options;
+    options.num_batch_threads = 1;
+    std::shared_ptr<CriticalitylessScheduler> scheduler;
+    TF_ASSERT_OK(CriticalitylessScheduler::Create(options, &scheduler));
+
+    CriticalitylessScheduler::QueueOptions queue_options;
+    queue_options.enable_priority_aware_batch_scheduler = true;
+    queue_options.max_execution_batch_size = 10;
+    queue_options.input_batch_size_limit = 10;
+    queue_options.batch_timeout_micros = 1000 * 1000;
+    queue_options.priority_aware_scheduler_options.max_queue_depth = 10;
+    queue_options.batch_padding_policy = kPadUpPolicy;
+
+    std::unique_ptr<BatchScheduler<FakeTaskWithoutCriticality>> queue;
+    TF_ASSERT_OK(scheduler->AddQueue(queue_options, callback, &queue));
+
+    // The task sizes sum to max_execution_batch_size, so the batch is
+    // schedulable without waiting for the timeout.
+    ScheduleTaskWithoutCriticality(2, queue.get());
+    ScheduleTaskWithoutCriticality(3, queue.get());
+    ScheduleTaskWithoutCriticality(5, queue.get());
+  }
+  EXPECT_TRUE(callback_called);
+}
 
 TEST(SharedBatchSchedulerPriorityPolicyTest,
      WarmupTasksProcessedBySeparateThreadPool) {

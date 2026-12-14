@@ -17,21 +17,24 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_CORE_AUTOTUNER_TRITON_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/gpu/matmul_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -52,8 +55,9 @@ class TritonBackend : public GpuCodegenBackend {
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
   GetSupportedConfigs(const HloInstruction& instr) override;
 
-  absl::StatusOr<std::vector<EstimatedConfig>> GetSupportedConfigsWithEstimates(
-      const HloInstruction& instr) override;
+  absl::StatusOr<std::vector<std::optional<absl::Duration>>> EstimateConfigs(
+      const HloInstruction& instr,
+      absl::Span<const BackendConfig* absl_nonnull const> configs) override;
 
   absl::StatusOr<std::unique_ptr<BackendConfig>> GetDefaultConfig(
       const HloInstruction& instr) override;

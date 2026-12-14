@@ -330,9 +330,9 @@ void convertShardedToUnreduced(sdy::ShardedToUnreducedOp op,
         RankedTensorType outputType =
             outSharding.getLocalTensorType(paddedGlobalType, mesh);
 
-        Value zero = stablehlo::ConstantOp::create(
-            blockBuilder, loc,
-            blockBuilder.getZeroAttr(outputType.getElementType()));
+        Value zero = sdy::createZeroConstant(
+            loc, RankedTensorType::get({}, outputType.getElementType()),
+            blockBuilder);
         Value broadcast = stablehlo::BroadcastOp::create(
             blockBuilder, loc, outputType, zero, outputType.getShape());
 
@@ -352,21 +352,19 @@ void convertShardedToUnreduced(sdy::ShardedToUnreducedOp op,
             continue;
           }
 
-          Value offset, prevAxisSize;
+          Value offset;
           for (AxisRefAttr axis : op.getAxes()[dim].getValue()) {
             CHECK(!axis.getSubAxisInfo()) << "Sub-axes not supported in "
                                              "ShardedToUnreducedOp.";
             StringRef axisName = axis.getName();
-            if (prevAxisSize == nullptr) {
+            if (offset == nullptr) {
               offset = axisCoordinates[axisName];
             } else {
               offset = stablehlo::MulOp::create(blockBuilder, loc, offset,
-                                                prevAxisSize);
+                                                axisSizes[axisName]);
               offset = stablehlo::AddOp::create(blockBuilder, loc, offset,
                                                 axisCoordinates[axisName]);
             }
-
-            prevAxisSize = axisSizes[axisName];
           }
 
           if (useI64) {
@@ -424,8 +422,9 @@ void convertReplicatedToUnreduced(sdy::ReplicatedToUnreducedOp op,
         CHECK(pred != nullptr) << "No replicated-to-unreduced axes.";
 
         RankedTensorType type = mlir::cast<RankedTensorType>(arg.getType());
-        Value zeroVal = stablehlo::ConstantOp::create(
-            blockBuilder, loc, blockBuilder.getZeroAttr(type.getElementType()));
+        Value zeroVal = sdy::createZeroConstant(
+            loc, RankedTensorType::get({}, type.getElementType()),
+            blockBuilder);
         Value zeroBroadcast = stablehlo::BroadcastOp::create(
             blockBuilder, loc, type, zeroVal, type.getShape());
         return stablehlo::SelectOp::create(blockBuilder, loc, pred, arg,
