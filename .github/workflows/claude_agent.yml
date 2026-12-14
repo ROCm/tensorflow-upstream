@@ -192,6 +192,16 @@ jobs:
           PATCH_FILE="$RUNNER_TEMP/claude_fix.patch"
           PR_TITLE="$(jq -r '.pr_title // "[WIP] Automated change"' "$RUNNER_TEMP/claude_result.json")"
 
+          # Claude's own edits are still live in the working tree (that's
+          # what claude_fix.patch was diffed from) - discard them and
+          # re-apply the captured patch from a clean HEAD instead, so what
+          # gets committed is exactly what the patch says, not whatever's
+          # incidentally sitting on disk. Skipping this is what made `git
+          # apply` fail here before: applying a diff to a tree that
+          # already reflects it can't match the patch's context lines.
+          git checkout -- .
+          git clean -fd
+
           if ! git apply --check "$PATCH_FILE"; then
             echo "::error::Proposed patch no longer applies cleanly - needs a human look." >&2
             exit 1
