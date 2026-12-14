@@ -161,6 +161,7 @@ absl::StatusOr<HloInstruction*> ChooseIdentityValue(HloInstruction* inst,
     case HloOpcode::kConcatenate:
     case HloOpcode::kReshape:
     case HloOpcode::kReverse:
+    case HloOpcode::kShuffle:
     case HloOpcode::kTuple:
     case HloOpcode::kAllReduce:
     case HloOpcode::kReduceScatter:
@@ -883,7 +884,7 @@ absl::StatusOr<bool> RewriteReverse(
   Shape pad_shape = reverse_shape;
   for (int i = 0; i < reverse_shape.dimensions().size(); ++i) {
     auto dimension = padding.add_dimensions();
-    if (dynamic_reverse_dims.count(i) > 0) {
+    if (dynamic_reverse_dims.contains(i)) {
       dimension->set_edge_padding_low(0);
       dimension->set_edge_padding_high(reverse_shape.dimensions(i));
       dimension->set_interior_padding(0);
@@ -898,7 +899,7 @@ absl::StatusOr<bool> RewriteReverse(
   std::vector<HloInstruction*> start_indices;
   start_indices.reserve(reverse_shape.dimensions().size());
   for (int i = 0; i < reverse_shape.dimensions().size(); ++i) {
-    if (dynamic_reverse_dims.count(i) > 0) {
+    if (dynamic_reverse_dims.contains(i)) {
       // Start at bound_size - dynamic_size.
       HloInstruction* bound_size =
           reverse->AddInstruction(HloInstruction::CreateConstant(
@@ -1122,8 +1123,8 @@ absl::StatusOr<bool> RewriteDynamicConvolutionKernelGrad(
     DynamicDimensionInference* dynamic_dimension_inference) {
   HloInstruction* activations = custom_call_conv->mutable_operand(0);
   HloInstruction* gradients = custom_call_conv->mutable_operand(1);
-  TF_RET_CHECK(dynamic_dimension_inference->HasDynamicDimension(activations));
-  TF_RET_CHECK(dynamic_dimension_inference->HasDynamicDimension(gradients));
+  TF_RET_CHECK(dynamic_dimension_inference->HasDynamicDimension(activations) ==
+               dynamic_dimension_inference->HasDynamicDimension(gradients));
   Window window = custom_call_conv->window();
   auto dnums = custom_call_conv->convolution_dimension_numbers();
   HloInstruction* zero =
@@ -1463,13 +1464,12 @@ absl::StatusOr<bool> RewriteDynamicSort(
   sort_comp->set_root_instruction(new_root);
   if (sort->shape().IsTuple()) {
     // For sort that is already tuple, simply add another result to the tuple.
-    *sort->mutable_shape()->add_tuple_shapes() =
-        ShapeUtil::ChangeElementType(operand_shape, PRED);
+    *sort->mutable_shape()->add_tuple_shapes() = lt->shape();
   } else {
     auto sort_users = sort->users();
     auto sort_clone = hlo->AddInstruction(sort->Clone());
-    *sort_clone->mutable_shape() = ShapeUtil::MakeTupleShape(
-        {sort->shape(), ShapeUtil::ChangeElementType(operand_shape, PRED)});
+    *sort_clone->mutable_shape() =
+        ShapeUtil::MakeTupleShape({sort->shape(), lt->shape()});
     auto rewritten_sort = hlo->AddInstruction(
         HloInstruction::CreateGetTupleElement(sort->shape(), sort_clone, 0));
     for (HloInstruction* user : sort_users) {
@@ -2136,6 +2136,14 @@ absl::StatusOr<bool> DynamicPadder::RunImpl(
   XLA_VLOG_LINES(2, module->ToString());
 
   bool has_dynamic = [&]() {
+    static constexpr absl::string_view kDynamicCustomCalls[] = {
+        "SetBound",
+        "DynamicConvolutionInputGrad",
+        "DynamicConvolutionForward",
+        "DynamicConvolutionKernelGrad",
+        "DynamicReduceWindowSamePadding",
+        "DynamicSelectAndScatterSamePadding",
+    };
     for (HloComputation* computation :
          module->computations(execution_threads)) {
       for (HloInstruction* instruction : computation->instructions()) {
@@ -2144,7 +2152,8 @@ absl::StatusOr<bool> DynamicPadder::RunImpl(
         }
         if (instruction->opcode() == HloOpcode::kSetDimensionSize ||
             instruction->opcode() == HloOpcode::kGetDimensionSize ||
-            instruction->IsCustomCall("SetBound")) {
+            instruction->opcode() == HloOpcode::kDynamicReshape ||
+            instruction->IsCustomCall(kDynamicCustomCalls)) {
           return true;
         }
       }
