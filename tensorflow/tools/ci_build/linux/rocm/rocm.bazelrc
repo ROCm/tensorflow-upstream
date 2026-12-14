@@ -5,6 +5,12 @@
 # via a single `try-import` line in the root .bazelrc - mirrors the same
 # pattern already used for XLA's own ROCm config
 # (third_party/xla/build_tools/rocm/rocm_xla.bazelrc).
+#
+# `rocm_ci_hermetic_amd` (not `rocm_ci_hermetic`): upstream's own, unrelated
+# `.bazelrc` still defines `common:rocm_ci_hermetic` with different flags -
+# restored byte-for-byte in the root .bazelrc so future upstream edits there
+# merge cleanly instead of reconflicting every sync. Keep this name distinct
+# from upstream's to avoid both stanzas silently combining.
 
 common:rocm_base --copt=-Wno-gnu-offsetof-extensions
 common:rocm_base --repo_env TF_NEED_ROCM=1
@@ -30,11 +36,11 @@ common:rocm_clang_hermetic --@local_config_rocm//rocm:rocm_path_type=hermetic
 common:rocm_clang_hermetic --strategy=CppLink=local
 common:rocm_clang_hermetic --@rules_ml_toolchain//common:static_libcxx=False
 
-common:rocm_ci_hermetic --@rules_ml_toolchain//common:enable_xla_test_global_symbol_version=True
-common:rocm_ci_hermetic --config=rocm_clang_hermetic
-common:rocm_ci_hermetic --repo_env=SYSROOT_DIST=linux_glibc_2_35
-common:rocm_ci_hermetic --@local_config_rocm//rocm:rocm_path_type=hermetic
-common:rocm_ci_hermetic --copt="-Wno-error=unused-command-line-argument"
+common:rocm_ci_hermetic_amd --@rules_ml_toolchain//common:enable_xla_test_global_symbol_version=True
+common:rocm_ci_hermetic_amd --config=rocm_clang_hermetic
+common:rocm_ci_hermetic_amd --repo_env=SYSROOT_DIST=linux_glibc_2_35
+common:rocm_ci_hermetic_amd --@local_config_rocm//rocm:rocm_path_type=hermetic
+common:rocm_ci_hermetic_amd --copt="-Wno-error=unused-command-line-argument"
 
 
 common:rocm_cache --remote_cache="grpcs://cas.bb-rbe.amd.com"

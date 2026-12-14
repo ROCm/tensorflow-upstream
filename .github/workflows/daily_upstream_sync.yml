@@ -200,7 +200,7 @@ jobs:
           # real per-PR CI does. $ROCM_DISTRO_URL/$ROCM_DISTRO_HASH below
           # are deliberately unexpanded here (single-quoted) - they resolve
           # inside check_patch.yml's own job, which sets them.
-          BUILD_COMMAND='bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.bazelrc build -k --config=rocm_ci_hermetic --config=rocm_cache --config=sigbuild_local_cache --repo_env=ROCM_DISTRO_URL="$ROCM_DISTRO_URL" --repo_env=ROCM_DISTRO_HASH="$ROCM_DISTRO_HASH" --repo_env=ROCM_PATH="" -- //tensorflow/...'
+          BUILD_COMMAND='bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.bazelrc build -k --config=rocm_ci_hermetic_amd --config=rocm_cache --config=sigbuild_local_cache --repo_env=ROCM_DISTRO_URL="$ROCM_DISTRO_URL" --repo_env=ROCM_DISTRO_HASH="$ROCM_DISTRO_HASH" --repo_env=ROCM_PATH="" -- //tensorflow/...'
 
           for i in $(seq 1 "$MAX_ITERATIONS"); do
             if [ "$i" -gt 1 ]; then

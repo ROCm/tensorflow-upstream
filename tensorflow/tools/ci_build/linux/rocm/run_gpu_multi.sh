@@ -53,7 +53,7 @@ else
     echo "No amd-smi: building against the hermetic ROCm toolchain."
 
     # CI: the hermetic ROCm distro and the shared cache.
-    ROCM_CONFIG_FLAGS=(--config=rocm_ci_hermetic --config=rocm_cache)
+    ROCM_CONFIG_FLAGS=(--config=rocm_ci_hermetic_amd --config=rocm_cache)
     ROCM_REPO_ENV_FLAGS=(
         --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}"
         --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}"
