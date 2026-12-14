@@ -73,7 +73,15 @@ on:
 jobs:
   fix:
     name: Fix remaining failing tests
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: this job invokes `claude -p` in a loop, which
+    # needs to reach the internal LLM gateway (ANTHROPIC_BASE_URL) - only
+    # routable from self-hosted ROCm runners, not GitHub-hosted ones
+    # (confirmed by a real failure on claude_agent.yml's respond-to-mention
+    # job, which had this same mistake: "API Error: Can't reach the API
+    # server - check your internet or DNS (ENOTFOUND)" on ubuntu-latest).
+    # This job itself doesn't need GPU - test_sync_branch.yml, dispatched
+    # separately, runs on linux-tensorflow-mi250-4 for that.
+    runs-on: linux-tensorflow-cpu
     timeout-minutes: 1440
     permissions:
       contents: write
@@ -110,6 +118,14 @@ jobs:
         run: |
           git config user.name "rocm-tf-ci[bot]"
           git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      # linux-tensorflow-cpu has no Node.js/npm preinstalled - setup-node,
+      # not apt, so this doesn't depend on the runner image being
+      # Debian-based or root-privileged.
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
 
       - name: Install Claude Code CLI
         run: npm install -g @anthropic-ai/claude-code

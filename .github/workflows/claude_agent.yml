@@ -84,7 +84,12 @@ jobs:
   respond-to-mention:
     name: "Respond: #${{ needs.collect-mention-target.outputs.issue_number }}"
     needs: collect-mention-target
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: this job invokes `claude -p`, which needs to reach
+    # the internal LLM gateway (ANTHROPIC_BASE_URL) - only routable from
+    # self-hosted ROCm runners, not GitHub-hosted ones (confirmed by a real
+    # failure: "API Error: Can't reach the API server - check your
+    # internet or DNS (ENOTFOUND)" when this ran on ubuntu-latest).
+    runs-on: linux-tensorflow-cpu
     timeout-minutes: 60
     permissions:
       contents: write
@@ -118,6 +123,14 @@ jobs:
         run: |
           git config user.name "rocm-tf-ci[bot]"
           git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      # linux-tensorflow-cpu has no Node.js/npm preinstalled - setup-node,
+      # not apt, so this doesn't depend on the runner image being
+      # Debian-based or root-privileged.
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
 
       - name: Install Claude Code CLI
         run: npm install -g @anthropic-ai/claude-code
