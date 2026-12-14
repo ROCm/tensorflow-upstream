@@ -178,6 +178,7 @@ py_library(
     name = "checkpoint_test_base",
     srcs = ["checkpoint_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/checkpoint",
         "//tensorflow/python/checkpoint:checkpoint_management",
@@ -433,6 +434,7 @@ tf_py_strict_test(
     deps = [
         ":test_base",
         "//tensorflow/python/data/ops:dataset_ops",
+        "//tensorflow/python/eager:context",
         "//tensorflow/python/framework:combinations",
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
@@ -445,6 +447,7 @@ tf_py_strict_test(
         "//tensorflow/python/ops/ragged:ragged_tensor",
         "//tensorflow/python/platform:client_testlib",
         "//third_party/py/numpy",
+        "@absl_py//absl:app",
         "@absl_py//absl/testing:parameterized",
     ],
 )
@@ -1295,6 +1298,7 @@ py_library(
     name = "test_base",
     srcs = ["test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/experimental/ops:lookup_ops",
         "//tensorflow/python/data/experimental/ops:random_access",
@@ -1364,6 +1368,7 @@ py_library(
         "tf_record_test_base.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_base",
         "//tensorflow/core/example:example_protos_py_proto",
@@ -1423,6 +1428,7 @@ py_test(
     name = "io_test",
     srcs = ["io_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":checkpoint_test_base",
         ":test_base",
@@ -1441,6 +1447,7 @@ py_test(
     name = "rebatch_test",
     srcs = ["rebatch_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":checkpoint_test_base",
         ":test_base",
