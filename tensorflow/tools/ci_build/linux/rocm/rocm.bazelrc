@@ -1,0 +1,45 @@
+# ROCm-specific Bazel config, kept out of the root .bazelrc on purpose: that
+# file is also edited by every tensorflow/tensorflow upstream sync, and
+# keeping ROCm's own config stanzas here instead avoids merge conflicts in
+# a file conflict-resolution tooling can't always edit directly. Pulled in
+# via a single `try-import` line in the root .bazelrc - mirrors the same
+# pattern already used for XLA's own ROCm config
+# (third_party/xla/build_tools/rocm/rocm_xla.bazelrc).
+
+common:rocm_base --copt=-Wno-gnu-offsetof-extensions
+common:rocm_base --repo_env TF_NEED_ROCM=1
+common:rocm_base --define=using_rocm_hipcc=true
+common:rocm_base --define=tensorflow_mkldnn_contraction_kernel=0
+common:rocm_base --action_env=HIPCC_COMPILE_FLAGS_APPEND="--offload-compress"
+common:rocm_base --repo_env=TF_ROCM_AMDGPU_TARGETS="gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1101,gfx1102,gfx1103,gfx1200,gfx1201,gfx1250"
+common:rocm_base --@rules_ml_toolchain//common:stdlib=libstdc++
+common:rocm_base --@rules_ml_toolchain//common:static_libcxx=False
+
+common:rocm_clang_local --config=rocm_base
+common:rocm_clang_local --config=clang_local
+common:rocm_clang_local --extra_toolchains=@local_config_rocm//crosstool:toolchain-linux-x86_64
+common:rocm_clang_local --action_env=CLANG_COMPILER_PATH="/usr/lib/llvm-18/bin/clang"
+
+# ROCm with hermetic toolchain from rules_ml_toolchain
+common:rocm_clang_hermetic --config=rocm_base
+common:rocm_clang_hermetic --@rules_ml_toolchain//common:enable_rocm=True
+common:rocm_clang_hermetic --@rules_ml_toolchain//common:enable_cuda=False
+common:rocm_clang_hermetic --@rules_ml_toolchain//common:enable_sycl=False
+common:rocm_clang_hermetic --@rules_ml_toolchain//common:enable_hermetic_cc=True
+common:rocm_clang_hermetic --@local_config_rocm//rocm:rocm_path_type=hermetic
+common:rocm_clang_hermetic --strategy=CppLink=local
+common:rocm_clang_hermetic --@rules_ml_toolchain//common:static_libcxx=False
+
+common:rocm_ci_hermetic --@rules_ml_toolchain//common:enable_xla_test_global_symbol_version=True
+common:rocm_ci_hermetic --config=rocm_clang_hermetic
+common:rocm_ci_hermetic --repo_env=SYSROOT_DIST=linux_glibc_2_35
+common:rocm_ci_hermetic --@local_config_rocm//rocm:rocm_path_type=hermetic
+common:rocm_ci_hermetic --copt="-Wno-error=unused-command-line-argument"
+
+
+common:rocm_cache --remote_cache="grpcs://cas.bb-rbe.amd.com"
+common:rocm_cache --tls_client_certificate="/data/bb-rbe-client.crt"
+common:rocm_cache --tls_client_key="/data/bb-rbe-client.key"
+common:rocm_cache --tls_certificate="/data/bb-rbe-ca.crt"
+common:rocm_cache --remote_timeout=3600
+common:rocm_cache --remote_cache_compression
