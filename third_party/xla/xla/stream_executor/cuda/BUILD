@@ -61,10 +61,7 @@ load(
 )
 load(
     "//xla/tsl/platform/default:cuda_build_defs.bzl",
-<<<<<<< HEAD
-=======
     "cuda_gpu_architectures",
->>>>>>> tf-upstream/master
     "if_cuda_is_configured",
     "if_cuda_newer_than",
 )
