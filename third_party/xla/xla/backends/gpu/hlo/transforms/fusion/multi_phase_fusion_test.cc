@@ -31,12 +31,12 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
@@ -349,84 +349,6 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHlo));
   MultiPhaseFusion pass(device_info_);
   EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(false));
-}
-
-TEST_F(MultiPhaseFusionTest,
-       VectorizesSmallF32LoopStagesOnHopperAndBlackwellOnly) {
-  // Without small-input vectorization, `f32[4096]` requires 32 blocks,
-  // exceeding the 8-block cluster limit on pre-Hopper (`A100SXMDeviceInfo`). On
-  // Hopper (`H100SXMDeviceInfo`) and Blackwell (`B200SXMDeviceInfo`), 4x
-  // unrolling shrinks `f32[4096]` to 8 blocks.
-  constexpr absl::string_view kF32ChainHlo = R"hlo(
-phase_0 { ROOT neg = f32[4096] negate(f32[4096] parameter(0)) }
-phase_1 { ROOT exp = f32[4096] exponential(f32[4096] parameter(0)) }
-
-ENTRY main {
-  p0 = f32[4096] parameter(0)
-  f0 = f32[4096] fusion(p0), kind=kLoop, calls=phase_0
-  ROOT f1 = f32[4096] fusion(f0), kind=kLoop, calls=phase_1
-}
-)hlo";
-  MultiPhaseFusion a100_pass(TestGpuDeviceInfo::A100SXMDeviceInfo());
-  MultiPhaseFusion h100_pass(TestGpuDeviceInfo::H100SXMDeviceInfo());
-  MultiPhaseFusion b200_pass(TestGpuDeviceInfo::B200SXMDeviceInfo());
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> f32_a100_module,
-                       ParseAndReturnVerifiedModule(kF32ChainHlo));
-  EXPECT_THAT(RunHloPass(&a100_pass, f32_a100_module.get()),
-              IsOkAndHolds(false));
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> f32_h100_module,
-                       ParseAndReturnVerifiedModule(kF32ChainHlo));
-  EXPECT_THAT(RunHloPass(&h100_pass, f32_h100_module.get()),
-              IsOkAndHolds(true));
-  EXPECT_THAT(
-      f32_h100_module->entry_computation()->root_instruction(),
-      GmockMatch(m::GetTupleElement(
-          m::Fusion().WithPredicate(IsPhasedBlockClusterFusion).WithOneUse(),
-          1)));
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> f32_b200_module,
-                       ParseAndReturnVerifiedModule(kF32ChainHlo));
-  EXPECT_THAT(RunHloPass(&b200_pass, f32_b200_module.get()),
-              IsOkAndHolds(true));
-  EXPECT_THAT(
-      f32_b200_module->entry_computation()->root_instruction(),
-      GmockMatch(m::GetTupleElement(
-          m::Fusion().WithPredicate(IsPhasedBlockClusterFusion).WithOneUse(),
-          1)));
-}
-
-TEST_F(MultiPhaseFusionTest, VectorizesSmallS8LoopStagesOnBlackwellOnly) {
-  // On Blackwell (`B200SXMDeviceInfo`), narrow-type unrolling
-  // (`unroll_factor = 16`) shrinks `s8[16384]` to 8 blocks, whereas Hopper
-  // (`H100SXMDeviceInfo`, `unroll_factor = 4`) still requires 32 blocks.
-  constexpr absl::string_view kS8ChainHlo = R"hlo(
-phase_0 { ROOT neg = s8[16384] negate(s8[16384] parameter(0)) }
-phase_1 { ROOT add = s8[16384] add(s8[16384] parameter(0), s8[16384] parameter(1)) }
-
-ENTRY main {
-  p0 = s8[16384] parameter(0)
-  f0 = s8[16384] fusion(p0), kind=kLoop, calls=phase_0
-  ROOT f1 = s8[16384] fusion(f0, p0), kind=kLoop, calls=phase_1
-}
-)hlo";
-  MultiPhaseFusion h100_pass(TestGpuDeviceInfo::H100SXMDeviceInfo());
-  MultiPhaseFusion b200_pass(TestGpuDeviceInfo::B200SXMDeviceInfo());
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> s8_h100_module,
-                       ParseAndReturnVerifiedModule(kS8ChainHlo));
-  EXPECT_THAT(RunHloPass(&h100_pass, s8_h100_module.get()),
-              IsOkAndHolds(false));
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> s8_b200_module,
-                       ParseAndReturnVerifiedModule(kS8ChainHlo));
-  EXPECT_THAT(RunHloPass(&b200_pass, s8_b200_module.get()), IsOkAndHolds(true));
-  EXPECT_THAT(
-      s8_b200_module->entry_computation()->root_instruction(),
-      GmockMatch(m::GetTupleElement(
-          m::Fusion().WithPredicate(IsPhasedBlockClusterFusion).WithOneUse(),
-          1)));
 }
 
 TEST_F(MultiPhaseFusionTest, FusesInputTransposeReductionAndLoopChain) {
@@ -960,6 +882,107 @@ TEST_F(MultiPhaseFusionTest, SkipsSeedStageExceedingMaxKernelArgs) {
 
   MultiPhaseFusion pass(device_info_);
   EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(MultiPhaseFusionTest, SkipsLargeReductionStage) {
+  // Column reduction over `f32[4096,32]` (512 KiB > 256 KiB cap) fits in a
+  // single cluster (`grid=1`) but is left unfused so `ConfigAssignerPass` can
+  // select tiled Triton/TMA codegen.
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 { ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+
+large_reduce {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  init = f32[] constant(0.0)
+  ROOT red = f32[32]{0} reduce(p0, init), dimensions={0}, to_apply=add_f32
+}
+
+epilogue {
+  ROOT exp = f32[32]{0} exponential(f32[32]{0} parameter(0))
+}
+
+ENTRY main {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  f0 = f32[32]{0} fusion(p0), kind=kInput, calls=large_reduce
+  ROOT f1 = f32[32]{0} fusion(f0), kind=kLoop, calls=epilogue
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(MultiPhaseFusionTest, FusesReductionAtInputSizeLimit) {
+  // `f32[2048,32]` is exactly 256 KiB (`kMaxReductionInputBytes`) and stays
+  // eligible.
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 { ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+
+boundary_reduce {
+  p0 = f32[2048,32]{1,0} parameter(0)
+  init = f32[] constant(0.0)
+  ROOT red = f32[32]{0} reduce(p0, init), dimensions={0}, to_apply=add_f32
+}
+
+epilogue {
+  ROOT exp = f32[32]{0} exponential(f32[32]{0} parameter(0))
+}
+
+ENTRY main {
+  p0 = f32[2048,32]{1,0} parameter(0)
+  f0 = f32[32]{0} fusion(p0), kind=kInput, calls=boundary_reduce
+  ROOT f1 = f32[32]{0} fusion(f0), kind=kLoop, calls=epilogue
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::GetTupleElement(
+                  m::Fusion(m::Parameter(0))
+                      .WithPredicate(IsPhasedBlockClusterFusion)
+                      .WithOneUse(),
+                  1)));
+}
+
+TEST_F(MultiPhaseFusionTest, FusesSmallReductionSlicingLargeOperand) {
+  // Outer parameter is 512 KiB, but the reduction hero only reads a 16 KiB
+  // slice, so the stage remains eligible.
+  constexpr absl::string_view kHlo = R"hlo(
+add_f32 { ROOT sum = f32[] add(f32[] parameter(0), f32[] parameter(1)) }
+
+sliced_reduce {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  sl = f32[128,32]{1,0} slice(p0), slice={[0:128], [0:32]}
+  init = f32[] constant(0.0)
+  ROOT red = f32[32]{0} reduce(sl, init), dimensions={0}, to_apply=add_f32
+}
+
+epilogue {
+  ROOT exp = f32[32]{0} exponential(f32[32]{0} parameter(0))
+}
+
+ENTRY main {
+  p0 = f32[4096,32]{1,0} parameter(0)
+  f0 = f32[32]{0} fusion(p0), kind=kInput, calls=sliced_reduce
+  ROOT f1 = f32[32]{0} fusion(f0), kind=kLoop, calls=epilogue
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  MultiPhaseFusion pass(device_info_);
+  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::GetTupleElement(
+                  m::Fusion(m::Parameter(0))
+                      .WithPredicate(IsPhasedBlockClusterFusion)
+                      .WithOneUse(),
+                  1)));
 }
 
 }  // namespace

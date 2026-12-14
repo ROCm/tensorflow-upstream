@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/softmax_rewriter_triton.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -34,12 +35,12 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/backends/gpu/cost_model/fusion_analysis_cache.h"
-#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
-#include "xla/backends/gpu/cost_model/gpu_performance_model.h"
-#include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
@@ -64,6 +65,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tools/hlo_decomposer.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -78,11 +80,6 @@ using ::mlir::MLIRContext;
 
 using hlo_query::IsBroadcastOfParameter;
 using hlo_query::IsBroadcastOfScalarConstant;
-
-bool HasDefaultLayout(const Shape& shape) {
-  return shape.has_layout() &&
-         LayoutUtil::IsMonotonicWithDim0Major(shape.layout());
-}
 
 inline bool HasOneUse(const HloInstruction* instr) {
   return instr->user_count() == 1;
@@ -116,8 +113,7 @@ bool IsTriviallyFusible(HloInstruction* instr,
   // resulting fusion, is compatible with any chosen tiling, and can be
   // codegen'd using Triton. The op is allowed to have up to num_allowed_users
   // users.
-  if (instr->user_count() > num_allowed_users ||
-      !HasDefaultLayout(instr->shape())) {
+  if (instr->user_count() > num_allowed_users) {
     return false;
   }
 
@@ -126,7 +122,8 @@ bool IsTriviallyFusible(HloInstruction* instr,
   }
 
   if (instr->IsElementwise() && instr->operand_count() == 1) {
-    return static_cast<bool>(IsTritonSupportedInstruction(*instr, gpu_version));
+    return static_cast<bool>(
+        IsTritonSupportedInstructionForFusion(*instr, gpu_version));
   }
 
   // Elementwise binary ops are trivially fusible if the operands are the same,
@@ -139,14 +136,14 @@ bool IsTriviallyFusible(HloInstruction* instr,
     // if the operand is triton supported.
     if (operand_0 == operand_1) {
       return static_cast<bool>(
-          IsTritonSupportedInstruction(*instr, gpu_version));
+          IsTritonSupportedInstructionForFusion(*instr, gpu_version));
     }
 
     // For simplicity we only fuse elementwise binary ops with splat operands
     // if they contain one non-splat operand.
     if (IsSplat(*operand_0) ^ IsSplat(*operand_1)) {
       return static_cast<bool>(
-          IsTritonSupportedInstruction(*instr, gpu_version));
+          IsTritonSupportedInstructionForFusion(*instr, gpu_version));
     }
   }
 
@@ -498,6 +495,67 @@ absl::StatusOr<bool> CanTileDiamond(const DiamondDescriptor& diamond) {
   return can_tile;
 }
 
+// Whether `broadcast` expands the result of `reduce` along exactly the
+// dimension that `reduce` reduces.
+bool BroadcastsAlongReducedDimension(const HloInstruction& broadcast,
+                                     const HloInstruction& reduce) {
+  const Shape& reduce_operand_shape = reduce.operand(0)->shape();
+  const int64_t reduced_dimension = reduce.dimensions(0);
+  if (ShapeUtil::EqualIgnoringElementType(broadcast.shape(),
+                                          reduce_operand_shape)) {
+    return !absl::c_linear_search(broadcast.dimensions(), reduced_dimension);
+  }
+  CHECK(broadcast.shape().has_layout());
+  CHECK(reduce_operand_shape.has_layout());
+
+  // Bitcasts on the way changed the shape, e.g. the reduce operand is
+  // [8,16,32] and the broadcast is [1,8,16,32]. The reduced dimension then has
+  // another index in the broadcast, or is split into several dimensions.
+  // Bitcasts do not move data, so it is found by the number of elements before
+  // it and by its size in physical layout. In the example, 8 elements come
+  // before the dimension of size 16 in both shapes.
+  //
+  // The loop finds the dimensions that the broadcast expands. They have to be
+  // adjacent, and the number of elements before them and their total size have
+  // to match the reduced dimension. Dimensions of size 1 hold no data and are
+  // skipped.
+  int64_t elements_before_reduced = 1;
+  for (int64_t i = 0; i < reduce_operand_shape.dimensions().size(); ++i) {
+    const int64_t logical_dim =
+        LayoutUtil::Major(reduce_operand_shape.layout(), i);
+    if (logical_dim == reduced_dimension) {
+      break;
+    }
+    elements_before_reduced *= reduce_operand_shape.dimensions(logical_dim);
+  }
+  const int64_t reduced_size =
+      reduce_operand_shape.dimensions(reduced_dimension);
+
+  int64_t elements_before_expanded = 1;
+  int64_t expanded_size = 1;
+  bool is_after_expanded = false;
+  for (int64_t i = 0; i < broadcast.shape().dimensions().size(); ++i) {
+    const int64_t logical_dim =
+        LayoutUtil::Major(broadcast.shape().layout(), i);
+    const int64_t size = broadcast.shape().dimensions(logical_dim);
+    if (size == 1) {
+      continue;
+    }
+    if (!absl::c_linear_search(broadcast.dimensions(), logical_dim)) {
+      if (is_after_expanded) {
+        return false;
+      }
+      expanded_size *= size;
+    } else if (expanded_size == 1) {
+      elements_before_expanded *= size;
+    } else {
+      is_after_expanded = true;
+    }
+  }
+  return elements_before_expanded == elements_before_reduced &&
+         expanded_size == reduced_size;
+}
+
 FusionDecision ShouldFuseReduction(const HloInstruction& reduce,
                                    const se::GpuComputeCapability& cc) {
   if (CodegenDecision is_supported = IsTritonSupportedInstruction(reduce, cc);
@@ -505,12 +563,9 @@ FusionDecision ShouldFuseReduction(const HloInstruction& reduce,
     return FusionDecision::Forbid(is_supported.Explain());
   }
 
-  if (reduce.dimensions().size() != 1 ||
-      reduce.dimensions(0) !=
-          reduce.operand(0)->shape().dimensions().size() - 1) {
+  if (reduce.dimensions().size() != 1) {
     return FusionDecision::Forbid(
-        "The reductions in the diamond must reduce 1 dimension and that "
-        "dimension must be the last dimension of the operand.");
+        "The reductions in the diamond must reduce 1 dimension.");
   }
 
   // Ensure that the reduction's identity is either a constant or a supported
@@ -536,7 +591,7 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
     return FusionDecision::Forbid("Root is not elementwise binary.");
   }
 
-  if (!IsTritonSupportedInstruction(*instr, cc)) {
+  if (!IsTritonSupportedInstructionForFusion(*instr, cc)) {
     return FusionDecision::Forbid(
         "Root is not supported for Triton instruction.");
   }
@@ -557,12 +612,6 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
     return FusionDecision::Forbid(
         "Could not find a trivial connection from matched broadcast to a "
         "reduction.");
-  }
-
-  if (!(HasDefaultLayout(broadcast->shape()) &&
-        HasDefaultLayout(reduce->shape()))) {
-    return FusionDecision::Forbid(
-        "Broadcast or reduce have non-default layouts.");
   }
 
   if (FusionDecision should_fuse_reduction = ShouldFuseReduction(*reduce, cc);
@@ -591,18 +640,13 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
 
   producer = reduce->mutable_operand(0);
 
-  if (absl::c_linear_search(broadcast->dimensions(),
-                            broadcast->shape().dimensions().size() - 1)) {
+  if (!BroadcastsAlongReducedDimension(*broadcast, *reduce)) {
     return FusionDecision::Forbid(
         "Broadcast is not along the reduction dimension.");
   }
 
   while (IsTriviallyFusible(producer, cc)) {
     producer = ChooseOperandForFusionProcessing(producer);
-  }
-
-  if (!HasDefaultLayout(producer->shape())) {
-    return FusionDecision::Forbid("Producer has non-default layout.");
   }
 
   if (!IsTriviallyConnectedProducerOf(producer, producer_operand, cc)) {

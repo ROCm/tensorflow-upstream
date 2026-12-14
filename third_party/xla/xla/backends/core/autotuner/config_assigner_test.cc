@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "xla/backends/core/autotuner/autotune_fingerprint.h"
 #include "xla/backends/core/autotuner/autotuner.h"
 #include "xla/backends/core/autotuner/autotuner_cache_interface.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
@@ -53,6 +54,7 @@ limitations under the License.
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/tsl/testing/temporary_directory.h"
+#include "tsl/platform/path.h"
 
 namespace xla {
 namespace {
@@ -61,7 +63,9 @@ using absl_testing::IsOk;
 using absl_testing::StatusIs;
 using ::testing::_;
 using ::testing::ByMove;
+using ::testing::HasSubstr;
 using ::testing::MatchesRegex;
+using ::testing::Not;
 using ::testing::Return;
 using ::testing::UnorderedElementsAre;
 
@@ -652,7 +656,7 @@ class MockKeyValueStore : public KeyValueStoreInterface {
 AutotunerCacheInterface::Config GetCacheConfig(absl::string_view name) {
   AutotunerCacheInterface::Config config;
   config.codegen_backend = autotuner::Backend::UNSPECIFIED_BACKEND;
-  config.backend_config = *GetTestConfig(std::string(name));
+  config.backend_config = *GetTestConfig(name);
   return config;
 };
 
@@ -901,6 +905,13 @@ TEST_F(ConfigAssignerTest, DumpHlos) {
   EXPECT_THAT(config_assigner->AssignConfigs(module.get(), should_autotune),
               IsOk());
 
+  const HloInstruction* add =
+      module->entry_computation()->GetInstructionWithName("add");
+  const HloInstruction* copy =
+      module->entry_computation()->GetInstructionWithName("copy");
+  std::string add_fp = AutotuneFingerprintToString(GetHloFingerprint(*add));
+  std::string copy_fp = AutotuneFingerprintToString(GetHloFingerprint(*copy));
+
   std::vector<std::string> files;
   EXPECT_THAT(tsl::Env::Default()->GetChildren(dump_dir.path(), &files),
               IsOk());
@@ -908,11 +919,75 @@ TEST_F(ConfigAssignerTest, DumpHlos) {
   EXPECT_THAT(
       files,
       UnorderedElementsAre(
-          MatchesRegex(".*\\.test_module\\.autotuner_0\\.add\\.before\\.txt"),
-          MatchesRegex(".*\\.test_module\\.autotuner_0\\.add\\.after\\.txt"),
-          MatchesRegex(".*\\.test_module\\.autotuner_1\\.copy\\.after\\.txt"),
-          MatchesRegex(
-              ".*\\.test_module\\.autotuner_1\\.copy\\.before\\.txt")));
+          MatchesRegex(absl::StrCat(".*\\.test_module\\.autotuner_0\\.add\\.",
+                                    add_fp, "\\.before\\.txt")),
+          MatchesRegex(absl::StrCat(".*\\.test_module\\.autotuner_0\\.add\\.",
+                                    add_fp, "\\.after\\.txt")),
+          MatchesRegex(absl::StrCat(".*\\.test_module\\.autotuner_1\\.copy\\.",
+                                    copy_fp, "\\.after\\.txt")),
+          MatchesRegex(absl::StrCat(".*\\.test_module\\.autotuner_1\\.copy\\.",
+                                    copy_fp, "\\.before\\.txt"))));
+}
+
+TEST_F(ConfigAssignerTest, DumpHlosPreservesLargeConstantsAndFingerprint) {
+  ASSERT_OK_AND_ASSIGN(
+      tsl::testing::TemporaryDirectory dump_dir,
+      tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
+  constexpr absl::string_view kFusionWithLargeConst = R"(
+    HloModule test_module
+    fused_comp {
+      p0 = s32[12] parameter(0)
+      c = s32[12] constant({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+      ROOT add = s32[12] add(p0, c)
+    }
+    ENTRY main {
+      p0 = s32[12] parameter(0)
+      ROOT fusion = s32[12] fusion(p0), kind=kLoop, calls=fused_comp
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kFusionWithLargeConst));
+  module->mutable_config().mutable_debug_options().set_xla_dump_to(
+      dump_dir.path());
+
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  std::string fp = AutotuneFingerprintToString(GetHloFingerprint(*fusion));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<ConfigAssigner> config_assigner,
+      SetupConfigAssignerWithExpectations(
+          /*instrs_to_autotune=*/{HloOpcode::kFusion},
+          /*instrs_to_apply_config_and_count=*/{{HloOpcode::kFusion, 2}},
+          /*cache=*/nullptr,
+          /*dump_hlos=*/true));
+  EXPECT_THAT(config_assigner->AssignConfigs(module.get(),
+                                             [](const HloInstruction& instr) {
+                                               return instr.opcode() ==
+                                                      HloOpcode::kFusion;
+                                             }),
+              IsOk());
+
+  std::vector<std::string> files;
+  ASSERT_OK(tsl::Env::Default()->GetChildren(dump_dir.path(), &files));
+  std::string before_file;
+  const std::string before_pattern =
+      absl::StrCat(".*\\.autotuner_0\\.fusion\\.", fp, "\\.before\\.txt");
+  for (const std::string& file : files) {
+    if (testing::Matches(MatchesRegex(before_pattern))(file)) {
+      before_file = tsl::io::JoinPath(dump_dir.path(), file);
+    }
+  }
+  ASSERT_FALSE(before_file.empty());
+
+  std::string content;
+  ASSERT_OK(tsl::ReadFileToString(tsl::Env::Default(), before_file, &content));
+  EXPECT_THAT(content, Not(HasSubstr("{...}")));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> parsed_module,
+                       ParseAndReturnVerifiedModule(content));
+  EXPECT_EQ(AutotuneFingerprintToString(GetHloFingerprint(
+                *parsed_module->entry_computation()->root_instruction())),
+            fp);
 }
 
 TEST_F(ConfigAssignerTest, SelectFirstConfigWithEstimatesPicksLowestEstimate) {
@@ -920,16 +995,17 @@ TEST_F(ConfigAssignerTest, SelectFirstConfigWithEstimatesPicksLowestEstimate) {
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
+  EXPECT_CALL(*backend, GetSupportedConfigs(_))
       .WillOnce([](const HloInstruction&) {
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back({GetTestConfig("only_config"), std::nullopt});
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(100)});
-        configs.push_back(
-            {GetTestConfig("test_config_2"), absl::Milliseconds(10)});
+        std::vector<std::unique_ptr<BackendConfig>> configs;
+        configs.push_back(GetTestConfig("only_config"));
+        configs.push_back(GetTestConfig("test_config_1"));
+        configs.push_back(GetTestConfig("test_config_2"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(std::vector<std::optional<absl::Duration>>{
+          std::nullopt, absl::Milliseconds(100), absl::Milliseconds(10)}));
 
   EXPECT_CALL(*backend, Compile(_, ConfigMatcher("test_config_2")))
       .WillOnce(Return(std::unique_ptr<Executable>()));
@@ -957,24 +1033,18 @@ TEST_F(ConfigAssignerTest,
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
-      .WillOnce([](const HloInstruction&) {
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(10)});
-        configs.push_back(
-            {GetTestConfig("test_config_2"), absl::Milliseconds(100)});
-        configs.push_back({GetTestConfig("only_config"), std::nullopt});
-        return configs;
-      });
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
-      .WillOnce([](const HloInstruction&) {
+      .Times(2)
+      .WillRepeatedly([](const HloInstruction&) {
         std::vector<std::unique_ptr<BackendConfig>> configs;
         configs.push_back(GetTestConfig("test_config_1"));
         configs.push_back(GetTestConfig("test_config_2"));
         configs.push_back(GetTestConfig("only_config"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(std::vector<std::optional<absl::Duration>>{
+          absl::Milliseconds(10), absl::Milliseconds(100), std::nullopt}));
 
   // The estimated configs fail to compile both during the estimate check and
   // during the fallback.
@@ -1006,16 +1076,17 @@ TEST_F(ConfigAssignerTest,
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
+  EXPECT_CALL(*backend, GetSupportedConfigs(_))
       .WillOnce([](const HloInstruction&) {
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back({GetTestConfig("only_config"), std::nullopt});
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(50)});
-        configs.push_back(
-            {GetTestConfig("test_config_2"), absl::Milliseconds(5)});
+        std::vector<std::unique_ptr<BackendConfig>> configs;
+        configs.push_back(GetTestConfig("only_config"));
+        configs.push_back(GetTestConfig("test_config_1"));
+        configs.push_back(GetTestConfig("test_config_2"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(std::vector<std::optional<absl::Duration>>{
+          std::nullopt, absl::Milliseconds(50), absl::Milliseconds(5)}));
 
   EXPECT_CALL(*backend, Compile(_, ConfigMatcher("test_config_2")))
       .WillOnce(Return(std::unique_ptr<Executable>()));
@@ -1050,18 +1121,9 @@ TEST_F(ConfigAssignerTest,
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 4);
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
-      .WillOnce([&](const HloInstruction&) {
-        EXPECT_EQ(thread_pool.CurrentThreadId(), -1);
-        std::vector<CodegenBackend::EstimatedConfig> configs;
-        configs.push_back(
-            {GetTestConfig("test_config_1"), absl::Milliseconds(5)});
-        configs.push_back({GetTestConfig("test_config_2"), std::nullopt});
-        configs.push_back({GetTestConfig("test_config_3"), std::nullopt});
-        return configs;
-      });
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
-      .WillOnce([&](const HloInstruction&) {
+      .Times(2)
+      .WillRepeatedly([&](const HloInstruction&) {
         EXPECT_EQ(thread_pool.CurrentThreadId(), -1);
         std::vector<std::unique_ptr<BackendConfig>> configs;
         configs.push_back(GetTestConfig("test_config_1"));
@@ -1069,6 +1131,13 @@ TEST_F(ConfigAssignerTest,
         configs.push_back(GetTestConfig("test_config_3"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(
+          [&](const HloInstruction&, absl::Span<const BackendConfig* const>) {
+            EXPECT_EQ(thread_pool.CurrentThreadId(), -1);
+            return std::vector<std::optional<absl::Duration>>{
+                absl::Milliseconds(5), std::nullopt, std::nullopt};
+          });
 
   // test_config_1 fails compilation during estimate check and during
   // autotuning.
@@ -1123,15 +1192,16 @@ TEST_F(ConfigAssignerTest,
   config_.prefer_estimated_configs = true;
 
   auto backend = std::make_unique<MockCodegenBackend>();
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_))
-      .WillOnce(Return(absl::InternalError("estimation failed")));
   EXPECT_CALL(*backend, GetSupportedConfigs(_))
-      .WillOnce([](const HloInstruction&) {
+      .Times(2)
+      .WillRepeatedly([](const HloInstruction&) {
         std::vector<std::unique_ptr<BackendConfig>> configs;
         configs.push_back(GetTestConfig("test_config_1"));
         configs.push_back(GetTestConfig("test_config_2"));
         return configs;
       });
+  EXPECT_CALL(*backend, EstimateConfigs)
+      .WillOnce(Return(absl::InternalError("estimation failed")));
 
   EXPECT_CALL(*backend, Compile(_, ConfigMatcher("test_config_1")))
       .WillOnce(Return(std::unique_ptr<Executable>()));
@@ -1189,18 +1259,23 @@ TEST_F(ConfigAssignerTest, GetSupportedConfigsWithEstimates) {
   auto backend1 = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend1, name()).WillRepeatedly(Return("backend1"));
   CodegenBackend* b1_ptr = backend1.get();
-  std::vector<CodegenBackend::EstimatedConfig> b1_res;
-  b1_res.push_back({GetTestConfig("best_config"), absl::Milliseconds(10)});
-  EXPECT_CALL(*backend1, GetSupportedConfigsWithEstimates)
-      .WillOnce(Return(std::move(b1_res)));
+  std::vector<std::unique_ptr<BackendConfig>> b1_configs;
+  b1_configs.push_back(GetTestConfig("best_config"));
+  EXPECT_CALL(*backend1, GetSupportedConfigs)
+      .WillOnce(Return(std::move(b1_configs)));
+  EXPECT_CALL(*backend1, EstimateConfigs)
+      .WillOnce(Return(
+          std::vector<std::optional<absl::Duration>>{absl::Milliseconds(10)}));
 
   auto backend2 = std::make_unique<MockCodegenBackend>();
   EXPECT_CALL(*backend2, name()).WillRepeatedly(Return("backend2"));
   CodegenBackend* b2_ptr = backend2.get();
-  std::vector<CodegenBackend::EstimatedConfig> b2_res;
-  b2_res.push_back({GetTestConfig("another_config"), std::nullopt});
-  EXPECT_CALL(*backend2, GetSupportedConfigsWithEstimates)
-      .WillOnce(Return(std::move(b2_res)));
+  std::vector<std::unique_ptr<BackendConfig>> b2_configs;
+  b2_configs.push_back(GetTestConfig("another_config"));
+  EXPECT_CALL(*backend2, GetSupportedConfigs)
+      .WillOnce(Return(std::move(b2_configs)));
+  EXPECT_CALL(*backend2, EstimateConfigs)
+      .WillOnce(Return(absl::UnimplementedError("not implemented")));
 
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   backends.push_back(std::move(backend1));
