@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_HLO_CYCLE_DETECTION_H_
 #define XLA_SERVICE_HLO_CYCLE_DETECTION_H_
 
+<<<<<<< HEAD
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -65,5 +66,9 @@ class HloCycleDetection : public HloModulePass {
 };
 
 }  // namespace xla
+=======
+// IWYU pragma: private, include "xla/hlo/transforms/hlo_cycle_detection.h"
+#include "xla/hlo/transforms/hlo_cycle_detection.h"  // IWYU pragma: export // INLINER_FORWARD_TO
+>>>>>>> tf-upstream/master
 
 #endif  // XLA_SERVICE_HLO_CYCLE_DETECTION_H_

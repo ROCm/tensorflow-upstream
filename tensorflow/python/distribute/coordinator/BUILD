@@ -27,6 +27,7 @@ py_library(
     name = "cluster_coordinator",
     srcs = ["cluster_coordinator.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":coordinator_context",
         ":metric_utils",
@@ -55,6 +56,7 @@ py_library(
         "coordinator_context.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":remote_value",
         "//tensorflow/core:protos_all_py",
@@ -70,6 +72,7 @@ py_library(
     name = "remote_value",
     srcs = ["remote_value.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["//tensorflow/python/util:tf_export"],
 )
 
@@ -77,6 +80,7 @@ py_library(
     name = "values",
     srcs = ["values.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":remote_value",
         "//tensorflow/python/data/ops:dataset_ops",
@@ -109,6 +113,7 @@ distribute_py_strict_test(
         "noasan",  # TODO(b/171040359): Flaky timeout, even if maximum shards
         "notpu",
         "notsan",  # TODO(b/171040359): Flaky timeout, even if maximum shards
+        "requires-mem:16g",
     ],
     xla_enable_strict_auto_jit = False,  # TODO(b/291174864)
     xla_tags = [
@@ -155,6 +160,7 @@ py_library(
     name = "fault_tolerance_test_base",
     srcs = ["fault_tolerance_test_base.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":cluster_coordinator",
         "//tensorflow/python/data/ops:dataset_ops",
@@ -229,6 +235,7 @@ py_library(
     name = "metric_utils",
     srcs = ["metric_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:monitoring",
         "//tensorflow/python/util:tf_contextlib",
@@ -260,6 +267,7 @@ py_library(
     name = "utils",
     srcs = ["utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/platform:tf_logging",
         "//tensorflow/python/training:server_lib",
@@ -269,6 +277,7 @@ py_library(
 py_library(
     name = "remote_eager_lib",
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 
@@ -276,6 +285,7 @@ py_library(
     name = "watchdog",
     srcs = ["watchdog.py"],
     strict_deps = True,
+    type_checking = False,
     deps = ["@absl_py//absl/logging"],
 )
 

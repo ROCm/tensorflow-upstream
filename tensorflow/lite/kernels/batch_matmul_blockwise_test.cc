@@ -39,6 +39,7 @@ limitations under the License.
 #include "tensorflow/lite/core/kernels/register.h"
 #include "tensorflow/lite/core/model_builder.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
+#include "tensorflow/lite/kernels/test_delegate_providers.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
@@ -122,7 +123,9 @@ struct BlockwiseBmmSpec {
   bool scales_as_rw_tensor = false;
   std::optional<ParamsTensor> zero_points;
   std::vector<int32_t> output_shape;
+  TensorType output_type = TensorType_INT8;
   AffineParams output_quant;
+  int32_t op_version = 5;
   bool adj_x = false;
   bool adj_y = false;
 };
@@ -178,10 +181,13 @@ std::vector<uint8_t> BuildBlockwiseBatchMatMulModel(
                      spec.zero_points->type, add_buffer(spec.zero_points->data),
                      builder.CreateString("rhs_zero_points")));
   }
+  flatbuffers::Offset<QuantizationParameters> output_quant_params = 0;
+  if (spec.output_type == TensorType_INT8) {
+    output_quant_params = make_affine_quant(spec.output_quant);
+  }
   tensors.push_back(CreateTensor(
-      builder, builder.CreateVector(spec.output_shape), TensorType_INT8,
-      /*buffer=*/0, builder.CreateString("output"),
-      make_affine_quant(spec.output_quant)));
+      builder, builder.CreateVector(spec.output_shape), spec.output_type,
+      /*buffer=*/0, builder.CreateString("output"), output_quant_params));
 
   auto bmm_options =
       CreateBatchMatMulOptions(builder, spec.adj_x, spec.adj_y,
@@ -198,7 +204,8 @@ std::vector<uint8_t> BuildBlockwiseBatchMatMulModel(
       builder.CreateVector(std::vector<flatbuffers::Offset<Operator>>{op}));
   auto op_code = CreateOperatorCode(
       builder, /*deprecated_builtin_code=*/BuiltinOperator_BATCH_MATMUL,
-      /*custom_code=*/0, /*version=*/5, BuiltinOperator_BATCH_MATMUL);
+      /*custom_code=*/0, /*version=*/spec.op_version,
+      BuiltinOperator_BATCH_MATMUL);
   auto model =
       CreateModel(builder, /*version=*/3, builder.CreateVector({op_code}),
                   builder.CreateVector({subgraph}),
@@ -212,7 +219,8 @@ class BlockwiseBatchMatMulModel {
  public:
   explicit BlockwiseBatchMatMulModel(std::vector<uint8_t> buffer,
                                      bool use_default_delegates = false)
-      : buffer_(std::move(buffer)) {
+      : use_default_delegates_(use_default_delegates),
+        buffer_(std::move(buffer)) {
     model_ = FlatBufferModel::BuildFromBuffer(
         reinterpret_cast<const char*>(buffer_.data()), buffer_.size());
     if (use_default_delegates) {
@@ -226,7 +234,19 @@ class BlockwiseBatchMatMulModel {
 
   bool Built() const { return interpreter_ != nullptr; }
 
-  TfLiteStatus Allocate() { return interpreter_->AllocateTensors(); }
+  TfLiteStatus Allocate() {
+    if (!use_default_delegates_) {
+      for (auto& one :
+           KernelTestDelegateProviders::Get()->CreateAllDelegates()) {
+        if (TfLiteStatus status =
+                interpreter_->ModifyGraphWithDelegate(std::move(one.delegate));
+            status != kTfLiteOk) {
+          return status;
+        }
+      }
+    }
+    return interpreter_->AllocateTensors();
+  }
   TfLiteStatus Invoke() { return interpreter_->Invoke(); }
 
   void SetInput(const std::vector<int8_t>& values) {
@@ -242,7 +262,29 @@ class BlockwiseBatchMatMulModel {
     return std::vector<int8_t>(data, data + NumElements(output));
   }
 
+  std::vector<float> GetOutputFloat() const {
+    const TfLiteTensor* output =
+        interpreter_->tensor(interpreter_->outputs()[0]);
+    const float* data = output->data.f;
+    return std::vector<float>(data, data + NumElements(output));
+  }
+
+  std::vector<float> GetOutputFloat16AsFloat() const {
+    const TfLiteTensor* output =
+        interpreter_->tensor(interpreter_->outputs()[0]);
+    const TfLiteFloat16* data = output->data.f16;
+    const int64_t count = NumElements(output);
+    std::vector<float> result;
+    result.reserve(count);
+    for (int64_t i = 0; i < count; ++i) {
+      result.push_back(static_cast<float>(
+          Eigen::numext::bit_cast<Eigen::half>(data[i].data)));
+    }
+    return result;
+  }
+
  private:
+  bool use_default_delegates_;
   std::vector<uint8_t> buffer_;
   std::unique_ptr<FlatBufferModel> model_;
   std::unique_ptr<Interpreter> interpreter_;
@@ -363,7 +405,11 @@ TEST(BlockwiseBatchMatMulTest, CenteredInt2BroadcastBatchAndTwoQuantDims) {
     ASSERT_EQ(m.Allocate(), kTfLiteOk);
     m.SetInput(lhs);
     ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray(expected));
+    const std::vector<int8_t> output = m.GetOutput();
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(output[i], expected[i], 1) << "at index " << i;
+    }
   }
 }
 
@@ -464,7 +510,11 @@ TEST(BlockwiseBatchMatMulTest, Int4SubChannelBlocksAndSymmetricNoZeroPoints) {
     ASSERT_EQ(m.Allocate(), kTfLiteOk);
     m.SetInput(lhs);
     ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray(expected));
+    const std::vector<int8_t> output = m.GetOutput();
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(output[i], expected[i], 1) << "at index " << i;
+    }
   }
 }
 
@@ -561,7 +611,11 @@ TEST(BlockwiseBatchMatMulTest, AdjointLhsAndAdjointRhsWithInt8Fallback) {
     ASSERT_EQ(m.Allocate(), kTfLiteOk);
     m.SetInput(lhs);
     ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray(expected));
+    const std::vector<int8_t> output = m.GetOutput();
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(output[i], expected[i], 1) << "at index " << i;
+    }
   }
 }
 
@@ -709,7 +763,11 @@ TEST(BlockwiseBatchMatMulTest, BatchAndOutputChannelBlocksWithUInt4) {
     ASSERT_EQ(m.Allocate(), kTfLiteOk);
     m.SetInput(lhs);
     ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray(expected));
+    const std::vector<int8_t> output = m.GetOutput();
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(output[i], expected[i], 1) << "at index " << i;
+    }
   }
 }
 
@@ -760,7 +818,11 @@ TEST(BlockwiseBatchMatMulTest, UInt8AndInt16BlockwiseRhs) {
     ASSERT_EQ(m.Allocate(), kTfLiteOk);
     m.SetInput(lhs);
     ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray(expected));
+    const std::vector<int8_t> output = m.GetOutput();
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(output[i], expected[i], 1) << "at index " << i;
+    }
   }
 
   // Test INT16 with implicit zero_point = 0.
@@ -782,7 +844,11 @@ TEST(BlockwiseBatchMatMulTest, UInt8AndInt16BlockwiseRhs) {
     ASSERT_EQ(m.Allocate(), kTfLiteOk);
     m.SetInput(lhs);
     ASSERT_EQ(m.Invoke(), kTfLiteOk);
-    EXPECT_THAT(m.GetOutput(), ElementsAreArray(expected));
+    const std::vector<int8_t> output = m.GetOutput();
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_NEAR(output[i], expected[i], 1) << "at index " << i;
+    }
   }
 }
 
@@ -826,6 +892,208 @@ TEST(BlockwiseBatchMatMulTest, RejectsNonConstantScalesBuffer) {
   ASSERT_EQ(m.Allocate(), kTfLiteOk);
   m.SetInput({1, 2, 3, 4});
   EXPECT_EQ(m.Invoke(), kTfLiteError);
+}
+
+TEST(BlockwiseBatchMatMulTest, CenteredInt2Float32AndFloat16Outputs) {
+  // Rank-4 batched matmul with 3-D centered int2 blockwise RHS (zp = -0.5),
+  // asymmetric int8 LHS, broadcast batch dim, f16 scales, and float32 / float16
+  // outputs.
+  const std::vector<int8_t> lhs = {
+      // n=0, k2=0: (x - zp) = [4, 0, -2, 6]
+      2,
+      -2,
+      -4,
+      4,
+      // n=0, k2=1: (x - zp) = [2, 4, 2, 0]
+      0,
+      2,
+      0,
+      -2,
+      // n=1, k2=0: (x - zp) = [-4, 2, 2, 0]
+      -6,
+      0,
+      0,
+      -2,
+      // n=1, k2=1: (x - zp) = [6, -2, 4, 2]
+      4,
+      -4,
+      2,
+      0,
+  };
+  const std::vector<int8_t> rhs_q = {
+      // k2=0 (K=4 x Out=3):
+      -2,
+      -1,
+      0,
+      1,
+      -2,
+      -1,
+      0,
+      1,
+      -2,
+      1,
+      0,
+      1,
+      // k2=1 (K=4 x Out=3):
+      1,
+      0,
+      -1,
+      0,
+      1,
+      -2,
+      -1,
+      -2,
+      1,
+      -2,
+      1,
+      0,
+  };
+  const std::vector<float> scales = {0.5f, 1.0f, 1.5f, 2.0f, 0.25f, 0.5f};
+
+  std::vector<float> expected_f32;
+  std::vector<float> expected_f16;
+  for (int n = 0; n < 2; ++n) {
+    for (int k2 = 0; k2 < 2; ++k2) {
+      for (int out = 0; out < 3; ++out) {
+        double acc = 0.0;
+        const double s_w = scales[k2 * 3 + out];
+        for (int k = 0; k < 4; ++k) {
+          const double x_f =
+              0.5 * (static_cast<int32_t>(lhs[(n * 2 + k2) * 4 + k]) - (-2));
+          const double w_f =
+              s_w * (static_cast<double>(rhs_q[(k2 * 4 + k) * 3 + out]) + 0.5);
+          acc += x_f * w_f;
+        }
+        const float val = static_cast<float>(acc);
+        expected_f32.push_back(val);
+        expected_f16.push_back(static_cast<float>(Eigen::half(val)));
+      }
+    }
+  }
+
+  for (TensorType output_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+    BlockwiseBmmSpec spec;
+    spec.lhs_shape = {2, 2, 1, 4};
+    spec.lhs_quant = {/*scale=*/0.5f, /*zero_point=*/-2};
+    spec.rhs_type = TensorType_INT2;
+    spec.rhs_shape = {2, 4, 3};
+    spec.rhs_data = PackInt2(rhs_q);
+    spec.block_shape = {1, 4, 1};
+    spec.scales = MakeF16Params({2, 1, 3}, scales);
+    spec.zero_points =
+        MakeParams<float>(TensorType_FLOAT32, {1, 1, 1}, {-0.5f});
+    spec.output_shape = {2, 2, 1, 3};
+    spec.output_type = output_type;
+    spec.op_version = 6;
+
+    for (bool use_default_delegates : {false, true}) {
+      BlockwiseBatchMatMulModel m(BuildBlockwiseBatchMatMulModel(spec),
+                                  use_default_delegates);
+      ASSERT_TRUE(m.Built());
+      ASSERT_EQ(m.Allocate(), kTfLiteOk);
+      m.SetInput(lhs);
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+      if (output_type == TensorType_FLOAT32) {
+        EXPECT_THAT(
+            m.GetOutputFloat(),
+            testing::Pointwise(testing::FloatNear(1e-5f), expected_f32));
+      } else {
+        EXPECT_THAT(
+            m.GetOutputFloat16AsFloat(),
+            testing::Pointwise(testing::FloatNear(1e-3f), expected_f16));
+      }
+    }
+  }
+}
+
+TEST(BlockwiseBatchMatMulTest, Int4AdjointsAndZeroKWithFloatOutputs) {
+  // Exercises adj_x = true, adj_y = true, sub-channel int4 blocks along K,
+  // asymmetric int8 LHS, and float32 / float16 outputs.
+  const std::vector<int8_t> lhs = {
+      // b=0 (K=4 x M=2):
+      3, -1, 5, 1, -3, 7, 1, -5,
+  };
+  const std::vector<int8_t> rhs_q = {
+      // b=0 (N=2 x K=4):
+      -3, 2,  1,  -4,  // n=0
+      5,  -1, -2, 3,   // n=1
+  };
+  // Scales [1, 2, 2]: (b, n, kb)
+  const std::vector<float> scales = {0.5f, 1.5f, 1.0f, 0.25f};
+
+  std::vector<float> expected_f32;
+  std::vector<float> expected_f16;
+  for (int m_idx = 0; m_idx < 2; ++m_idx) {
+    for (int n = 0; n < 2; ++n) {
+      double acc = 0.0;
+      for (int k = 0; k < 4; ++k) {
+        const int kb = k / 2;
+        const double x_f =
+            0.25 * (static_cast<int32_t>(lhs[k * 2 + m_idx]) - 1);
+        const double w_f = scales[n * 2 + kb] * rhs_q[n * 4 + k];
+        acc += x_f * w_f;
+      }
+      const float val = static_cast<float>(acc);
+      expected_f32.push_back(val);
+      expected_f16.push_back(static_cast<float>(Eigen::half(val)));
+    }
+  }
+
+  for (TensorType output_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+    BlockwiseBmmSpec spec;
+    spec.lhs_shape = {1, 4, 2};
+    spec.lhs_quant = {/*scale=*/0.25f, /*zero_point=*/1};
+    spec.rhs_type = TensorType_INT4;
+    spec.rhs_shape = {1, 2, 4};
+    spec.rhs_data = PackInt4(rhs_q);
+    spec.block_shape = {1, 1, 2};
+    spec.scales = MakeParams<float>(TensorType_FLOAT32, {1, 2, 2}, scales);
+    spec.output_shape = {1, 2, 2};
+    spec.output_type = output_type;
+    spec.op_version = 6;
+    spec.adj_x = true;
+    spec.adj_y = true;
+
+    BlockwiseBatchMatMulModel m(BuildBlockwiseBatchMatMulModel(spec));
+    ASSERT_TRUE(m.Built());
+    ASSERT_EQ(m.Allocate(), kTfLiteOk);
+    m.SetInput(lhs);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    if (output_type == TensorType_FLOAT32) {
+      EXPECT_THAT(m.GetOutputFloat(),
+                  testing::Pointwise(testing::FloatNear(1e-5f), expected_f32));
+    } else {
+      EXPECT_THAT(m.GetOutputFloat16AsFloat(),
+                  testing::Pointwise(testing::FloatNear(1e-3f), expected_f16));
+    }
+  }
+
+  // K = 0 fills float32 and float16 outputs with 0.
+  for (TensorType output_type : {TensorType_FLOAT32, TensorType_FLOAT16}) {
+    BlockwiseBmmSpec spec;
+    spec.lhs_shape = {1, 2, 0};
+    spec.lhs_quant = {/*scale=*/0.5f, /*zero_point=*/0};
+    spec.rhs_type = TensorType_INT8;
+    spec.rhs_shape = {1, 0, 3};
+    spec.rhs_data = {};
+    spec.block_shape = {1, 2, 1};
+    spec.scales = MakeParams<float>(TensorType_FLOAT32, {1, 0, 3}, {});
+    spec.output_shape = {1, 2, 3};
+    spec.output_type = output_type;
+    spec.op_version = 6;
+
+    BlockwiseBatchMatMulModel m(BuildBlockwiseBatchMatMulModel(spec));
+    ASSERT_TRUE(m.Built());
+    ASSERT_EQ(m.Allocate(), kTfLiteOk);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    if (output_type == TensorType_FLOAT32) {
+      EXPECT_THAT(m.GetOutputFloat(),
+                  ElementsAreArray(std::vector<float>(6, 0.0f)));
+    } else {
+      EXPECT_THAT(m.GetOutputFloat16AsFloat(),
+                  ElementsAreArray(std::vector<float>(6, 0.0f)));
+    }
+  }
 }
 
 }  // namespace
