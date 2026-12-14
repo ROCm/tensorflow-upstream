@@ -7,10 +7,9 @@ description: Check whether a given marker string is already present in an issue 
 
 <!-- used by: respond-to-issue, as its own first step -->
 
-<!-- triage-ci-fix does NOT use this skill - its caller, triage_debug_pr.yml,
-already does this same check once, deterministically, before the skill is
-even invoked, since triage-ci-fix never posts a marker comment itself (it
-only writes files; the workflow posts). -->
+<!-- triage-ci-fix does NOT use this skill - it runs automatically, with no
+human-mention marker to check at all, and never posts a comment itself (it
+only writes files; its caller, fix_sync_branch.yml, acts on them). -->
 
 Assumes the calling skill has already handed you a marker string to
 substitute and the `<CI_REPO>`/`<ISSUE_NUMBER>` to check against (for a PR,
