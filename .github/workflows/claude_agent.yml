@@ -21,9 +21,9 @@
 # its own triage already either got it green or gave up trying - no
 # separate "CI failure" surface to classify mentions against either: every
 # mention here is the same "general" path (investigate/answer, or propose a
-# patch for a deterministic step to apply directly - no check_patch.yml
-# validation, since there's no CI-failure target to validate against, same
-# as upstream's own respond-to-issue). A follow-up on the one sync PR that
+# patch for a deterministic step to apply directly - no
+# test_sync_branch.yml validation, since there's no CI-failure target to
+# validate against, same as upstream's own respond-to-issue). A follow-up on the one sync PR that
 # does eventually exist is just a PR follow-up like any other.
 name: Claude Agent
 

@@ -13,35 +13,40 @@
 # limitations under the License.
 # ==============================================================================
 #
-# Called by daily_upstream_sync.yml's `triage` job. Gets a sync branch to
-# green entirely on its own - no PR exists yet at this point (create-pr
-# only runs after this finishes, either way), so there's nothing to watch
-# via `gh pr checks`: instead this dispatches rocm-ci.yml (the real,
-# full-suite CI) directly via workflow_dispatch against the branch itself.
+# Called by daily_upstream_sync.yml's `fix-tests` job, only once the branch
+# already builds clean (validate-and-land already confirmed that) - this is
+# purely about getting the remaining failing tests green.
 #
-# Per "real" state of the branch (i.e. once per push that actually lands),
-# the cycle is:
-#   - dispatch + watch rocm-ci.yml on SYNC_BRANCH.
-#   - if green, done.
-#   - if red, ask Claude (via the triage-ci-fix skill) to investigate that
-#     run and propose a patch + a command scoped to just the target(s) it
-#     touches - it never commits, pushes, or builds/tests anything itself.
-#   - push that patch to a throwaway candidate branch and dispatch
-#     check_patch.yml (fast, scoped) to validate it for real on
-#     linux-tensorflow-mi250-4, without waiting on the full suite.
-#   - only once that comes back green is the candidate merged into
-#     SYNC_BRANCH and pushed, which starts the cycle over (re-dispatch the
-#     full suite to confirm); on red, the failure is fed back to Claude for
-#     another attempt against the same still-failing full-suite run.
-#   - bounded by a single shared iteration budget across both the
-#     candidate attempts and the full-suite re-checks.
+# No candidate branches, ever: a proposed fix is just a patch, handed
+# straight to test_sync_branch.yml as a `workflow_dispatch` input and tested
+# against the real sync branch directly - nothing is committed or pushed
+# until it's proven. The cycle per attempt is:
+#   - ask Claude (triage-ci-fix) to investigate the latest failing-test log
+#     and propose a patch + the exact target(s) it expects to fix.
+#   - dispatch test_sync_branch.yml with that patch, wait for it.
+#   - accept the patch only if every target Claude named is no longer in
+#     the new run's failed set, and the total number of failing targets
+#     didn't go up (an "improvement", not just a trade) - if so, commit and
+#     push it for real, then keep going against whatever's still failing.
+#   - otherwise discard it and feed the new log back for another attempt.
 #
-# Dispatching both rocm-ci.yml and check_patch.yml uses the plain default
-# GITHUB_TOKEN throughout (no GitHub App token anywhere in this file):
-# workflow_dispatch is explicitly exempted from the "GITHUB_TOKEN doesn't
-# trigger other workflows" restriction, and - unlike daily_upstream_sync.yml's
-# own create-pr - nothing in this workflow ever opens a PR or otherwise
-# needs to get around that restriction another way.
+# Bounded by Claude's own cumulative token usage, not attempt count or
+# wall-clock time: waiting for test_sync_branch.yml itself is deterministic
+# and explicitly doesn't count against the budget - only tokens spent on
+# `claude` invocations do. A high, non-binding iteration ceiling exists
+# purely as a last-resort safety net in case token accounting itself breaks
+# somehow, not as the primary control.
+#
+# Dispatching/watching/downloading test_sync_branch.yml uses the plain
+# default GITHUB_TOKEN: workflow_dispatch is explicitly exempted from the
+# "GITHUB_TOKEN doesn't trigger new workflow runs" restriction, and reading
+# run status/artifacts needs no elevated token at all. Pushing an accepted
+# fix onto the sync branch is different: the one PR already exists by the
+# time this runs, and a GITHUB_TOKEN-authored push would silently *not*
+# retrigger rocm-ci.yml's own checks on it - so checkout/push use a GitHub
+# App installation token instead (see the "Create GitHub App token" step
+# below), same as every other job that pushes to this branch after the PR
+# opens.
 name: Fix Sync Branch
 
 on:
@@ -52,35 +57,53 @@ on:
         required: true
         type: string
       sync_branch:
-        description: 'Branch to get green - fixes are committed and pushed here, only once validated'
+        description: 'Branch to get fully green - already builds; fixes land here, only once validated'
         required: true
         type: string
-      max_iterations:
-        description: 'Upper bound on propose/validate attempts (shared with full-suite re-checks)'
+      max_tokens:
+        description: 'Cumulative Claude token budget (input+output+cache) for the whole loop'
         required: false
-        default: 8
+        default: 3000000
         type: number
     outputs:
       result:
-        description: 'success | stuck | exhausted'
+        description: 'success | stuck | token_budget_exhausted | exhausted'
         value: ${{ jobs.fix.outputs.result }}
 
 jobs:
   fix:
-    name: Get the sync branch green
+    name: Fix remaining failing tests
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 1440
     permissions:
       contents: write
       actions: write
     outputs:
       result: ${{ steps.loop.outputs.result }}
     steps:
+      # The sync branch's PR already exists by the time this runs (opened
+      # by daily_upstream_sync.yml's create-pr job, right after the branch
+      # itself) - every commit this loop pushes uses this same GitHub App
+      # token, not the default GITHUB_TOKEN, specifically so each one
+      # retriggers rocm-ci.yml's own `pull_request` checks on it (see
+      # daily_upstream_sync.yml's own header comment for the full
+      # reasoning).
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
       - name: Checkout sync branch
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           ref: ${{ inputs.sync_branch }}
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
 
       - name: Configure git identity
@@ -91,13 +114,13 @@ jobs:
       - name: Install Claude Code CLI
         run: npm install -g @anthropic-ai/claude-code
 
-      - name: Get the branch green in a loop
+      - name: Fix failing tests in a token-capped loop
         id: loop
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ inputs.repository }}
           SYNC_BRANCH: ${{ inputs.sync_branch }}
-          MAX_ITERATIONS: ${{ inputs.max_iterations }}
+          MAX_TOKENS: ${{ inputs.max_tokens }}
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
           ANTHROPIC_CUSTOM_HEADERS: |
             Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
@@ -110,154 +133,177 @@ jobs:
         run: |
           set -euo pipefail
           PATCH_FILE="$RUNNER_TEMP/claude_fix.patch"
-          TEST_CMD_FILE="$RUNNER_TEMP/claude_test_command.txt"
-          FEEDBACK_FILE="$RUNNER_TEMP/last_attempt_log.txt"
-          : > "$FEEDBACK_FILE"
-          NEED_FULL_CHECK=true
-          FAILING_RUN_ID=""
+          TARGETS_FILE="$RUNNER_TEMP/claude_targets.txt"
+          FAILING_LOG="$RUNNER_TEMP/failing_test_log.txt"
+          CUMULATIVE_TOKENS=0
+          # Purely a last-resort safety net (see this file's own header
+          # comment) - normal operation stops on the token budget long
+          # before this.
+          SANITY_ITERATION_CEILING=50
 
-          for i in $(seq 1 "$MAX_ITERATIONS"); do
-            if [ "$NEED_FULL_CHECK" = "true" ]; then
-              echo "::group::Attempt $i/$MAX_ITERATIONS - dispatching full CI on $SYNC_BRANCH"
-              gh workflow run rocm-ci.yml --repo "$REPOSITORY" --ref "$SYNC_BRANCH"
+          # Dispatches test_sync_branch.yml with the given patch (empty
+          # string means "test the branch as-is"), waits for it, and
+          # leaves the downloaded artifact in $RUNNER_TEMP/test-result/
+          # (test_result.txt with build_ok=.../tests_ok=..., and
+          # test_sync_branch_log.txt with the combined stage logs).
+          # Echoes "build_ok:tests_ok" on success, or exits non-zero if the
+          # run itself never started (infra problem, not a test result).
+          run_test() {
+            local patch_content="$1"
+            local dispatch_time
+            dispatch_time="$(date -u +%Y-%m-%dT%H:%M:%S)"
 
-              RUN_ID=""
-              for _ in $(seq 1 30); do
-                sleep 5
-                RUN_ID="$(gh run list --repo "$REPOSITORY" --workflow rocm-ci.yml --branch "$SYNC_BRANCH" --json databaseId --jq '.[0].databaseId // empty')"
-                [ -n "$RUN_ID" ] && break
-              done
-              if [ -z "$RUN_ID" ]; then
-                echo "::error::rocm-ci.yml never started for $SYNC_BRANCH." >&2
-                echo "result=stuck" >> "$GITHUB_OUTPUT"
-                exit 1
-              fi
+            gh workflow run test_sync_branch.yml --repo "$REPOSITORY" --ref "$SYNC_BRANCH" \
+              -f "branch=$SYNC_BRANCH" -f "patch=$patch_content"
 
-              gh run watch "$RUN_ID" --repo "$REPOSITORY" --interval 300 || true
-              CONCLUSION="$(gh run view "$RUN_ID" --repo "$REPOSITORY" --json conclusion --jq .conclusion)"
-              echo "::endgroup::"
-
-              if [ "$CONCLUSION" = "success" ]; then
-                echo "$SYNC_BRANCH is green."
-                echo "result=success" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-
-              FAILING_RUN_ID="$RUN_ID"
-              NEED_FULL_CHECK=false
-              : > "$FEEDBACK_FILE"
+            local run_id=""
+            for _ in $(seq 1 30); do
+              sleep 5
+              run_id="$(gh run list --repo "$REPOSITORY" --workflow test_sync_branch.yml --branch "$SYNC_BRANCH" --json databaseId,createdAt --jq "[.[] | select(.createdAt > \"$dispatch_time\")] | .[0].databaseId // empty")"
+              [ -n "$run_id" ] && break
+            done
+            if [ -z "$run_id" ]; then
+              echo "::error::test_sync_branch.yml never started for $SYNC_BRANCH." >&2
+              return 1
             fi
 
-            # Clean HEAD before every attempt - a previous attempt may have
-            # left Claude's own live edits sitting in the working tree (see
-            # the reset right after its turn below for why that matters).
+            # Full suite, can take hours - see fix_sync_branch.yml's own
+            # earlier use of this same interval for the same reasoning.
+            gh run watch "$run_id" --repo "$REPOSITORY" --interval 300 || true
+
+            rm -rf "$RUNNER_TEMP/test-result"
+            gh run download "$run_id" --repo "$REPOSITORY" -n test-sync-branch-log -D "$RUNNER_TEMP/test-result" 2>/dev/null || true
+            if [ ! -f "$RUNNER_TEMP/test-result/test_result.txt" ]; then
+              echo "::error::test_sync_branch.yml run $run_id produced no result artifact - treat as infra failure." >&2
+              return 1
+            fi
+            cp "$RUNNER_TEMP/test-result/test_sync_branch_log.txt" "$FAILING_LOG" 2>/dev/null || : > "$FAILING_LOG"
+            . "$RUNNER_TEMP/test-result/test_result.txt"
+            echo "build_ok=$build_ok tests_ok=$tests_ok"
+          }
+
+          # Bazel's own test-summary lines look like `//path:target ...
+          # FAILED in 12.3s` - approximate but the best signal available
+          # from plain log text without structured bazel output. Expect to
+          # tune this pattern against real output.
+          failed_targets() {
+            grep -E '^//\S+.*FAILED' "$1" 2>/dev/null | awk '{print $1}' | sort -u
+          }
+
+          echo "::group::Attempt 0 - establishing current failing-test baseline"
+          run_test "" || { echo "result=stuck" >> "$GITHUB_OUTPUT"; exit 1; }
+          echo "::endgroup::"
+          if [ "$tests_ok" = "true" ]; then
+            echo "$SYNC_BRANCH already fully green - nothing to fix."
+            echo "result=success" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV_FAILED_COUNT="$(failed_targets "$FAILING_LOG" | wc -l)"
+
+          for i in $(seq 1 "$SANITY_ITERATION_CEILING"); do
+            if [ "$CUMULATIVE_TOKENS" -ge "$MAX_TOKENS" ]; then
+              echo "::error::Token budget ($MAX_TOKENS) reached after $((i - 1)) attempt(s) - stopping." >&2
+              echo "result=token_budget_exhausted" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
             git checkout -- .
             git clean -fd
-            rm -f "$PATCH_FILE" "$TEST_CMD_FILE"
+            rm -f "$PATCH_FILE" "$TARGETS_FILE"
 
-            echo "::group::Attempt $i/$MAX_ITERATIONS - asking Claude to propose a fix"
+            echo "::group::Attempt $i - asking Claude to propose a fix ($CUMULATIVE_TOKENS/$MAX_TOKENS tokens spent so far)"
             PROMPT="$(cat <<EOF
           OUTPUT_DIR (substitute this literal path verbatim everywhere the
           skill tells you to write a file "under OUTPUT_DIR" - never write
           or reference a shell variable like \$RUNNER_TEMP yourself): $RUNNER_TEMP
 
-          $(if [ -s "$FEEDBACK_FILE" ]; then printf 'PREVIOUS ATTEMPT FEEDBACK (a previous candidate fix failed this scoped test - read it and adapt, do not just repeat it):\n\n'; cat "$FEEDBACK_FILE"; printf '\n'; fi)Run the /triage-ci-fix skill, using the values below as its
-          arguments: CI repo, sync branch, failing run id, attempt, max
-          attempts, in that order.
+          FAILING TEST LOG (combined output of all five real test stages
+          from the most recent run against $SYNC_BRANCH):
+
+          $(cat "$FAILING_LOG")
+
+          Run the /triage-ci-fix skill, using the values below as its
+          arguments: CI repo, sync branch, attempt, max attempts, in that
+          order. There is no fixed max attempts - this loop is bounded by
+          token budget, not attempt count - pass the attempt number below
+          for context only.
           CI_REPO: $REPOSITORY
           SYNC_BRANCH: $SYNC_BRANCH
-          FAILING_RUN_ID: $FAILING_RUN_ID
           ATTEMPT: $i
-          MAX_ATTEMPTS: $MAX_ITERATIONS
+          MAX_ATTEMPTS: unbounded (token-capped instead)
           EOF
           )"
 
-            claude -p "$PROMPT" \
-              --allowedTools "Skill,Bash(gh run view *),Bash(gh api *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+            CLAUDE_OUTPUT="$(claude -p "$PROMPT" \
+              --allowedTools "Skill,Bash(gh api *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git remote *),Bash(git fetch *),Bash(git apply *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
               --add-dir "$RUNNER_TEMP" \
               --permission-mode acceptEdits \
-              --max-turns 80
+              --output-format json \
+              --max-turns 80)"
+            echo "$CLAUDE_OUTPUT" | jq -r '.result // "(no text result)"'
+
+            TURN_TOKENS="$(echo "$CLAUDE_OUTPUT" | jq '(.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0) + (.usage.output_tokens // 0)')"
+            CUMULATIVE_TOKENS=$((CUMULATIVE_TOKENS + TURN_TOKENS))
+            echo "Attempt $i used $TURN_TOKENS tokens (cumulative: $CUMULATIVE_TOKENS/$MAX_TOKENS)."
             echo "::endgroup::"
 
-            if [ ! -s "$PATCH_FILE" ] || [ ! -s "$TEST_CMD_FILE" ]; then
-              echo "::error::Claude found no fix to try - stopping for a human to look at $SYNC_BRANCH (failing run: $FAILING_RUN_ID)." >&2
+            if [ ! -s "$PATCH_FILE" ] || [ ! -s "$TARGETS_FILE" ]; then
+              echo "::error::Claude found no fix to try - stopping for a human to look at $SYNC_BRANCH." >&2
               echo "result=stuck" >> "$GITHUB_OUTPUT"
               exit 1
             fi
 
-            echo "::group::Attempt $i/$MAX_ITERATIONS - validating candidate on mi250"
-            # Claude's own edits are still live in the working tree (that's
-            # what claude_fix.patch was diffed from) - discard them and
-            # re-apply the captured patch from a clean HEAD instead, so
-            # what gets pushed is exactly what the patch says. `git
-            # checkout "$SYNC_BRANCH"` alone does NOT do this: it's a
-            # no-op for working-tree content when already on that branch.
-            git checkout -- .
-            git clean -fd
-            CANDIDATE_BRANCH="${SYNC_BRANCH}-check-${GITHUB_RUN_ID}-${i}"
-            git checkout -b "$CANDIDATE_BRANCH"
+            echo "::group::Attempt $i - validating candidate against the real test suite"
             if ! git apply --check "$PATCH_FILE"; then
               echo "::warning::Proposed patch does not apply cleanly - discarding and retrying." >&2
-              git checkout "$SYNC_BRANCH"
-              git branch -D "$CANDIDATE_BRANCH"
               echo "::endgroup::"
               continue
             fi
-            git apply "$PATCH_FILE"
-            git add -A
-            git commit -m "Candidate fix (automated, attempt $i)"
-            git push origin "$CANDIDATE_BRANCH"
-            TEST_COMMAND="$(cat "$TEST_CMD_FILE")"
+            CANDIDATE_PATCH="$(cat "$PATCH_FILE")"
 
-            # --ref is the candidate branch itself (not just the `branch`
-            # input): that's what makes the dispatched run's own head
-            # branch equal to it, which is how the polling below finds the
-            # one run this dispatch just created.
-            gh workflow run check_patch.yml --repo "$REPOSITORY" --ref "$CANDIDATE_BRANCH" \
-              -f "branch=$CANDIDATE_BRANCH" -f "test_command=$TEST_COMMAND"
-
-            CHECK_RUN_ID=""
-            for _ in $(seq 1 30); do
-              sleep 5
-              CHECK_RUN_ID="$(gh run list --repo "$REPOSITORY" --workflow check_patch.yml --branch "$CANDIDATE_BRANCH" --json databaseId --jq '.[0].databaseId // empty')"
-              [ -n "$CHECK_RUN_ID" ] && break
-            done
-            if [ -z "$CHECK_RUN_ID" ]; then
-              echo "::error::check_patch.yml never started for $CANDIDATE_BRANCH." >&2
-              git push origin --delete "$CANDIDATE_BRANCH" || true
-              echo "::endgroup::"
-              echo "result=stuck" >> "$GITHUB_OUTPUT"
-              exit 1
-            fi
-
-            gh run watch "$CHECK_RUN_ID" --repo "$REPOSITORY" --interval 60 || true
-            CHECK_CONCLUSION="$(gh run view "$CHECK_RUN_ID" --repo "$REPOSITORY" --json conclusion --jq .conclusion)"
-            git push origin --delete "$CANDIDATE_BRANCH" || true
+            run_test "$CANDIDATE_PATCH" || { echo "::endgroup::"; echo "result=stuck" >> "$GITHUB_OUTPUT"; exit 1; }
             echo "::endgroup::"
 
-            if [ "$CHECK_CONCLUSION" = "success" ]; then
-              echo "::group::Attempt $i/$MAX_ITERATIONS - candidate passed, merging into $SYNC_BRANCH"
-              git checkout "$SYNC_BRANCH"
-              git merge --ff-only "$CANDIDATE_BRANCH"
+            if [ "$build_ok" != "true" ]; then
+              echo "::warning::Candidate broke the build - discarding, not pushed." >&2
+              continue
+            fi
+
+            if [ "$tests_ok" = "true" ]; then
+              echo "All tests pass - applying and pushing the final fix."
+              git apply "$PATCH_FILE"
+              git add -A
+              git commit -m "Fix failing tests (automated, attempt $i)"
               git push origin "$SYNC_BRANCH"
-              git branch -D "$CANDIDATE_BRANCH"
-              NEED_FULL_CHECK=true
-              echo "::endgroup::"
-              # Loop back around: NEED_FULL_CHECK=true re-dispatches
-              # rocm-ci.yml to confirm the full suite also passes now.
-            else
-              echo "::warning::Candidate failed its scoped check (conclusion: $CHECK_CONCLUSION) - discarding, not merged." >&2
-              rm -rf "$RUNNER_TEMP/check-patch-log"
-              gh run download "$CHECK_RUN_ID" --repo "$REPOSITORY" -n check-patch-log -D "$RUNNER_TEMP/check-patch-log" 2>/dev/null || true
-              : > "$FEEDBACK_FILE"
-              if [ -f "$RUNNER_TEMP/check-patch-log/check_patch_log.txt" ]; then
-                tail -c 4000 "$RUNNER_TEMP/check-patch-log/check_patch_log.txt" >> "$FEEDBACK_FILE"
+              echo "result=success" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            NEW_FAILED_COUNT="$(failed_targets "$FAILING_LOG" | wc -l)"
+            STILL_FAILING="$(failed_targets "$FAILING_LOG")"
+            IMPROVED=true
+            while IFS= read -r target; do
+              [ -z "$target" ] && continue
+              if printf '%s\n' "$STILL_FAILING" | grep -qF "$target"; then
+                IMPROVED=false
               fi
-              git checkout "$SYNC_BRANCH"
-              git branch -D "$CANDIDATE_BRANCH"
+            done < "$TARGETS_FILE"
+            if [ "$NEW_FAILED_COUNT" -gt "$PREV_FAILED_COUNT" ]; then
+              IMPROVED=false
+            fi
+
+            if [ "$IMPROVED" = "true" ]; then
+              echo "Improvement confirmed (named target(s) fixed, $NEW_FAILED_COUNT failing vs $PREV_FAILED_COUNT before) - applying and pushing."
+              git apply "$PATCH_FILE"
+              git add -A
+              git commit -m "Fix failing tests (automated, attempt $i)"
+              git push origin "$SYNC_BRANCH"
+              PREV_FAILED_COUNT="$NEW_FAILED_COUNT"
+            else
+              echo "::warning::Candidate did not improve things ($NEW_FAILED_COUNT failing vs $PREV_FAILED_COUNT before, or a named target still fails) - discarding, not pushed." >&2
             fi
           done
 
-          echo "::error::Exhausted $MAX_ITERATIONS attempts without getting $SYNC_BRANCH green." >&2
+          echo "::error::Hit the sanity iteration ceiling ($SANITY_ITERATION_CEILING) without exhausting the token budget - this shouldn't normally happen; treat as a signal the token accounting itself needs a look." >&2
           echo "result=exhausted" >> "$GITHUB_OUTPUT"
           exit 1
