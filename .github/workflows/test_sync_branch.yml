@@ -1,0 +1,252 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Purely deterministic: checks out the real sync branch (never a throwaway
+# candidate branch - there isn't one in this pipeline anymore), optionally
+# applies a patch on top, and runs the real TF test suite - the same five
+# stages rocm-ci-reusable.yml's own build-and-test job runs (same container,
+# same ROCM_DISTRO_URL/HASH, same `ci/official/any.sh`/`wheel.sh` scripts) -
+# but as its own file rather than a modification of that one, so the real
+# per-PR CI reviewers already know stays exactly as it is. What this adds
+# that the real CI doesn't need: accepting an arbitrary patch, and reporting
+# each stage's own exit code instead of just one pass/fail for the whole run.
+#
+# The exit code distinction is what lets a caller tell "doesn't build at
+# all" apart from "builds fine, some tests still fail": `tfrun()`
+# (ci/official/utilities/setup.sh) preserves bazel's own `bazel test` exit
+# codes - 0 full pass, 3 build succeeded but tests failed, 4 build succeeded
+# but no tests found, 1/2/8 real build/CLI/interrupt failures - so each
+# stage below is wrapped (`|| CODE=$?`, never letting `set -e` swallow it)
+# to capture that value precisely rather than just the generic step
+# pass/fail GitHub Actions would otherwise report.
+#
+# Triggered via `workflow_dispatch` (gh workflow run), not `workflow_call`:
+# fix_sync_branch.yml's own loop calls this from inside its bash retry loop,
+# and a `workflow_call` reusable workflow can only be invoked as a whole
+# job, never as a step inside another job's loop. `workflow_dispatch` has no
+# such restriction, and - unlike most GITHUB_TOKEN-authored events - is
+# explicitly exempted from the "doesn't trigger new workflow runs" rule, so
+# the caller can dispatch this with the plain default token. The caller
+# finds the run it just dispatched via `gh run list --workflow=
+# test_sync_branch.yml --branch <sync branch>`, polls it to completion, and
+# reads this job's own outputs plus the uploaded log artifact as the
+# verdict - the same pattern check_patch.yml (which this replaces) used.
+name: Test Sync Branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'The real sync branch to check out - never a throwaway candidate'
+        required: true
+        type: string
+      patch:
+        description: 'Unified diff to apply on top before testing - empty means test the branch as-is'
+        required: false
+        default: ''
+        type: string
+      runner_label:
+        description: 'Self-hosted ROCm/GPU runner to run the check on'
+        required: false
+        default: 'linux-tensorflow-mi250-4'
+        type: string
+      docker_image:
+        description: 'Build/test container image (must be ROCm-less; ROCm comes from the tarball) - same default rocm-ci-reusable.yml uses'
+        required: false
+        default: 'ghcr.io/rocm/jax-build-ubu24.rocmless@sha256:68854ed30b800d3e8c390f6e651721e2bead58830da1c59e1b828354eb8f077f'
+        type: string
+      rocm_tarball:
+        description: 'theRock distribution tarball URL (ROCM_DISTRO_URL) - same stable default rocm-ci.yml uses'
+        required: false
+        default: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz'
+        type: string
+      rocm_tarball_hash:
+        description: 'sha256 of the tarball (ROCM_DISTRO_HASH) - same default rocm-ci.yml uses'
+        required: false
+        default: '6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run full TF suite [${{ inputs.branch }}]
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 480
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: ${{ inputs.docker_image }}  # zizmor: ignore[unpinned-images]
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: >-
+        --device /dev/kfd --device /dev/dri --group-add video
+        --cap-add SYS_PTRACE --security-opt seccomp=unconfined
+        --ipc host --network host --shm-size 64G
+    env:
+      PIP_NO_CACHE_DIR: 1
+      ROCM_DISTRO_URL: ${{ inputs.rocm_tarball }}
+      ROCM_DISTRO_HASH: ${{ inputs.rocm_tarball_hash }}
+      # No separate GPU-probe job (unlike rocm-ci-reusable.yml's own
+      # rocm_config job) - this is a validation run, not the real per-PR
+      # CI, so a fixed TF_GPU_COUNT and auto-detected TARGET_ARCHS (left
+      # empty - run_gpu_single.sh's own "no amd-smi" branch already treats
+      # that as safe, letting rocm_agent_enumerator detect it) are enough.
+      TF_GPU_COUNT: 1
+      TFCI: py312,linux_x86_rocm,no_docker
+      TFCI_GITHUB_ACTIONS: true
+      # Taken as an env var, not spliced into any script via `${{ }}`
+      # directly - this is model-authored text, so it must be handed to
+      # the shell/git to interpret, never to the YAML templating layer to
+      # splice into script text itself.
+      PATCH: ${{ inputs.patch }}
+    steps:
+      - name: Checkout sync branch
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+
+      - name: Apply patch, if given
+        run: |
+          set -euo pipefail
+          if [ -n "$PATCH" ]; then
+            printf '%s\n' "$PATCH" > /tmp/candidate.patch
+            if ! git apply --check /tmp/candidate.patch; then
+              echo "::error::Given patch does not apply cleanly to ${{ inputs.branch }}" >&2
+              exit 1
+            fi
+            git apply /tmp/candidate.patch
+          fi
+
+      # Each stage always runs (`if: always()`, no success()-gating on the
+      # previous one) - the whole point is a complete, five-stage picture
+      # even if an earlier stage didn't build, both for the final
+      # build_ok/tests_ok computation and for what the caller feeds back to
+      # Claude as failure context.
+      - name: Test CPU
+        id: test_cpu
+        if: always()
+        env:
+          TF_ANY_SCRIPT: "tensorflow/tools/ci_build/linux/rocm/run_cpu.sh"
+        run: |
+          CODE=0
+          ./ci/official/any.sh 2>&1 | tee /tmp/test_cpu.log; CODE=${PIPESTATUS[0]}
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Test Single GPU
+        id: test_single_gpu
+        if: always()
+        env:
+          TF_ANY_SCRIPT: "tensorflow/tools/ci_build/linux/rocm/run_gpu_single.sh"
+        run: |
+          CODE=0
+          ./ci/official/any.sh 2>&1 | tee /tmp/test_single_gpu.log; CODE=${PIPESTATUS[0]}
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Test Multi GPU
+        id: test_multi_gpu
+        if: always()
+        env:
+          TF_ANY_SCRIPT: "tensorflow/tools/ci_build/linux/rocm/run_gpu_multi.sh"
+        run: |
+          CODE=0
+          ./ci/official/any.sh 2>&1 | tee /tmp/test_multi_gpu.log; CODE=${PIPESTATUS[0]}
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Test XLA
+        id: test_xla
+        if: always()
+        env:
+          TF_ANY_SCRIPT: "tensorflow/tools/ci_build/linux/rocm/run_xla.sh"
+        run: |
+          CODE=0
+          ./ci/official/any.sh 2>&1 | tee /tmp/test_xla.log; CODE=${PIPESTATUS[0]}
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Test TF Wheel
+        id: test_wheel
+        if: always()
+        run: |
+          CODE=0
+          ./ci/official/wheel.sh 2>&1 | tee /tmp/test_wheel.log; CODE=${PIPESTATUS[0]}
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      # build_ok: every stage at least compiled (exit 0/3/4 - see this
+      # file's own header comment for what those mean). tests_ok: every
+      # stage fully passed (exit 0). A conflict-resolution patch only ever
+      # needs build_ok; the test-fixing loop keeps going until tests_ok.
+      - name: Compute result
+        id: result
+        if: always()
+        run: |
+          set -euo pipefail
+          BUILD_OK=true
+          TESTS_OK=true
+          for CODE in \
+            "${{ steps.test_cpu.outputs.exit_code }}" \
+            "${{ steps.test_single_gpu.outputs.exit_code }}" \
+            "${{ steps.test_multi_gpu.outputs.exit_code }}" \
+            "${{ steps.test_xla.outputs.exit_code }}" \
+            "${{ steps.test_wheel.outputs.exit_code }}"; do
+            if [ "$CODE" != "0" ]; then
+              TESTS_OK=false
+            fi
+            if [ "$CODE" != "0" ] && [ "$CODE" != "3" ] && [ "$CODE" != "4" ]; then
+              BUILD_OK=false
+            fi
+          done
+          echo "build_ok=$BUILD_OK" >> "$GITHUB_OUTPUT"
+          echo "tests_ok=$TESTS_OK" >> "$GITHUB_OUTPUT"
+
+          # This job's own step outputs above are NOT retrievable by an
+          # external caller: fix_sync_branch.yml dispatches this as its own
+          # separate run (`gh workflow run`, not `uses:`), and GitHub only
+          # exposes $GITHUB_OUTPUT values to jobs/steps within the SAME
+          # run's own DAG, never to an outside `gh run view`/`gh api`
+          # caller. build_ok/tests_ok are written into the uploaded
+          # artifact itself instead (below) - that's the only channel an
+          # external caller actually has (it already downloads this
+          # artifact for the combined log).
+          echo "build_ok=$BUILD_OK" > /tmp/test_result.txt
+          echo "tests_ok=$TESTS_OK" >> /tmp/test_result.txt
+
+          # Every stage step above deliberately never fails on its own (see
+          # their own comment) so all five always run regardless of an
+          # earlier one's outcome - this step's own exit code is what
+          # finally gives the run an honest conclusion for a human skimming
+          # the Actions tab. Automation never reads it (see above); it only
+          # reads the artifact file.
+          if [ "$TESTS_OK" != "true" ]; then
+            exit 1
+          fi
+
+      - name: Combine stage logs
+        if: always()
+        run: |
+          cat /tmp/test_cpu.log /tmp/test_single_gpu.log /tmp/test_multi_gpu.log /tmp/test_xla.log /tmp/test_wheel.log > /tmp/test_sync_branch_log.txt 2>/dev/null || true
+
+      - name: Upload result and combined log
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: test-sync-branch-log
+          path: |
+            /tmp/test_result.txt
+            /tmp/test_sync_branch_log.txt
+          retention-days: 1

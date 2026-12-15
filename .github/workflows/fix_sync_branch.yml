@@ -1,0 +1,325 @@
+# Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+#
+# Called by daily_upstream_sync.yml's `fix-tests` job, only once the branch
+# already builds clean (validate-and-land already confirmed that) - this is
+# purely about getting the remaining failing tests green.
+#
+# No candidate branches, ever: a proposed fix is just a patch, handed
+# straight to test_sync_branch.yml as a `workflow_dispatch` input and tested
+# against the real sync branch directly - nothing is committed or pushed
+# until it's proven. The cycle per attempt is:
+#   - ask Claude (triage-ci-fix) to investigate the latest failing-test log
+#     and propose a patch + the exact target(s) it expects to fix.
+#   - dispatch test_sync_branch.yml with that patch, wait for it.
+#   - accept the patch only if every target Claude named is no longer in
+#     the new run's failed set, and the total number of failing targets
+#     didn't go up (an "improvement", not just a trade) - if so, commit and
+#     push it for real, then keep going against whatever's still failing.
+#   - otherwise discard it and feed the new log back for another attempt.
+#
+# Bounded by Claude's own cumulative token usage, not attempt count or
+# wall-clock time: waiting for test_sync_branch.yml itself is deterministic
+# and explicitly doesn't count against the budget - only tokens spent on
+# `claude` invocations do. A high, non-binding iteration ceiling exists
+# purely as a last-resort safety net in case token accounting itself breaks
+# somehow, not as the primary control.
+#
+# Dispatching/watching/downloading test_sync_branch.yml uses the plain
+# default GITHUB_TOKEN: workflow_dispatch is explicitly exempted from the
+# "GITHUB_TOKEN doesn't trigger new workflow runs" restriction, and reading
+# run status/artifacts needs no elevated token at all. Pushing an accepted
+# fix onto the sync branch is different: the one PR already exists by the
+# time this runs, and a GITHUB_TOKEN-authored push would silently *not*
+# retrigger rocm-ci.yml's own checks on it - so checkout/push use a GitHub
+# App installation token instead (see the "Create GitHub App token" step
+# below), same as every other job that pushes to this branch after the PR
+# opens.
+name: Fix Sync Branch
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: 'owner/repo the sync branch lives in'
+        required: true
+        type: string
+      sync_branch:
+        description: 'Branch to get fully green - already builds; fixes land here, only once validated'
+        required: true
+        type: string
+      max_tokens:
+        description: 'Cumulative Claude token budget (input+output+cache) for the whole loop'
+        required: false
+        default: 3000000
+        type: number
+    outputs:
+      result:
+        description: 'success | stuck | token_budget_exhausted | exhausted'
+        value: ${{ jobs.fix.outputs.result }}
+
+jobs:
+  fix:
+    name: Fix remaining failing tests
+    # Not ubuntu-latest: this job invokes `claude -p` in a loop, which
+    # needs to reach the internal LLM gateway (ANTHROPIC_BASE_URL) - only
+    # routable from self-hosted ROCm runners, not GitHub-hosted ones
+    # (confirmed by a real failure on claude_agent.yml's respond-to-mention
+    # job, which had this same mistake: "API Error: Can't reach the API
+    # server - check your internet or DNS (ENOTFOUND)" on ubuntu-latest).
+    # This job itself doesn't need GPU - test_sync_branch.yml, dispatched
+    # separately, runs on linux-tensorflow-mi250-4 for that.
+    runs-on: linux-tensorflow-cpu
+    timeout-minutes: 1440
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      result: ${{ steps.loop.outputs.result }}
+    steps:
+      # The sync branch's PR already exists by the time this runs (opened
+      # by daily_upstream_sync.yml's create-pr job, right after the branch
+      # itself) - every commit this loop pushes uses this same GitHub App
+      # token, not the default GITHUB_TOKEN, specifically so each one
+      # retriggers rocm-ci.yml's own `pull_request` checks on it (see
+      # daily_upstream_sync.yml's own header comment for the full
+      # reasoning).
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROCM_REPO_MANAGEMENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Checkout sync branch
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ inputs.sync_branch }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "rocm-tf-ci[bot]"
+          git config user.email "rocm-tf-ci[bot]@users.noreply.github.com"
+
+      # linux-tensorflow-cpu has no Node.js/npm preinstalled - setup-node,
+      # not apt, so this doesn't depend on the runner image being
+      # Debian-based or root-privileged.
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Fix failing tests in a token-capped loop
+        id: loop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ inputs.repository }}
+          SYNC_BRANCH: ${{ inputs.sync_branch }}
+          MAX_TOKENS: ${{ inputs.max_tokens }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_API_KEY: "sk-ant-dummy-gateway-key"
+          ANTHROPIC_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "Claude-Sonnet-4.6"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+        run: |
+          set -euo pipefail
+          PATCH_FILE="$RUNNER_TEMP/claude_fix.patch"
+          TARGETS_FILE="$RUNNER_TEMP/claude_targets.txt"
+          FAILING_LOG="$RUNNER_TEMP/failing_test_log.txt"
+          CUMULATIVE_TOKENS=0
+          # Purely a last-resort safety net (see this file's own header
+          # comment) - normal operation stops on the token budget long
+          # before this.
+          SANITY_ITERATION_CEILING=50
+
+          # Dispatches test_sync_branch.yml with the given patch (empty
+          # string means "test the branch as-is"), waits for it, and
+          # leaves the downloaded artifact in $RUNNER_TEMP/test-result/
+          # (test_result.txt with build_ok=.../tests_ok=..., and
+          # test_sync_branch_log.txt with the combined stage logs).
+          # Echoes "build_ok:tests_ok" on success, or exits non-zero if the
+          # run itself never started (infra problem, not a test result).
+          run_test() {
+            local patch_content="$1"
+            local dispatch_time
+            dispatch_time="$(date -u +%Y-%m-%dT%H:%M:%S)"
+
+            gh workflow run test_sync_branch.yml --repo "$REPOSITORY" --ref "$SYNC_BRANCH" \
+              -f "branch=$SYNC_BRANCH" -f "patch=$patch_content"
+
+            local run_id=""
+            for _ in $(seq 1 30); do
+              sleep 5
+              run_id="$(gh run list --repo "$REPOSITORY" --workflow test_sync_branch.yml --branch "$SYNC_BRANCH" --json databaseId,createdAt --jq "[.[] | select(.createdAt > \"$dispatch_time\")] | .[0].databaseId // empty")"
+              [ -n "$run_id" ] && break
+            done
+            if [ -z "$run_id" ]; then
+              echo "::error::test_sync_branch.yml never started for $SYNC_BRANCH." >&2
+              return 1
+            fi
+
+            # Full suite, can take hours - see fix_sync_branch.yml's own
+            # earlier use of this same interval for the same reasoning.
+            gh run watch "$run_id" --repo "$REPOSITORY" --interval 300 || true
+
+            rm -rf "$RUNNER_TEMP/test-result"
+            gh run download "$run_id" --repo "$REPOSITORY" -n test-sync-branch-log -D "$RUNNER_TEMP/test-result" 2>/dev/null || true
+            if [ ! -f "$RUNNER_TEMP/test-result/test_result.txt" ]; then
+              echo "::error::test_sync_branch.yml run $run_id produced no result artifact - treat as infra failure." >&2
+              return 1
+            fi
+            cp "$RUNNER_TEMP/test-result/test_sync_branch_log.txt" "$FAILING_LOG" 2>/dev/null || : > "$FAILING_LOG"
+            . "$RUNNER_TEMP/test-result/test_result.txt"
+            echo "build_ok=$build_ok tests_ok=$tests_ok"
+          }
+
+          # Bazel's own test-summary lines look like `//path:target ...
+          # FAILED in 12.3s` - approximate but the best signal available
+          # from plain log text without structured bazel output. Expect to
+          # tune this pattern against real output.
+          failed_targets() {
+            grep -E '^//\S+.*FAILED' "$1" 2>/dev/null | awk '{print $1}' | sort -u
+          }
+
+          echo "::group::Attempt 0 - establishing current failing-test baseline"
+          run_test "" || { echo "result=stuck" >> "$GITHUB_OUTPUT"; exit 1; }
+          echo "::endgroup::"
+          if [ "$tests_ok" = "true" ]; then
+            echo "$SYNC_BRANCH already fully green - nothing to fix."
+            echo "result=success" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PREV_FAILED_COUNT="$(failed_targets "$FAILING_LOG" | wc -l)"
+
+          for i in $(seq 1 "$SANITY_ITERATION_CEILING"); do
+            if [ "$CUMULATIVE_TOKENS" -ge "$MAX_TOKENS" ]; then
+              echo "::error::Token budget ($MAX_TOKENS) reached after $((i - 1)) attempt(s) - stopping." >&2
+              echo "result=token_budget_exhausted" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            git checkout -- .
+            git clean -fd
+            rm -f "$PATCH_FILE" "$TARGETS_FILE"
+
+            echo "::group::Attempt $i - asking Claude to propose a fix ($CUMULATIVE_TOKENS/$MAX_TOKENS tokens spent so far)"
+            PROMPT="$(cat <<EOF
+          OUTPUT_DIR (substitute this literal path verbatim everywhere the
+          skill tells you to write a file "under OUTPUT_DIR" - never write
+          or reference a shell variable like \$RUNNER_TEMP yourself): $RUNNER_TEMP
+
+          FAILING TEST LOG (combined output of all five real test stages
+          from the most recent run against $SYNC_BRANCH):
+
+          $(cat "$FAILING_LOG")
+
+          Run the /triage-ci-fix skill, using the values below as its
+          arguments: CI repo, sync branch, attempt, max attempts, in that
+          order. There is no fixed max attempts - this loop is bounded by
+          token budget, not attempt count - pass the attempt number below
+          for context only.
+          CI_REPO: $REPOSITORY
+          SYNC_BRANCH: $SYNC_BRANCH
+          ATTEMPT: $i
+          MAX_ATTEMPTS: unbounded (token-capped instead)
+          EOF
+          )"
+
+            CLAUDE_OUTPUT="$(claude -p "$PROMPT" \
+              --allowedTools "Skill,Bash(gh api *),Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git remote *),Bash(git fetch *),Bash(git apply *),Bash(grep *),Bash(find *),Read,Grep,Glob,Write,Edit" \
+              --add-dir "$RUNNER_TEMP" \
+              --permission-mode acceptEdits \
+              --output-format json \
+              --max-turns 80)"
+            echo "$CLAUDE_OUTPUT" | jq -r '.result // "(no text result)"'
+
+            TURN_TOKENS="$(echo "$CLAUDE_OUTPUT" | jq '(.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0) + (.usage.output_tokens // 0)')"
+            CUMULATIVE_TOKENS=$((CUMULATIVE_TOKENS + TURN_TOKENS))
+            echo "Attempt $i used $TURN_TOKENS tokens (cumulative: $CUMULATIVE_TOKENS/$MAX_TOKENS)."
+            echo "::endgroup::"
+
+            if [ ! -s "$PATCH_FILE" ] || [ ! -s "$TARGETS_FILE" ]; then
+              echo "::error::Claude found no fix to try - stopping for a human to look at $SYNC_BRANCH." >&2
+              echo "result=stuck" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            echo "::group::Attempt $i - validating candidate against the real test suite"
+            if ! git apply --check "$PATCH_FILE"; then
+              echo "::warning::Proposed patch does not apply cleanly - discarding and retrying." >&2
+              echo "::endgroup::"
+              continue
+            fi
+            CANDIDATE_PATCH="$(cat "$PATCH_FILE")"
+
+            run_test "$CANDIDATE_PATCH" || { echo "::endgroup::"; echo "result=stuck" >> "$GITHUB_OUTPUT"; exit 1; }
+            echo "::endgroup::"
+
+            if [ "$build_ok" != "true" ]; then
+              echo "::warning::Candidate broke the build - discarding, not pushed." >&2
+              continue
+            fi
+
+            if [ "$tests_ok" = "true" ]; then
+              echo "All tests pass - applying and pushing the final fix."
+              git apply "$PATCH_FILE"
+              git add -A
+              git commit -m "Fix failing tests (automated, attempt $i)"
+              git push origin "$SYNC_BRANCH"
+              echo "result=success" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            NEW_FAILED_COUNT="$(failed_targets "$FAILING_LOG" | wc -l)"
+            STILL_FAILING="$(failed_targets "$FAILING_LOG")"
+            IMPROVED=true
+            while IFS= read -r target; do
+              [ -z "$target" ] && continue
+              if printf '%s\n' "$STILL_FAILING" | grep -qF "$target"; then
+                IMPROVED=false
+              fi
+            done < "$TARGETS_FILE"
+            if [ "$NEW_FAILED_COUNT" -gt "$PREV_FAILED_COUNT" ]; then
+              IMPROVED=false
+            fi
+
+            if [ "$IMPROVED" = "true" ]; then
+              echo "Improvement confirmed (named target(s) fixed, $NEW_FAILED_COUNT failing vs $PREV_FAILED_COUNT before) - applying and pushing."
+              git apply "$PATCH_FILE"
+              git add -A
+              git commit -m "Fix failing tests (automated, attempt $i)"
+              git push origin "$SYNC_BRANCH"
+              PREV_FAILED_COUNT="$NEW_FAILED_COUNT"
+            else
+              echo "::warning::Candidate did not improve things ($NEW_FAILED_COUNT failing vs $PREV_FAILED_COUNT before, or a named target still fails) - discarding, not pushed." >&2
+            fi
+          done
+
+          echo "::error::Hit the sanity iteration ceiling ($SANITY_ITERATION_CEILING) without exhausting the token budget - this shouldn't normally happen; treat as a signal the token accounting itself needs a look." >&2
+          echo "result=exhausted" >> "$GITHUB_OUTPUT"
+          exit 1
