@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/all_gather_optimizer.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_custom_call_converter.h"
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_bf16_demotion.h"
 #include "xla/backends/gpu/hlo/transforms/dot_dimension_sorter.h"
 #include "xla/backends/gpu/hlo/transforms/dot_normalizer.h"
 #include "xla/backends/gpu/hlo/transforms/dot_operand_converter.h"
@@ -66,7 +67,6 @@ limitations under the License.
 #include "xla/service/compiler.h"
 #include "xla/service/dump.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/llvm_compiler.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -75,6 +75,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform/initialize.h"
 #include "xla/tools/hlo_opt/compiled_opt_lib.h"
@@ -198,6 +199,7 @@ class GpuOptProvider : public CompiledOptProvider {
     RegisterPass<gpu::AllGatherOptimizer>();
     RegisterPass<gpu::CuDnnCustomCallConverter>();
     RegisterPass<gpu::DotAlgorithmRewriter>(gpu_compute_capability);
+    RegisterPass<gpu::DotBf16Demotion>(gpu_compute_capability);
     RegisterPass<gpu::DotDimensionSorter>();
     RegisterPass<gpu::DotNormalizer>();
     RegisterPass<gpu::DotOperandConverter>(gpu_compute_capability);

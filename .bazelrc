@@ -365,7 +365,6 @@ common:tpu --define=framework_shared_object=true
 common:tpu --copt=-DLIBTPU_ON_GCE
 common:tpu --define=enable_mlir_bridge=true
 
-
 common:sycl --config=clang_local
 common:sycl --crosstool_top=@local_config_sycl//crosstool:toolchain
 common:sycl --define=using_sycl=true
@@ -373,8 +372,6 @@ common:sycl --define=tensorflow_mkldnn_contraction_kernel=0
 common:sycl --repo_env TF_NEED_SYCL=1
 common:sycl --@rules_ml_toolchain//common:stdlib=libstdc++
 common:sycl --@rules_ml_toolchain//common:static_libcxx=False
-common:sycl --cxxopt=-std=c++17
-common:sycl --host_cxxopt=-std=c++17
 
 # Options to disable default on features
 common:nogcp --define=no_gcp_support=true
@@ -474,11 +471,11 @@ common:macos --define=PREFIX=/usr
 common:macos --define=PROTOBUF_INCLUDE_PATH=$(PREFIX)/include
 # TF_SYSTEM_LIBS do not work on windows.
 
-# Build TF in C++20 mode on desktop platforms; mobile remains on C++17.
-common:android --cxxopt=-std=c++17
-common:android --host_cxxopt=-std=c++17
-common:ios --cxxopt=-std=c++17
-common:ios --host_cxxopt=-std=c++17
+# Build TF in C++20 mode on all platforms.
+common:android --cxxopt=-std=c++20
+common:android --host_cxxopt=-std=c++20
+common:ios --cxxopt=-std=c++20
+common:ios --host_cxxopt=-std=c++20
 common:linux --cxxopt=-std=c++20
 common:linux --host_cxxopt=-std=c++20
 common:macos --cxxopt=-std=c++20

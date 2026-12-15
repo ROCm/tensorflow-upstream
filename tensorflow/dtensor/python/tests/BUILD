@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-load("//tensorflow:pytype.default.bzl", "pytype_strict_library")
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "if_google", "py_test")
 load(
     "//tensorflow/dtensor:build_defs.bzl",
@@ -32,7 +32,7 @@ exports_files([
     "collective_test.py",
 ])
 
-pytype_strict_library(
+py_library(
     name = "test_util",
     testonly = if_google(
         True,
@@ -44,6 +44,7 @@ pytype_strict_library(
         "test_util.py",
         "test_util_ops.py",
     ],
+    type_checking = True,
     visibility = [
         "//tensorflow/dtensor:dtensor-internal",
         "//tensorflow/dtensor:dtensor-users",
@@ -89,6 +90,7 @@ py_test(
         "api_test.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_util",
         "//tensorflow/dtensor/python:api",
@@ -115,6 +117,7 @@ py_test(
         "heartbeat_test.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/dtensor/python:heartbeat",
         "//tensorflow/python/platform:client_testlib",
@@ -336,8 +339,9 @@ py_test(
     name = "input_util_test",
     size = "medium",
     srcs = ["input_util_test.py"],
-    shard_count = 8,
+    shard_count = 16,
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_util",
         "//tensorflow/dtensor/python:api",
@@ -375,6 +379,7 @@ py_test(
         "no_oss",  # Fails on OSS.
         "nosan",  # b/195537906
     ],
+    type_checking = False,
     deps = [
         ":multi_client_test_util",
         ":test_util",
@@ -500,13 +505,14 @@ dtensor_test(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "multi_client_test_util",
     testonly = if_google(
         True,
         oss_value = False,  # build_pip_package depends on this target.
     ),
     srcs = ["multi_client_test_util.py"],
+    type_checking = True,
     visibility = [
         "//tensorflow/dtensor:dtensor-internal",
         "//tensorflow/tools/pip_package:__subpackages__",

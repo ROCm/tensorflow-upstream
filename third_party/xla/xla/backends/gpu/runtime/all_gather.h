@@ -22,11 +22,11 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/SmallVector.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla_data.pb.h"
@@ -45,7 +45,7 @@ std::vector<PrimitiveType> SupportedAllGatherTypes(
 inline constexpr int64_t kAllGatherMaxBlocksPerGrid = 128;
 
 // Maximum gathered output size in bytes for Triton all-gather.
-inline constexpr int64_t kMaxAllGatherSizeBytes = 32 * 1024 * 1024;  // 32 MB
+inline constexpr int64_t kMaxAllGatherSizeBytes = 128 * 1024 * 1024;  // 128 MB
 
 // Synchronization strategy for the Triton all-gather kernel.
 enum class AllGatherStrategy {

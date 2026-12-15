@@ -46,6 +46,7 @@ load("@xla//third_party/hwloc:workspace.bzl", hwloc = "repo")
 load("@xla//third_party/implib_so:workspace.bzl", implib_so = "repo")
 load("@xla//third_party/libdrm:workspace.bzl", libdrm = "repo")
 load("@xla//third_party/llvm:workspace.bzl", llvm = "repo")
+load("@xla//third_party/lz4:workspace.bzl", lz4 = "repo")
 load("@xla//third_party/mkl_dnn:workspace.bzl", onednn = "repo")
 load("@xla//third_party/nanobind:workspace.bzl", nanobind = "repo")
 load("@xla//third_party/nasm:workspace.bzl", nasm = "repo")
@@ -151,6 +152,7 @@ def _initialize_third_party():
     kissfft()
     libprotobuf_mutator()
     libwebp()
+    lz4()
     ml_dtypes()
     nanobind()
     nasm()
@@ -448,8 +450,8 @@ def _tf_repositories():
 
     tf_http_archive(
         name = "grpc",
-        sha256 = "41b695614b26652ff9e97ce50cfd4a6c7a3d45a9fe598d1454407746499bbf2c",
-        strip_prefix = "grpc-1.81.0",
+        sha256 = "c0abd89d9870cb61e3ba83fdd4acf7ab2726156a3975c94689a654a3e0ce9918",
+        strip_prefix = "grpc-1.83.2",
         system_build_file = "//third_party/systemlibs:grpc.BUILD",
         patch_file = [
             "@xla//third_party/grpc:grpc.patch",
@@ -457,7 +459,7 @@ def _tf_repositories():
         repo_mapping = {
             "@com_github_grpc_grpc": "@grpc",
         },
-        urls = tf_mirror_urls("https://github.com/grpc/grpc/archive/refs/tags/v1.81.0.tar.gz"),
+        urls = tf_mirror_urls("https://github.com/grpc/grpc/archive/refs/tags/v1.83.2.tar.gz"),
     )
 
     linenoise()
@@ -478,10 +480,10 @@ def _tf_repositories():
 
     tf_http_archive(
         name = "boringssl",
-        sha256 = "9dc53f851107eaf87b391136d13b815df97ec8f76dadb487b58b2fc45e624d2c",
-        strip_prefix = "boringssl-c00d7ca810e93780bd0c8ee4eea28f4f2ea4bcdc",
+        sha256 = "2df2b287f3406a3d2f7f51dccb82cffbddf6cf981811e8edcfffe8fbf02c3ac4",
+        strip_prefix = "boringssl-0.20261105.0",
         system_build_file = "//third_party/systemlibs:boringssl.BUILD",
-        urls = tf_mirror_urls("https://github.com/google/boringssl/archive/c00d7ca810e93780bd0c8ee4eea28f4f2ea4bcdc.tar.gz"),
+        urls = tf_mirror_urls("https://github.com/google/boringssl/archive/refs/tags/0.20261105.0.tar.gz"),
     )
 
     # Note: if you update this, you have to update libpng too. See cl/437813808
