@@ -103,6 +103,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_permute_cycle_decomposer.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_pipelining_analyzer.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/convert_async_collectives_to_sync.h"
+#include "xla/backends/gpu/hlo/transforms/collectives/dot_reduce_scatter_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/gpu_collective_combiner_utils.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/legalize_collective_domain.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/reduce_scatter_combiner.h"
@@ -878,6 +879,11 @@ absl::Status RunOptimizationPasses(
   // would do.
   pipeline.AddPass<PermutationSortExpander>();
 
+  // TODO(phawkins): replace QR and Eigh decompositions with calls to
+  // cuSOLVER.
+  pipeline.AddPass<QrExpander>();
+  pipeline.AddPass<EighExpander>();
+
   if (debug_options.xla_gpu_enable_cub_radix_sort()) {
     pipeline.AddPass<SortRewriter>(gpu_target_config.device_description,
                                    is_deviceless, is_early_exit_with_layouts);
@@ -909,11 +915,6 @@ absl::Status RunOptimizationPasses(
   }
   // Scatters unsupported on XLA:GPU are eliminated.
   pipeline.AddPass<GpuScatterExpander>();
-
-  // TODO(phawkins): replace QR and Eigh decompositions with calls to
-  // cuSOLVER.
-  pipeline.AddPass<QrExpander>();
-  pipeline.AddPass<EighExpander>();
 
   pipeline.AddPass<DynamicIndexSplitter>();
 
@@ -1383,6 +1384,9 @@ absl::Status RunCollectiveOptimizationPasses(
       layout_insensitive_algsimp_opts, gpu_version);
 
   collectives_pipeline.AddPass<ReduceScatterCreator>();
+  if (debug_options.xla_gpu_experimental_dot_reduce_scatter_rewrite()) {
+    collectives_pipeline.AddPass<DotReduceScatterRewriter>();
+  }
 
   collectives_pipeline.AddPass<AllGatherBroadcastReorder>();
   collectives_pipeline.AddPass<AllGatherRemoveDegenerateDims>();
@@ -2154,6 +2158,10 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       return IsReductionFromOrToContiguousDimensions(
           *r, gpu_target_config.device_description);
     });
+    // ReshapeDecomposer and ReduceDecomposer insert layout-changing copies as
+    // they are shared with CPU; GPU passes expect them to be rewritten, so
+    // rewrite them here.
+    pipeline.AddPass<CopyToTransposeRewriter>();
 
     // Rewrite GEMMs into custom calls.
     se::GpuComputeCapability gpu_version =
