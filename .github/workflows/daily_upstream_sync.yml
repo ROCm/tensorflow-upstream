@@ -425,6 +425,13 @@ jobs:
   validate-and-land:
     name: Validate conflict resolution builds, then land it
     needs: [create-sync-branch, merge-upstream, resolve-conflicts]
+    # Explicit, because resolve-conflicts is itself conditional (only runs
+    # when there were conflicts) - without this, the implicit default
+    # condition on a job with a `needs` entry treats a *skipped* dependency
+    # the same as a failed one, so a conflict-free merge (the common case)
+    # would skip this job too, and with it validate-and-land, fix-tests and
+    # ever landing the PR as ready for review.
+    if: needs.merge-upstream.result == 'success' && (needs.resolve-conflicts.result == 'success' || needs.resolve-conflicts.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
