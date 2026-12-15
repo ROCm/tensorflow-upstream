@@ -17,17 +17,20 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
@@ -37,7 +40,6 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform.h"
@@ -50,7 +52,14 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 
+using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::Gt;
+using ::testing::IsEmpty;
+using ::testing::Lt;
+using ::testing::Not;
+using ::testing::Optional;
 using ::testing::Pointee;
 using ::tsl::proto_testing::EqualsProto;
 using ::xla::xtile::BlockLevelFusionConfig;
@@ -385,12 +394,8 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest,
   ASSERT_OK_AND_ASSIGN(auto configs,
                        backend_.GetSupportedConfigs(
                            *module->entry_computation()->root_instruction()));
-  // TMA variants of some configs may be added, depending on the GPU.
-  EXPECT_EQ(absl::c_count_if(configs,
-                             [](const std::unique_ptr<BackendConfig>& config) {
-                               return !config->block_level().is_tma_allowed();
-                             }),
-            4);
+  EXPECT_EQ(configs.size(), 4);
+  EXPECT_FALSE(AnyTmaAllowed(configs));
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,
@@ -413,6 +418,9 @@ ENTRY main {
 })"));
   const HloInstruction& fusion =
       *module->entry_computation()->root_instruction();
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
   EXPECT_FALSE(backend_.IsSupported(fusion));
   module->mutable_config()
       .mutable_debug_options()
@@ -446,7 +454,9 @@ ENTRY %main {
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,
-       IsSupportedUnalignedConcatenateRejected) {
+       GetSupportedConfigsKeepsTilesWithinConcatenateOperands) {
+  // The operands have odd sizes (7 and 9) along the concatenate dimension (1),
+  // so only a tile size of 1 along it keeps every tile inside one operand.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(R"(
 HloModule m
@@ -463,8 +473,13 @@ ENTRY %main {
   calls=%wrapped_concat_computation
 }
 )"));
-  const HloInstruction* instr = module->entry_computation()->root_instruction();
-  EXPECT_FALSE(backend_.IsSupported(*instr));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                       backend_.GetSupportedConfigs(
+                           *module->entry_computation()->root_instruction()));
+  ASSERT_FALSE(configs.empty());
+  for (const std::unique_ptr<BackendConfig>& config : configs) {
+    EXPECT_EQ(config->block_level().output_tiles(0).sizes(1), 1);
+  }
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest,
@@ -525,6 +540,109 @@ ENTRY %main {
       &all_fusions_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
       &target_config_);
   EXPECT_FALSE(all_fusions_backend.IsSupported(fusion));
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       IsSupportedReductionWithShiftOps) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+add_u32 {
+  lhs = u32[] parameter(0)
+  rhs = u32[] parameter(1)
+  ROOT add = u32[] add(lhs, rhs)
+}
+
+%reduce_shift_computation {
+  %p0 = u32[64,256]{1,0} parameter(0)
+  %p1 = u32[64,256]{1,0} parameter(1)
+  %shifted = u32[64,256]{1,0} shift-right-logical(%p0, %p1)
+  %zero = u32[] constant(0)
+  ROOT %reduce = u32[64]{0} reduce(%shifted, %zero), dimensions={1}, to_apply=add_u32
+}
+
+ENTRY %main {
+  %p0 = u32[64,256]{1,0} parameter(0)
+  %p1 = u32[64,256]{1,0} parameter(1)
+  ROOT %fusion = u32[64]{0} fusion(%p0, %p1), kind=kInput,
+    calls=%reduce_shift_computation
+}
+)"));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  EXPECT_TRUE(backend_.IsSupported(fusion));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> config,
+                       backend_.GetDefaultConfig(fusion));
+  EXPECT_TRUE(config->has_block_level());
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       EstimateConfigsReturnsRunTimeForSupportedConfigs) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_fusion_autotune_top_k_configs(4);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        kTritonSoftmaxWithConfigHlo, config));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> supported,
+                       backend_.GetSupportedConfigs(fusion));
+  ASSERT_THAT(supported, Not(IsEmpty()));
+
+  std::vector<const BackendConfig*> config_ptrs;
+  config_ptrs.reserve(supported.size());
+  for (const std::unique_ptr<BackendConfig>& cfg : supported) {
+    config_ptrs.push_back(cfg.get());
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::vector<std::optional<absl::Duration>> estimates,
+                       backend_.EstimateConfigs(fusion, config_ptrs));
+  ASSERT_EQ(estimates.size(), supported.size());
+  for (const std::optional<absl::Duration>& estimate : estimates) {
+    EXPECT_THAT(estimate, Optional(AllOf(Gt(absl::ZeroDuration()),
+                                         Lt(absl::InfiniteDuration()))));
+  }
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       EstimateConfigsReturnsNulloptForInvalidTilingsAndErrorsOtherwise) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_gpu_fusion_autotune_top_k_configs(2);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        kTritonSoftmaxWithConfigHlo, config));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> supported,
+                       backend_.GetSupportedConfigs(fusion));
+  ASSERT_THAT(supported, Not(IsEmpty()));
+
+  BackendConfig missing_warps = *supported[0];
+  missing_warps.mutable_block_level()->set_num_warps(0);
+
+  BackendConfig empty_tiles = *supported[0];
+  empty_tiles.mutable_block_level()->clear_output_tiles();
+
+  BackendConfig wrong_rank = *supported[0];
+  wrong_rank.mutable_block_level()->mutable_output_tiles(0)->add_sizes(16);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::optional<absl::Duration>> estimates,
+      backend_.EstimateConfigs(fusion, {supported[0].get(), &missing_warps,
+                                        &empty_tiles, &wrong_rank}));
+  EXPECT_THAT(estimates, ElementsAre(Optional(Gt(absl::ZeroDuration())),
+                                     std::nullopt, std::nullopt, std::nullopt));
+
+  BackendConfig empty_config;
+  EXPECT_THAT(
+      backend_.EstimateConfigs(fusion, {supported[0].get(), &empty_config}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  const HloInstruction* unsupported_instr =
+      fusion.called_computations()[0]->root_instruction();
+  EXPECT_THAT(backend_.EstimateConfigs(*unsupported_instr,
+                                       {supported[0].get(), &empty_config}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace gpu

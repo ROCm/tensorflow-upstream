@@ -13,8 +13,8 @@
 # limitations under the License.
 # ==============================================================================
 
+load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("@xla//third_party/rules_python/python:py_test.bzl", "py_test")
-load("//xla:pytype.bzl", "pytype_strict_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl:tsl.default.bzl", "tsl_pybind_extension")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
@@ -179,7 +179,6 @@ tsl_pybind_extension(
         "//xla/backends/cpu/codegen:fusion_emitter",
         "//xla/backends/cpu/codegen:jit_compiler",
         "//xla/backends/cpu/codegen:target_machine_features",
-        "//xla/backends/cpu/codegen/dot:dot_kernel_emitter",
         "//xla/backends/cpu/codegen/emitters:cpu_fusion_emitters",
         "//xla/backends/cpu/transforms:fusion_wrapper",
         "//xla/codegen:device_spec",
@@ -196,13 +195,14 @@ tsl_pybind_extension(
     ],
 )
 
-pytype_strict_library(
+py_library(
     name = "testlib",
     testonly = 1,
     srcs = [
         "__init__.py",
         "utilities.py",
     ],
+    type_checking = True,
     deps = [
         ":_extension",
         "//xla/codegen/testlib",  # buildcleaner: keep
@@ -237,6 +237,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         ":testlib",
         "//third_party/py/numpy",

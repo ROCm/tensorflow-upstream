@@ -14,9 +14,11 @@ limitations under the License.
 ==============================================================================*/
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status_macros.h"
@@ -32,9 +34,12 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/xla.pb.h"
@@ -59,6 +64,22 @@ se::DeviceDescription B200WithCUDA129() {
   se::DeviceDescription result = TestGpuDeviceInfo::B200SXMDeviceInfo();
   result.set_compile_time_toolkit_version(
       stream_executor::SemanticVersion(12, 9, 0));
+  return result;
+}
+
+se::DeviceDescription DeviceInfoForCc(int major, int minor,
+                                      bool with_cuda_129) {
+  se::DeviceDescription result = TestGpuDeviceInfo::B200SXMDeviceInfo(
+      se::CudaComputeCapability(major, minor));
+  result.set_compile_time_toolkit_version(with_cuda_129
+                                              ? se::SemanticVersion(12, 9, 0)
+                                              : se::SemanticVersion(12, 8, 0));
+  return result;
+}
+
+se::DeviceDescription AMDMI300WithCUDA129() {
+  se::DeviceDescription result = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+  result.set_compile_time_toolkit_version(se::SemanticVersion(12, 9, 0));
   return result;
 }
 
@@ -1731,6 +1752,45 @@ ENTRY main {
       ComputeLoopFusionConfig(
           HloFusionAnalysis::Create(root, B200WithCUDA129()), root.shape()),
       16);
+
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, DeviceInfoForCc(9, 0, /*with_cuda_129=*/true)),
+                root.shape()),
+            4);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, TestGpuDeviceInfo::AMDMI300DeviceInfo()),
+                root.shape()),
+            4);
+  EXPECT_EQ(
+      ComputeLoopFusionConfig(
+          HloFusionAnalysis::Create(root, AMDMI300WithCUDA129()), root.shape()),
+      4);
+
+  constexpr std::array<std::pair<int, int>, 6> kComputeCapabilities = {{
+      {10, 3},
+      {10, 7},
+      {11, 0},
+      {12, 0},
+      {12, 1},
+      {13, 0},
+  }};
+  for (auto [major, minor] : kComputeCapabilities) {
+    SCOPED_TRACE(absl::StrCat("sm_", major, "_", minor));
+    EXPECT_EQ(ComputeLoopFusionConfig(
+                  HloFusionAnalysis::Create(
+                      root, DeviceInfoForCc(major, minor,
+                                            /*with_cuda_129=*/false)),
+                  root.shape()),
+              8);
+    EXPECT_EQ(ComputeLoopFusionConfig(
+                  HloFusionAnalysis::Create(
+                      root, DeviceInfoForCc(major, minor,
+                                            /*with_cuda_129=*/true)),
+                  root.shape()),
+              16);
+  }
 }
 
 TEST_F(GpuFusibleTest, ComputeLoopFusionConfig32Bit) {
@@ -1759,60 +1819,45 @@ ENTRY main {
       ComputeLoopFusionConfig(
           HloFusionAnalysis::Create(root, B200WithCUDA129()), root.shape()),
       8);
-}
 
-TEST_F(GpuFusibleTest, ComputeLoopFusionConfigSmallInputs) {
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
-HloModule m
-
-ENTRY main {
-  s8_tiny = s8[128] negate(s8[128] parameter(0))
-  s32_single_block = s32[296] negate(s32[296] parameter(1))
-  s8_neg = s8[2048] negate(s8[2048] parameter(2))
-  f16_neg = f16[2048] negate(f16[2048] parameter(3))
-  f32_neg = f32[2048] negate(f32[2048] parameter(4))
-  ROOT t = (s8[128], s32[296], s8[2048], f16[2048], f32[2048])
-      tuple(s8_tiny, s32_single_block, s8_neg, f16_neg, f32_neg)
-}
-)"));
-  const HloInstruction* root = module->entry_computation()->root_instruction();
-  const HloInstruction& s8_tiny = *root->operand(0);
-  const HloInstruction& s32_single_block = *root->operand(1);
-  const HloInstruction& s8_op = *root->operand(2);
-  const HloInstruction& f16_op = *root->operand(3);
-  const HloInstruction& f32_op = *root->operand(4);
-  se::DeviceDescription b200 = B200WithCUDA129();
-  se::DeviceDescription h100 = TestGpuDeviceInfo::H100SXMDeviceInfo();
-
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(s8_op, b200)), 1);
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(f16_op, b200)),
-            1);
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(f32_op, b200)),
-            1);
-
-  // Already fits in 1 block (128 threads) without unrolling.
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(s8_tiny, b200),
-                                    /*unroll_small_inputs=*/true),
-            1);
-  // Needs 4x unrolling (74 threads) to fit in 1 block; stops at 4 instead of 8.
-  EXPECT_EQ(
-      ComputeLoopFusionConfig(HloFusionAnalysis::Create(s32_single_block, b200),
-                              /*unroll_small_inputs=*/true),
-      4);
-  // Needs 16x unrolling (128 threads) to fit in 1 block; stops at 16 instead
-  // of 32.
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(s8_op, b200),
-                                    /*unroll_small_inputs=*/true),
-            16);
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(f16_op, b200),
-                                    /*unroll_small_inputs=*/true),
-            16);
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(f32_op, b200),
-                                    /*unroll_small_inputs=*/true),
-            8);
-  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(s8_op, h100),
-                                    /*unroll_small_inputs=*/true),
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, DeviceInfoForCc(9, 0, /*with_cuda_129=*/true)),
+                root.shape()),
             4);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, TestGpuDeviceInfo::AMDMI300DeviceInfo()),
+                root.shape()),
+            4);
+  EXPECT_EQ(
+      ComputeLoopFusionConfig(
+          HloFusionAnalysis::Create(root, AMDMI300WithCUDA129()), root.shape()),
+      4);
+
+  constexpr std::array<std::pair<int, int>, 6> kComputeCapabilities = {{
+      {10, 3},
+      {10, 7},
+      {11, 0},
+      {12, 0},
+      {12, 1},
+      {13, 0},
+  }};
+  for (auto [major, minor] : kComputeCapabilities) {
+    SCOPED_TRACE(absl::StrCat("sm_", major, "_", minor));
+    EXPECT_EQ(ComputeLoopFusionConfig(
+                  HloFusionAnalysis::Create(
+                      root, DeviceInfoForCc(major, minor,
+                                            /*with_cuda_129=*/false)),
+                  root.shape()),
+              4);
+    EXPECT_EQ(ComputeLoopFusionConfig(
+                  HloFusionAnalysis::Create(
+                      root, DeviceInfoForCc(major, minor,
+                                            /*with_cuda_129=*/true)),
+                  root.shape()),
+              8);
+  }
 }
 
 TEST_F(GpuFusibleTest, FourBitTypeUnrolled16or32xOnBlackwell) {
@@ -1835,6 +1880,16 @@ e {
       ComputeLoopFusionConfig(
           HloFusionAnalysis::Create(root, B200WithCUDA129()), root.shape()),
       32);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, DeviceInfoForCc(12, 0, /*with_cuda_129=*/false)),
+                root.shape()),
+            16);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, DeviceInfoForCc(12, 0, /*with_cuda_129=*/true)),
+                root.shape()),
+            32);
 }
 
 TEST_F(GpuFusibleTest, FourBitConcatenationUnrolled16or32xOnBlackwell) {
@@ -1857,6 +1912,16 @@ e {
       ComputeLoopFusionConfig(
           HloFusionAnalysis::Create(root, B200WithCUDA129()), root.shape()),
       32);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, DeviceInfoForCc(12, 0, /*with_cuda_129=*/false)),
+                root.shape()),
+            16);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(
+                    root, DeviceInfoForCc(12, 0, /*with_cuda_129=*/true)),
+                root.shape()),
+            32);
 }
 
 TEST_F(GpuFusibleTest, ComputeLoopFusionConfigForLoopReduce) {
@@ -2124,6 +2189,28 @@ ENTRY main {
   analysis = HloFusionAnalysis::Create(*root, device_info_b200);
   config = ComputeLoopFusionConfig(analysis, root->shape());
   EXPECT_EQ(config, 8);
+}
+
+TEST_F(GpuFusibleTest,
+       ComputeLoopFusionConfigForLoopTransposeNonDefaultLayout) {
+  HloModuleConfig module_config = GetModuleConfigForTest();
+  module_config.mutable_debug_options()
+      .set_xla_gpu_experimental_max_unroll_factor(16);
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY main {
+  p0 = s8[8,256,2048,2]{3,0,2,1} parameter(0)
+  ROOT res = s8[8,2048,256,2]{3,0,2,1} transpose(p0), dimensions={0,2,1,3}
+}
+)",
+                                                    module_config));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  se::DeviceDescription device_info_b200{
+      TestGpuDeviceInfo::B200SXMDeviceInfo()};
+  auto analysis = HloFusionAnalysis::Create(*root, device_info_b200);
+  EXPECT_EQ(ComputeLoopFusionConfig(analysis, root->shape()), 16);
 }
 
 TEST_F(GpuFusibleTest,

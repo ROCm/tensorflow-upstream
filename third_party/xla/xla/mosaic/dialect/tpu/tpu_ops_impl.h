@@ -25,7 +25,9 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -97,8 +99,9 @@ FailureOr<bool> isGather(Operation& op, MemorySpaceT source_memory_space,
 // which supplies the types and hooks they depend on as static members (see
 // `TpuDialectBindings` in tpu_ops.cc):
 //   - Type aliases: `DMASemaphoreType`, `EnqueueIndirectDMAOp`, `MemorySpace`,
-//     `MemorySpaceAttr`, `PackSubelementsOp`, `ReductionKind`,
-//     `SemaphoreType`, `TiledLayoutAttr` and `WaitIndirectDMAOp`.
+//     `MemorySpaceAttr`, `PackFormat`, `PackSubelementsOp`, `ReductionKind`,
+//     `SemaphoreType`, `SubelementPairing`, `TiledLayoutAttr` and
+//     `WaitIndirectDMAOp`.
 //   - Static hooks: `getTypeBitwidth`, `getElementTypeBitwidth`,
 //     `getMemRefType` and `HasMemorySpace`.
 // `MemorySpace` must provide `kAny`, `kHbm`, `kSmem`, `kVmem` and
@@ -109,9 +112,11 @@ struct OpVerifiers : private DialectBindings {
   using typename DialectBindings::EnqueueIndirectDMAOp;
   using typename DialectBindings::MemorySpace;
   using typename DialectBindings::MemorySpaceAttr;
+  using typename DialectBindings::PackFormat;
   using typename DialectBindings::PackSubelementsOp;
   using typename DialectBindings::ReductionKind;
   using typename DialectBindings::SemaphoreType;
+  using typename DialectBindings::SubelementPairing;
   using typename DialectBindings::TiledLayoutAttr;
   using typename DialectBindings::WaitIndirectDMAOp;
 
@@ -1487,6 +1492,7 @@ struct OpVerifiers : private DialectBindings {
         if (!seen_dims_rhs[dim]) {
           op.emitOpError("Illegal: Dim ")
               << dim << " is not seen in rhs dimension numbers";
+          return failure();
         }
       }
 
@@ -1534,6 +1540,22 @@ struct OpVerifiers : private DialectBindings {
             "lhs_batch_dims, 0, lhs_non_contracting_dims, 1, "
             "rhs_non_contracting_dims]");
         return failure();
+      }
+
+      llvm::SmallVector<int64_t> expected_output_shape;
+      expected_output_shape.reserve(output_dim_order.size() / 2);
+      for (size_t i = 0; i < output_dim_order.size(); i += 2) {
+        const VectorType operand_ty =
+            output_dim_order[i] == 0 ? lhs_ty : rhs_ty;
+        expected_output_shape.push_back(
+            operand_ty.getDimSize(output_dim_order[i + 1]));
+      }
+      if (res_ty.getShape() != ArrayRef<int64_t>(expected_output_shape)) {
+        return op.emitOpError(
+            absl::StrFormat("Illegal: matmul result shape [%s] does not match "
+                            "expected shape [%s]",
+                            absl::StrJoin(res_ty.getShape(), ", "),
+                            absl::StrJoin(expected_output_shape, ", ")));
       }
     }
     return success();
@@ -1707,11 +1729,11 @@ struct OpVerifiers : private DialectBindings {
       if (lhs_dil <= 0 || rhs_dil <= 0) {
         return op.emitOpError("Expected dilations to be positive");
       }
-      const int64_t dilated_input =
-          in_size == 0 ? 0 : (in_size - 1) * lhs_dil + 1;
-      const int64_t dilated_kernel =
-          kernel_size == 0 ? 0 : (kernel_size - 1) * rhs_dil + 1;
-      const int64_t padded_input = dilated_input + pad_low + pad_high;
+      const absl::int128 dilated_input =
+          absl::int128{in_size - 1} * lhs_dil + 1;
+      const absl::int128 dilated_kernel =
+          absl::int128{kernel_size - 1} * rhs_dil + 1;
+      const absl::int128 padded_input = dilated_input + pad_low + pad_high;
       if (padded_input < dilated_kernel) {
         return op.emitOpError(
             absl::StrFormat("Padded input spatial size (%d) must be at least "
@@ -1719,7 +1741,7 @@ struct OpVerifiers : private DialectBindings {
                             "(%d) for spatial dimension %d",
                             padded_input, dilated_kernel, i));
       }
-      const int64_t expected_out_size =
+      const absl::int128 expected_out_size =
           (padded_input - dilated_kernel) / stride + 1;
       if (acc_ty.getDimSize(out_dim) != expected_out_size) {
         return op.emitOpError(absl::StrFormat(
@@ -2262,8 +2284,9 @@ struct OpVerifiers : private DialectBindings {
 
   template <typename UnpackSubelementsOpT>
   static LogicalResult verifyUnpackSubelementsOp(UnpackSubelementsOpT op) {
-    const int packing_factor = getElementTypeBitwidth(op.getType()) /
-                               getElementTypeBitwidth(op.getSource().getType());
+    const int src_bitwidth = getElementTypeBitwidth(op.getSource().getType());
+    const int dst_bitwidth = getElementTypeBitwidth(op.getType());
+    const int packing_factor = dst_bitwidth / src_bitwidth;
     if (auto index = op.getIndex(); index >= packing_factor) {
       return op.emitOpError("Index must be between 0 and the packing factor (")
              << packing_factor << "), got " << index;
@@ -2273,6 +2296,13 @@ struct OpVerifiers : private DialectBindings {
       return op.emitOpError(
           "unsigned_integers can only be set when the source type is an "
           "integer");
+    }
+    if (op.getSubelementPairing() == SubelementPairing::kContiguous &&
+        (op.getPackFormat() != PackFormat::kInterleaved || src_bitwidth != 8 ||
+         dst_bitwidth != 16 || !op.getIntegerExtended())) {
+      return op.emitOpError(
+          "contiguous subelement_pairing is only supported for 8-bit to "
+          "16-bit interleaved unpacks with integer_extended = true");
     }
     return success();
   }
@@ -2674,8 +2704,8 @@ struct OpVerifiers : private DialectBindings {
 
     auto pattern = op.getPattern();
     auto shape = result_ty.getShape();
-    if (shape.size() < 2 || shape.size() > 3) {
-      return op.emitOpError("Vreg rank should be 2 or 3");
+    if (shape.empty()) {
+      return op.emitOpError("Expected non-empty vreg shape");
     }
     auto sublane_count = shape[0];
 
@@ -2751,6 +2781,68 @@ struct OpVerifiers : private DialectBindings {
   static LogicalResult verifyMemRefMemorySpaceIsOp(MemRefMemorySpaceIsOpT op) {
     if (op.getMemorySpace().getValue() == MemorySpace::kAny) {
       return op.emitOpError("Comparing to 'any' can never succeed");
+    }
+    return success();
+  }
+
+  template <typename AllocaUnionOpT>
+  static LogicalResult verifyAllocaUnionOp(AllocaUnionOpT op) {
+    ArrayRef<int32_t> group_sizes = op.getGroupSizes();
+    if (group_sizes.empty()) {
+      return op.emitOpError("expected at least one group in group_sizes");
+    }
+    int64_t expected_results = 0;
+    for (auto [group_idx, group_size] : llvm::enumerate(group_sizes)) {
+      if (group_size <= 0) {
+        return op.emitOpError("group #")
+               << group_idx << " size must be positive, got " << group_size;
+      }
+      expected_results += group_size;
+    }
+    const size_t num_results = op.getResults().size();
+    if (expected_results != static_cast<int64_t>(num_results)) {
+      return op.emitOpError("sum of group_sizes (")
+             << expected_results << ") must equal number of results ("
+             << num_results << ")";
+    }
+
+    Attribute first_space;
+    for (auto [idx, result] : llvm::enumerate(op.getResults())) {
+      auto memref_type = cast<MemRefType>(result.getType());
+      if (!memref_type.hasStaticShape()) {
+        return op.emitOpError("result #")
+               << idx << " must have a static shape, got " << memref_type;
+      }
+      if (!memref_type.getElementType().isIntOrFloat()) {
+        return op.emitOpError("result #")
+               << idx << " must have int or float element type, got "
+               << memref_type.getElementType();
+      }
+      if (auto tiled = dyn_cast<TiledLayoutAttr>(memref_type.getLayout())) {
+        if (tiled.hasDynamicStrides() ||
+            !tiled.tilesAreKnownContiguous(memref_type.getShape())) {
+          return op.emitOpError("result #")
+                 << idx << " must have contiguous tile strides, got "
+                 << memref_type;
+        }
+      } else if (!memref_type.getLayout().isIdentity()) {
+        return op.emitOpError("result #")
+               << idx << " must have an identity or contiguous tiled layout, "
+               << "got " << memref_type;
+      }
+      if (idx == 0) {
+        first_space = memref_type.getMemorySpace();
+        if (!HasMemorySpace(memref_type, MemorySpace::kVmem) &&
+            !HasMemorySpace(memref_type, MemorySpace::kSmem)) {
+          return op.emitOpError("results must be in vmem or smem, got ")
+                 << first_space;
+        }
+      } else if (memref_type.getMemorySpace() != first_space) {
+        return op.emitOpError(
+                   "all results must share the same memory space, "
+                   "got ")
+               << first_space << " and " << memref_type.getMemorySpace();
+      }
     }
     return success();
   }

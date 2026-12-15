@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: tf-opt "-xla-legalize-tf=legalize-chlo=false" -split-input-file %s | env FILECHECK_OPTS="" FileCheck %s
-// RUN: tf-opt "-xla-legalize-tf=legalize-chlo=true" -split-input-file -verify-diagnostics %s | FileCheck %s --check-prefix CHLO
+// RUN: tf-opt "-xla-legalize-tf=legalize-chlo=false device-type=" -split-input-file %s | env FILECHECK_OPTS="" FileCheck %s
+// RUN: tf-opt "-xla-legalize-tf=legalize-chlo=true device-type=" -split-input-file -verify-diagnostics %s | FileCheck %s --check-prefix CHLO
 // This test runs twice:
 //   1. Through FILECHECK_OPTS="" FileCheck with chlo legalization disabled since verifying
 //      that the chlo ops emit produces more useful tests.
@@ -2831,4 +2831,18 @@ func.func @tensor_scatter_sub_scalar_updates_invalid_index_depth(%tensor: tensor
   // CHECK: tf.TensorScatterSub
   %0 = "tf.TensorScatterSub"(%tensor, %indices, %updates) : (tensor<4xf32>, tensor<2x2xi32>, tensor<f32>) -> tensor<4xf32>
   func.return %0 : tensor<4xf32>
+}
+
+// -----
+
+// CHECK-LABEL: @reduce_all
+func.func @reduce_all(%arg0: tensor<2x4xi1>) -> tensor<2xi1> {
+  // CHECK: %[[IN:.*]] = mhlo.convert %arg0 : tensor<2x4xi1>
+  // CHECK: %[[INIT:.*]] = mhlo.constant dense<true> : tensor<i1>
+  // CHECK: %[[RED:.*]] = mhlo.reduce(%[[IN]] init: %[[INIT]]) applies mhlo.and across dimensions = [1] : (tensor<2x4xi1>, tensor<i1>) -> tensor<2xi1>
+  // CHECK: %[[OUT:.*]] = mhlo.convert %[[RED]] : tensor<2xi1>
+  // CHECK: return %[[OUT]] : tensor<2xi1>
+  %axes = "tf.Const"() {value = dense<[1]> : tensor<1xi32>} : () -> tensor<1xi32>
+  %0 = "tf.All"(%arg0, %axes) {keep_dims = false} : (tensor<2x4xi1>, tensor<1xi32>) -> tensor<2xi1>
+  func.return %0 : tensor<2xi1>
 }

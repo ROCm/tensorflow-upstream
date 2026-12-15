@@ -75,7 +75,8 @@ def TPU_DimensionSemanticsEnum
 def TPU_ContractPrecision : I32EnumAttr<"ContractPrecision", "Contraction precision", [
   I32EnumAttrCase<"kBF16", 0, "bf16">,
   I32EnumAttrCase<"kFP32", 1, "fp32">,
-  I32EnumAttrCase<"kBF16x3", 2, "bf16x3">
+  I32EnumAttrCase<"kBF16x3", 2, "bf16x3">,
+  I32EnumAttrCase<"kBF16x9", 3, "bf16x9">
 ]> {
     let genSpecializedAttr = 0;
     let cppNamespace = "::mlir::tpu";
@@ -95,6 +96,20 @@ def TPU_PackFormat : I32EnumAttr<"PackFormat", "Pack format", [
 }
 
 def TPU_PackFormatEnum : EnumAttr<TPU_Dialect, TPU_PackFormat, "pack_format"> {
+    let assemblyFormat = "`<` $value `>`";
+}
+
+def TPU_SubelementPairing : I32EnumAttr<"SubelementPairing",
+    "Subelement pairing for interleaved unpack", [
+  I32EnumAttrCase<"kStrided", 0, "strided">,
+  I32EnumAttrCase<"kContiguous", 1, "contiguous">
+]> {
+    let genSpecializedAttr = 0;
+    let cppNamespace = "::mlir::tpu";
+}
+
+def TPU_SubelementPairingEnum
+    : EnumAttr<TPU_Dialect, TPU_SubelementPairing, "subelement_pairing"> {
     let assemblyFormat = "`<` $value `>`";
 }
 

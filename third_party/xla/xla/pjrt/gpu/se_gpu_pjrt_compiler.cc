@@ -68,6 +68,7 @@ limitations under the License.
 #include "xla/stream_executor/abi/runtime_abi_version.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
 
@@ -187,7 +188,7 @@ absl::StatusOr<GpuTopology> GetTopologyWithTargetConfig(
 }
 }  // namespace
 
-static absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+static absl::StatusOr<PjRtExecutableRef> CrossCompile(
     CommonPjRtClient* client, MaybeOwningMlirModule module,
     CompileOptions options, const PjRtTopologyDescription& target_topology) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
@@ -201,7 +202,7 @@ static absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
       client->key_value_store(), topology, target_topology);
 }
 
-static absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
+static absl::StatusOr<PjRtExecutableRef> CrossCompile(
     CommonPjRtClient* client, const XlaComputation& computation,
     CompileOptions options, const PjRtTopologyDescription& target_topology) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
@@ -215,8 +216,7 @@ static absl::StatusOr<std::unique_ptr<PjRtExecutable>> CrossCompile(
       client->key_value_store(), topology, target_topology);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-StreamExecutorGpuCompiler::Compile(
+absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
     CompileOptions options, const XlaComputation& computation,
     const PjRtTopologyDescription& topology, PjRtClient* client,
     LayoutCanonicalizationCallback layout_callback) {
@@ -314,8 +314,9 @@ StreamExecutorGpuCompiler::Compile(
       .mutable_debug_options()
       .set_xla_pjrt_allow_auto_layout_in_hlo(true);
   UpdateEntryComputationLayout(
-      hlo_module.get(), std::bind(&Compiler::DefaultDeviceShapeRepresentation,
-                                  gpu_compiler, std::placeholders::_1));
+      hlo_module.get(),
+      std::bind_front(&Compiler::DefaultDeviceShapeRepresentation,
+                      gpu_compiler));
   DumpHloModuleIfEnabled(*hlo_module, kBeforeOptimizationsDumpName);
 
   AotCompilationOptions aot_options(gpu_compiler->PlatformId());
@@ -369,27 +370,23 @@ StreamExecutorGpuCompiler::Compile(
         "CompileAheadOfTime returned multiple results, which is not supported "
         "by StreamExecutorExecutable.");
   }
-  return std::make_unique<StreamExecutorExecutable>(
+  return tsl::MakeRef<StreamExecutorExecutable>(
       pjrt_platform_id_, std::move(input_options),
       aot_results.empty() ? nullptr : std::move(aot_results[0]), num_replicas,
       num_partitions, name, fingerprint,
       /*default_memory_kind=*/StreamExecutorGpuHbmMemorySpace::kKind);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-StreamExecutorGpuCompiler::Compile(CompileOptions options,
-                                   const XlaComputation& computation,
-                                   const PjRtTopologyDescription& topology,
-                                   PjRtClient* client) {
+absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
+    CompileOptions options, const XlaComputation& computation,
+    const PjRtTopologyDescription& topology, PjRtClient* client) {
   return Compile(std::move(options), computation, topology, client,
                  /*layout_callback=*/nullptr);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-StreamExecutorGpuCompiler::Compile(CompileOptions options,
-                                   MaybeOwningMlirModule module,
-                                   const PjRtTopologyDescription& topology,
-                                   PjRtClient* client) {
+absl::StatusOr<PjRtExecutableRef> StreamExecutorGpuCompiler::Compile(
+    CompileOptions options, MaybeOwningMlirModule module,
+    const PjRtTopologyDescription& topology, PjRtClient* client) {
   absl::StatusOr<GpuTopology> topology_with_target_config =
       GetTopologyWithTargetConfig(topology, options);
 
@@ -400,7 +397,7 @@ StreamExecutorGpuCompiler::Compile(CompileOptions options,
         << "GPU compilation requires a GPU PjRt client.";
     ABSL_RETURN_IF_ERROR(IsValidTopologyAndClientForCompile(topology, se_client));
     ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<PjRtExecutable> executable,
+        PjRtExecutableRef executable,
         CrossCompile(se_client, std::move(module), options, topology));
     return executable;
   }
@@ -498,7 +495,7 @@ StreamExecutorGpuCompiler::DeserializePjRtTopologyDescription(
   return StreamExecutorGpuTopologyDescription::FromProto(proto);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
+absl::StatusOr<PjRtExecutableRef>
 StreamExecutorGpuCompiler::DeserializeExecutable(
     const PjRtTopologyDescription& topology,
     riegeli::Any<riegeli::Reader*> reader,

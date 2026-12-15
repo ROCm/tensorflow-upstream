@@ -129,7 +129,7 @@ TEST_F(CodegenOrchestratorTest, CandidateConfigsFileOverridesSupportedConfigs) {
   EXPECT_CALL(*backend, backend())
       .WillRepeatedly(Return(autotuner::Backend::UNSPECIFIED_BACKEND));
   EXPECT_CALL(*backend, GetSupportedConfigs(_)).Times(0);
-  EXPECT_CALL(*backend, GetSupportedConfigsWithEstimates(_)).Times(0);
+  EXPECT_CALL(*backend, EstimateConfigs(_, _)).Times(0);
 
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   backends.push_back(std::move(backend));
@@ -149,7 +149,8 @@ TEST_F(CodegenOrchestratorTest, CandidateConfigsFileOverridesSupportedConfigs) {
 
   ASSERT_OK_AND_ASSIGN(
       auto supported_with_estimates,
-      orchestrator->GetSupportedConfigsWithEstimates(*dummy_instr));
+      orchestrator->GetSupportedConfigsWithEstimates(
+          *dummy_instr, {autotuner::Backend::UNSPECIFIED_BACKEND}));
   ASSERT_THAT(supported_with_estimates, SizeIs(2));
   EXPECT_THAT(*supported_with_estimates[0].config.backend_config,
               ConfigMatcher("test_candidate_1"));

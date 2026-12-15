@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "llvm/ADT/ArrayRef.h"
@@ -103,6 +105,43 @@ static int HasOptions(const Record& def) {
   return 0;
 }
 
+namespace {
+
+// Whether `RecordT` has a `getAllValues()` member function.
+template <typename RecordT, typename = void>
+constexpr bool kHasGetAllValues = false;
+template <typename RecordT>
+constexpr bool kHasGetAllValues<
+    RecordT,
+    std::void_t<decltype(std::declval<const RecordT&>().getAllValues())>> =
+    true;
+
+// Returns the fields of `def`, including the ones it inherits from its
+// superclasses.
+//
+// Newer LLVM can store a def sparsely, that is, without the fields it inherits
+// unchanged from its superclasses, and only Record::getAllValues() returns all
+// the fields of such a def. The open-source LiteRT build gets LLVM from its
+// TensorFlow pin, which can predate both sparse defs and
+// Record::getAllValues(), so this falls back to Record::getValues() when
+// Record::getAllValues() does not exist. This is a template so that only the
+// accessor that exists is compiled. The fallback can be removed once that pin
+// provides an LLVM that has Record::getAllValues().
+template <typename RecordT>
+SmallVector<const llvm::RecordVal*, 0> GetAllValues(const RecordT& def) {
+  if constexpr (kHasGetAllValues<RecordT>) {
+    return def.getAllValues();
+  } else {
+    SmallVector<const llvm::RecordVal*, 0> values;
+    for (const llvm::RecordVal& value : def.getValues()) {
+      values.push_back(&value);
+    }
+    return values;
+  }
+}
+
+}  // namespace
+
 static void EmitOptionBuilders(const RecordKeeper& record_keeper,
                                const std::vector<const Record*>& defs,
                                raw_ostream* ostream) {
@@ -159,8 +198,8 @@ static void EmitOptionBuilders(const RecordKeeper& record_keeper,
     }
 
     // Add options due to derived attributes.
-    for (const auto& val : def->getValues()) {
-      if (auto* record = dyn_cast<RecordRecTy>(val.getType())) {
+    for (const auto* val : GetAllValues(*def)) {
+      if (auto* record = dyn_cast<RecordRecTy>(val->getType())) {
         if (record->isSubClassOf(attr_type)) {
           if (record->getClasses().size() != 1) {
             PrintFatalError(
@@ -169,9 +208,9 @@ static void EmitOptionBuilders(const RecordKeeper& record_keeper,
           }
           os << formatv(
               "  auto {0} = Convert{1}ForOptionWriter(op.{2}(), fbb);\n",
-              val.getName(), record->getClasses()[0]->getName(),
-              op.getGetterName(val.getName()));
-          options.push_back(std::string(val.getName()));
+              val->getName(), record->getClasses()[0]->getName(),
+              op.getGetterName(val->getName()));
+          options.push_back(std::string(val->getName()));
         }
       }
     }
@@ -452,8 +491,8 @@ static void EmitBuiltinOptionsToAttributes(
       }
     }
 
-    for (const auto& val : def->getValues()) {
-      if (auto* record = dyn_cast<RecordRecTy>(val.getType())) {
+    for (const auto* val : GetAllValues(*def)) {
+      if (auto* record = dyn_cast<RecordRecTy>(val->getType())) {
         if (record->isSubClassOf(attr_type) &&
             record->getClasses().size() == 1 &&
             record->getClasses()[0]->getName() == "DerivedQuantSpecAttr") {
@@ -462,7 +501,7 @@ static void EmitBuiltinOptionsToAttributes(
               "builder))\n"
               "      attributes.emplace_back(builder.getNamedAttr("
               "mlir::TFL::kQuantSpecAttrName, attr));\n",
-              val.getName());
+              val->getName());
         }
       }
     }

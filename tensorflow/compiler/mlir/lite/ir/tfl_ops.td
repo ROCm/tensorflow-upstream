@@ -921,14 +921,14 @@ def TFL_ConcatenationOp : TFL_Op<"concatenation",
 
   let arguments = (
     ins TFL_VariadicTensorOf<
-      [F32, F16, F8E4M3FN, F8E5M2, I64, I32, I16, QI4, I8, QI8, QUI8, UI8, UI32, I1]>:$values,
+      [F32, F16, F8E4M3FN, F8E5M2, I64, I32, I16, QI16, QI4, I8, QI8, QUI8, UI8, UI32, I1]>:$values,
     I32Attr:$axis,
     TFL_AFAttr:$fused_activation_function
   );
 
   let results = (outs
     TFL_TensorOf<
-      [F32, F16, F8E4M3FN, F8E5M2, I64, I32, I16, QI4, I8, QI8, QUI8, UI8, UI32, I1]>:$output
+      [F32, F16, F8E4M3FN, F8E5M2, I64, I32, I16, QI16, QI4, I8, QI8, QUI8, UI8, UI32, I1]>:$output
   );
 
   let hasOptions = 1;
@@ -4301,6 +4301,7 @@ def TFL_GeluOp: TFL_Op<"gelu", [
   let results = (outs TFL_TensorOf<[F32, F16, QI8, QUI8]>:$output);
 
   let hasOptions = 1;
+  let hasFolder = 1;
 }
 
 // TODO(b/529944824): Add proper support for F16.
@@ -4588,6 +4589,8 @@ def TFL_SparseQConstOp : Op<TFL_Dialect, "pseudo_sparse_qconst", [
   );
 
   let results = (outs TFL_TensorOf<[QUI8, QI8, QUI4, QI4, QI16, QUI16, TFL_Quint8]>:$output);
+
+  let hasVerifier = 1;
 
   let builders = [
     OpBuilder<(ins "TypeAttr":$qtype, "Attribute":$value,

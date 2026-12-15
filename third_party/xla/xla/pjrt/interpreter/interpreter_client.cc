@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -159,7 +160,7 @@ ExtractInterpreterInputLiteralsFromBuffers(
 
 InterpreterLoadedExecutable::InterpreterLoadedExecutable(
     PjRtClient* absl_nonnull client,
-    std::shared_ptr<InterpreterExecutable> executable,
+    tsl::RCReference<InterpreterExecutable> executable,
     std::unique_ptr<HloEvaluatorInterface> hlo_evaluator,
     std::shared_ptr<DeviceAssignment> device_assignment,
     std::vector<PjRtDevice*> addressable_devices)
@@ -216,7 +217,7 @@ void InterpreterLoadedExecutable::Delete() {
     hlo_evaluator_->set_dynamic_dimension_inference(nullptr);
     hlo_evaluator_ = nullptr;
   }
-  executable_ = nullptr;
+  executable_.reset();
 }
 
 bool InterpreterLoadedExecutable::IsDeleted() const {
@@ -271,7 +272,7 @@ InterpreterLoadedExecutable::ExecuteSharded(
     return absl::InvalidArgumentError(
         "ExecuteSharded expects a non-null device_assignment");
   }
-  std::shared_ptr<InterpreterExecutable> executable;
+  tsl::RCReference<InterpreterExecutable> executable;
   {
     absl::MutexLock lock(mutex_);
     if (!executable_ || !executable_->hlo_module()) {
@@ -449,14 +450,14 @@ absl::StatusOr<Layout> InterpreterClient::GetDefaultLayout(
   return topology_->GetDefaultLayout(element_type, dims);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> InterpreterClient::Compile(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::Compile(
     const XlaComputation& computation, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
   return PjRtCompile(options, computation, *topology, this);
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>> InterpreterClient::Compile(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::Compile(
     MaybeOwningMlirModule module, CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
@@ -468,7 +469,7 @@ InterpreterClient::CompileAndLoad(const XlaComputation& computation,
                                   CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtExecutable> executable,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef executable,
                    PjRtCompile(options, computation, *topology, this));
   return Load(std::move(executable), LoadOptions());
 }
@@ -478,29 +479,27 @@ InterpreterClient::CompileAndLoad(MaybeOwningMlirModule module,
                                   CompileOptions options) {
   ABSL_ASSIGN_OR_RETURN(const PjRtTopologyDescription* topology,
                    GetTopologyDescription());
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtExecutable> executable,
+  ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef executable,
                    PjRtCompile(options, std::move(module), *topology, this));
   return Load(std::move(executable), LoadOptions());
 }
 
 absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
-    std::shared_ptr<PjRtExecutable> executable,
-    const LoadOptions& load_options) {
+    PjRtExecutableRef executable, const LoadOptions& load_options) {
   if (executable == nullptr) {
     return absl::InvalidArgumentError("executable cannot be null");
   }
-  auto* interpreter_executable =
-      dynamic_cast<InterpreterExecutable*>(executable.get());
+  auto* interpreter_executable = executable->down_cast<InterpreterExecutable>();
   if (interpreter_executable == nullptr) {
     return absl::InvalidArgumentError(
         "InterpreterClient::Load expects an InterpreterExecutable");
   }
-  auto shared_interpreter_executable =
-      std::dynamic_pointer_cast<InterpreterExecutable>(executable);
+  tsl::RCReference<InterpreterExecutable> shared_interpreter_executable =
+      tsl::FormRef(interpreter_executable);
 
   auto evaluator = hlo_evaluator_factory_();
-  if (interpreter_executable->hlo_module()) {
-    evaluator->set_use_fast_path(interpreter_executable->hlo_module()
+  if (shared_interpreter_executable->hlo_module()) {
+    evaluator->set_use_fast_path(shared_interpreter_executable->hlo_module()
                                      ->config()
                                      .debug_options()
                                      .xla_hlo_evaluator_use_fast_path());
@@ -509,7 +508,8 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
 
   std::shared_ptr<DeviceAssignment> device_assignment = nullptr;
   int num_replicas = 0, num_partitions = 0;
-  CompileOptions compile_options = interpreter_executable->compile_options();
+  CompileOptions compile_options =
+      shared_interpreter_executable->compile_options();
   ABSL_RETURN_IF_ERROR(ParseDeviceAssignmentCompileOptions(
       compile_options.compile_portable_executable,
       &compile_options.executable_build_options,
@@ -534,8 +534,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> InterpreterClient::Load(
       std::move(device_assignment), std::move(addressable_devices));
 }
 
-absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-InterpreterClient::DeserializeExecutable(
+absl::StatusOr<PjRtExecutableRef> InterpreterClient::DeserializeExecutable(
     absl::string_view serialized, std::optional<CompileOptions> options) {
   return InterpreterExecutable::Deserialize(serialized, *topology_,
                                             std::move(options));

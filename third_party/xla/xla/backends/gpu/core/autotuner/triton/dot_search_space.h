@@ -22,9 +22,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/types/span.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla_data.pb.h"
 
@@ -67,9 +67,13 @@ class TritonDotFusionSearchSpace {
   // hints are unlikely to be performant (e.g., if the RHS side of a config in
   // hints list is larger than the problem's RHS side, it might restrict that
   // config to the problem's RHS size).
+  //
+  // If `autotune_warp_specialization` is true, the warp-specialized variant of
+  // each compatible hint is kept as well.
   std::vector<TritonGemmConfig> OptimizeConfigSet(
       absl::Span<const TritonGemmConfig> configs,
-      absl::Span<const TritonGemmConfig> hints) const;
+      absl::Span<const TritonGemmConfig> hints,
+      bool autotune_warp_specialization = false) const;
 
   // Serializes the search space to a human-readable string.
   std::string ToString() const;
@@ -233,6 +237,10 @@ class TritonDotFusionSearchSpace {
   void AddMfmaSizeParameter(
       const ConfigWithNotes& config,
       std::vector<ConfigWithNotes>& updated_configs) const;
+
+  // Extend the passed configs with kpack values.
+  void AddKpackParameter(const ConfigWithNotes& config,
+                         std::vector<ConfigWithNotes>& updated_configs) const;
 
   // The order of these fields is important: the values of those defined earlier
   // are used to compute the values of later ones.

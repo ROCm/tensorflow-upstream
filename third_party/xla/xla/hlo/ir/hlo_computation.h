@@ -273,14 +273,14 @@ class HloComputation {
   // Remove an instruction from the computation. The instruction must have no
   // users. This call does not yet deallocate the instruction, but marks it as
   // deleted, so that the next call to Cleanup() will deallocate it. If the
-  // instruction is a constant, its literal is cleared.
+  // instruction is a constant, its literal is dropped.
   absl::Status RemoveInstruction(HloInstruction* instruction);
 
   // Removes an instruction from the computation. The instruction must have no
   // users. The instruction will be removed even if it is marked as not
   // removable. This call does not yet deallocate the instruction, but marks it
   // as deleted, so that the next call to Cleanup() will deallocate it. If the
-  // instruction is a constant, its literal is cleared.
+  // instruction is a constant, its literal is dropped.
   absl::Status ForceRemoveInstruction(HloInstruction* instruction);
 
   // Remove an instruction (including side effecting ones) from the computation
@@ -288,7 +288,7 @@ class HloComputation {
   // removing an instruction. The instruction must have no users. This call does
   // not yet deallocate the instruction, but marks it as deleted, so that the
   // next call to Cleanup() will deallocate it. If the instruction is a
-  // constant, its literal is cleared. If given, the cleanup routine is executed
+  // constant, its literal is dropped. If given, the cleanup routine is executed
   // on a removed instruction before its marked as deleted. If
   // ignore_control_dependencies is set to true, if will remove the unused
   // operands even when they have control dependencies, and transitively pass
@@ -637,9 +637,6 @@ class HloComputation {
   bool operator==(const HloComputation& other) const {
     return Equal(other, true);
   }
-  bool operator!=(const HloComputation& other) const {
-    return !(*this == other);
-  }
 
   // Replaces old instruction with newly created instruction. Removes old
   // instruction from computation. Updates uses and root instruction.
@@ -957,7 +954,11 @@ class HloComputation {
     return caller_computations_;
   }
 
-  // The returned callers are in no particular order.
+  // Returns the instructions that call this computation, optionally filtered by
+  // opcode. The returned callers are ordered deterministically by
+  // (parent computation unique ID, instruction local ID), matching
+  // `HloPtrComparator` for in-module instructions, with pointer order used only
+  // as a fallback tie-breaker for detached computations.
   absl::InlinedVector<HloInstruction*, 1> caller_instructions(
       std::optional<HloOpcode> caller_opcode = std::nullopt) const;
 
@@ -973,14 +974,16 @@ class HloComputation {
   bool IsEntryInstUnboundedDynamic() const;
 
   // Backend config accessors for HloComputation.
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::StatusOr<ConfigProto> backend_config() const {
     ConfigProto proto;
     ABSL_RETURN_IF_ERROR(backend_config_->GetProto(&proto));
     return proto;
   }
 
-  template <typename ConfigProto, EnableIfProto<ConfigProto>* = nullptr>
+  template <typename ConfigProto>
+    requires IsProtoMessage<ConfigProto>
   absl::Status MutateBackendConfig(
       const std::function<absl::Status(ConfigProto*)>& fn) {
     if (backend_config_.use_count() > 1) {
@@ -1087,6 +1090,13 @@ class HloComputation {
   absl::flat_hash_map<HloInstruction*, int>* GetCallersMap();
   const absl::flat_hash_map<HloInstruction*, int>* GetCallersMap() const;
 
+  // Returns the single inline calling instruction, or nullptr if `callers_` is
+  // empty or backed by a map.
+  HloInstruction* GetInlineCaller() const;
+
+  // Returns true if any live caller instruction has one of `opcodes`.
+  bool HasCallerWithOpcode(absl::Span<const HloOpcode> opcodes) const;
+
   // Unique ID of this computation.
   // This is set to -1 if the computation is not in a module. Should only be
   // updated by SetUniqueIdHelper().
@@ -1168,9 +1178,6 @@ class HloComputation {
     }
     bool operator==(const NeighborIterator& other) const {
       return it_ == other.it_;
-    }
-    bool operator!=(const NeighborIterator& other) const {
-      return it_ != other.it_;
     }
 
    private:

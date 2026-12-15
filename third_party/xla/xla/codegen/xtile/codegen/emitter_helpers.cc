@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -40,6 +41,7 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -47,6 +49,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
@@ -77,6 +80,7 @@ limitations under the License.
 #include "xla/mlir_hlo/mhlo/transforms/transformation_helpers.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/types.h"
@@ -111,23 +115,48 @@ bool ArePowersOfTwo(ArrayRef<int64_t> values) {
 // Emit a value as Index clamped to [lower, upper].
 Value EmitClampedIndex(mlir::ImplicitLocOpBuilder& b, Value value,
                        int64_t lower, int64_t upper) {
+  CHECK_LE(lower, upper) << "Index clamp requires lower <= upper, got ["
+                         << lower << ", " << upper << "].";
   // `lower` and `upper` may not fit in the type of `value`, e.g. an s8 offset
   // into a dimension of size 300 has `upper` = 299. The constants are built in
   // the type of `value` and would be truncated silently, so in that case
-  // extend `value` to 64 bits first. XLA signed integers are signless here and
-  // are sign-extended. Unsigned integers are not supported by the arith ops
-  // below and are rejected by the Triton support checks for runtime variables.
-  if (auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
-      int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
-      (!llvm::isIntN(int_type.getWidth(), lower) ||
-       !llvm::isIntN(int_type.getWidth(), upper))) {
-    value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+  // extend `value` to 64 bits first. Note that we check signed `isIntN` even
+  // for unsigned offsets because `arith.index_cast` sign-extends operands
+  // narrower than `index`: if `upper` fits in `u8` (e.g. 192) but not signed
+  // `i8`, keeping `i8` would sign-extend the clamped value to a negative index.
+  Value clamped_index;
+  auto int_type = mlir::dyn_cast<mlir::IntegerType>(value.getType());
+  if (int_type && int_type.isUnsignedInteger()) {
+    CHECK_GE(upper, 0)
+        << "Unsigned index clamp requires non-negative upper bound.";
+    lower = std::max<int64_t>(0, lower);
+    value = UnsignedIntegerToSignlessInteger(b, value);
+    if (int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtUIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index = value;
+    if (lower > 0) {
+      clamped_index = ma::MaxUIOp::create(
+          b, clamped_index, CreateConst(b, clamped_index.getType(), lower));
+    }
+    clamped_index = ma::MinUIOp::create(
+        b, clamped_index, CreateConst(b, clamped_index.getType(), upper));
+  } else {
+    if (int_type && int_type.isSignless() && int_type.getWidth() < 64 &&
+        (!llvm::isIntN(int_type.getWidth(), lower) ||
+         !llvm::isIntN(int_type.getWidth(), upper))) {
+      value = ma::ExtSIOp::create(b, b.getI64Type(), value);
+    }
+    clamped_index =
+        ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
+    clamped_index = ma::MinSIOp::create(b, clamped_index,
+                                        CreateConst(b, value.getType(), upper));
   }
-  Value clamped_index =
-      ma::MaxSIOp::create(b, value, CreateConst(b, value.getType(), lower));
-  clamped_index = ma::MinSIOp::create(b, clamped_index,
-                                      CreateConst(b, value.getType(), upper));
-  return ma::IndexCastOp::create(b, b.getIndexType(), clamped_index);
+  auto index_cast = ma::IndexCastOp::create(b, b.getIndexType(), clamped_index);
+  index_cast->setAttr("xla.range", b.getIndexArrayAttr({lower, upper}));
+  return index_cast;
 }
 
 // Emit code corresponding to a fusion instruction somehow nested within the
@@ -666,6 +695,9 @@ bool HasUnlegalizedI1Storage(mlir::Operation* op) {
   if (auto select = mlir::dyn_cast<SelectBufferOp>(op)) {
     return IsI1MemRef(select.getType());
   }
+  if (auto cast = mlir::dyn_cast<mlir::memref::ReinterpretCastOp>(op)) {
+    return IsI1MemRef(cast.getSource().getType()) || IsI1MemRef(cast.getType());
+  }
   if (auto tiled = mlir::dyn_cast<TiledBufferInterface>(op)) {
     return tiled.getBuffer().getType().getElementType().isInteger(1) ||
            tiled.getTile().getType().getElementType().isInteger(1);
@@ -791,12 +823,6 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
     case HloOpcode::kSign:
       return mlir::stablehlo::SignOp::create(b, inputs[0]);
     case HloOpcode::kConvert: {
-      // TODO(b/480995909): Remove this once JAX does not rely on convert from
-      // PRED to U8 not clamping the value to the [0, 1] range.
-      if (hlo.operand(0)->shape().element_type() == PRED &&
-          hlo.shape().element_type() == U8) {
-        return absl::InvalidArgumentError("Unsupported PRED to U8 conversion.");
-      }
       ABSL_ASSIGN_OR_RETURN(Type dst_ty,
                        PrimitiveTypeToMlirType(b, hlo.shape().element_type()));
       return Cast(b, inputs[0], dst_ty);
@@ -846,6 +872,14 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
       return mlir::stablehlo::OrOp::create(b, inputs[0], inputs[1]);
     case HloOpcode::kXor:
       return mlir::stablehlo::XorOp::create(b, inputs[0], inputs[1]);
+    case HloOpcode::kShiftLeft:
+      return mlir::stablehlo::ShiftLeftOp::create(b, inputs[0], inputs[1]);
+    case HloOpcode::kShiftRightLogical:
+      return mlir::stablehlo::ShiftRightLogicalOp::create(b, inputs[0],
+                                                          inputs[1]);
+    case HloOpcode::kShiftRightArithmetic:
+      return mlir::stablehlo::ShiftRightArithmeticOp::create(b, inputs[0],
+                                                             inputs[1]);
     case HloOpcode::kDivide:
       return mlir::stablehlo::DivOp::create(b, inputs[0], inputs[1]);
     case HloOpcode::kCompare:
@@ -959,24 +993,26 @@ Value Bitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type type) {
 }
 
 /*static */ absl::StatusOr<TileInfo> TileInfo::Construct(
-    EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo) {
-  const Shape& logical_shape = tiled_hlo.hlo()->shape();
+    EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo,
+    int64_t output_index) {
+  const Shape& logical_shape =
+      gpu::GetFirstShape(tiled_hlo.hlo(), output_index);
+  const gpu::Tile& tile = tiled_hlo.tile(output_index);
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> logical_tile_strides,
-                   tiled_hlo.tile().GetStaticTileStrides());
+                   tile.GetStaticTileStrides());
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> storage_tile_strides,
                    GetStorageTileStrides(logical_tile_strides, logical_shape));
   ABSL_ASSIGN_OR_RETURN(
       SmallVector<Value> logical_offsets,
-      emitter_ctx.EvaluateTilingParameters(tiled_hlo.tile().offsets(),
-                                           tiled_hlo.tile().constraints()));
-  ABSL_ASSIGN_OR_RETURN(SmallVector<Value> storage_offsets,
-                   GetStorageOffsets(emitter_ctx.b(), logical_shape,
-                                     tiled_hlo.tile().offsets(),
-                                     std::move(logical_offsets)));
+      emitter_ctx.EvaluateTilingParameters(tile.offsets(), tile.constraints()));
+  ABSL_ASSIGN_OR_RETURN(
+      SmallVector<Value> storage_offsets,
+      GetStorageOffsets(emitter_ctx.b(), logical_shape, tile.offsets(),
+                        std::move(logical_offsets)));
 
   // Triton requires that all block dimensions are a power of 2.
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> logical_tile_sizes,
-                   tiled_hlo.tile().GetStaticTileSizes());
+                   tile.GetStaticTileSizes());
   DCHECK(ArePowersOfTwo(logical_tile_sizes))
       << "Tile sizes must be a power of 2.";
 
@@ -1188,7 +1224,8 @@ absl::StatusOr<Type> GetMlirType(
 std::optional<RootPeerBufferInfo> GetRootPeerBufferInfo(
     const gpu::TilingSpace& tiling_space, const HloInstruction& root_hlo) {
   for (int64_t dim = 0;
-       dim < static_cast<int64_t>(root_hlo.shape().dimensions().size());
+       dim <
+       static_cast<int64_t>(gpu::GetFirstShape(&root_hlo).dimensions().size());
        ++dim) {
     const gpu::TilingSpace::DimensionInfo& dim_info =
         tiling_space.GetDimensionInfo(root_hlo, dim);
@@ -1241,34 +1278,6 @@ absl::StatusOr<SmallVector<Type>> GetFnArgTypes(
     fn_arg_types.push_back(memref_type);
   }
   return fn_arg_types;
-}
-
-absl::Status CheckConcatenateOperands(
-    const HloConcatenateInstruction& hlo_concat, int64_t concat_dim_tile_size) {
-  if (concat_dim_tile_size <= 0) {
-    return absl::InternalError(absl::StrCat(
-        "Invalid tile size for concatenate dimension: ", concat_dim_tile_size));
-  }
-  int64_t concatenate_dimension = hlo_concat.concatenate_dimension();
-  int64_t num_operands = hlo_concat.operands().size();
-  for (const auto [index, operand] : llvm::enumerate(hlo_concat.operands())) {
-    int64_t operand_concat_dim_size =
-        operand->shape().dimensions(concatenate_dimension);
-    // The last operand does not have to be a multiple of the tile size, since
-    // we can pad it.
-    if (index != num_operands - 1 &&
-        operand_concat_dim_size % concat_dim_tile_size != 0) {
-      // Sanity check: concatenation dimension should be divisible by the tile
-      // size for each but last operand. This is not a fundamental limitation,
-      // but this lowering will emit incorrect code if this does not hold---so
-      // we gate against it explicitly.
-      return absl::FailedPreconditionError(absl::StrCat(
-          "Expected the tile size of the concatenation dimension of operand ",
-          operand->ToString(), "to divide the dimension size exactly, but got",
-          operand_concat_dim_size, " % ", concat_dim_tile_size, " != 0"));
-    }
-  }
-  return absl::OkStatus();
 }
 
 absl::StatusOr<TensorValue> EmitTiledReshape(mlir::ImplicitLocOpBuilder& b,
@@ -1327,16 +1336,60 @@ TensorValue EmitTiledTranspose(mlir::ImplicitLocOpBuilder& b,
                                               order);
 }
 
+SmallVector<Value> GetComputationResults(
+    const HloComputation& computation,
+    const absl::flat_hash_map<const HloInstruction*, TensorValue>& values) {
+  const HloInstruction* root = computation.root_instruction();
+  if (root->opcode() != HloOpcode::kTuple) {
+    return {values.at(root)};
+  }
+  SmallVector<Value> results;
+  for (const HloInstruction* operand : root->operands()) {
+    results.push_back(values.at(operand));
+  }
+  return results;
+}
+
+bool CombinerResultsUseAccumulatorAndInput(const HloComputation& combiner) {
+  constexpr int kAccumulator = 1;
+  constexpr int kInput = 2;
+  const int64_t num_inputs = combiner.num_parameters() / 2;
+  // Which kinds of parameters an instruction depends on.
+  absl::flat_hash_map<const HloInstruction*, int> uses;
+  for (const HloInstruction* instr : combiner.MakeInstructionPostOrder()) {
+    int use = 0;
+    if (instr->opcode() == HloOpcode::kParameter) {
+      use = instr->parameter_number() < num_inputs ? kAccumulator : kInput;
+    }
+    for (const HloInstruction* operand : instr->operands()) {
+      use |= uses.at(operand);
+    }
+    uses[instr] = use;
+  }
+  auto uses_both = [&](const HloInstruction* result) {
+    return uses.at(result) == (kAccumulator | kInput);
+  };
+  const HloInstruction* root = combiner.root_instruction();
+  return root->opcode() == HloOpcode::kTuple
+             ? absl::c_all_of(root->operands(), uses_both)
+             : uses_both(root);
+}
+
 absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
-                                   PrimitiveType element_type,
                                    const HloComputation* reduction_computation,
                                    mlir::Operation* reduction) {
-  ABSL_ASSIGN_OR_RETURN(Type result_ty, PrimitiveTypeToMlirType(b, element_type));
-  result_ty = mlir::RankedTensorType::get({}, result_ty);
-
   mlir::Location loc = b.getLoc();
-  mlir::Block* reducer = b.createBlock(&reduction->getRegion(0), {},
-                                       {result_ty, result_ty}, {loc, loc});
+  SmallVector<Type> argument_types;
+  for (const HloInstruction* parameter :
+       reduction_computation->parameter_instructions()) {
+    ABSL_ASSIGN_OR_RETURN(
+        Type element_type,
+        PrimitiveTypeToMlirType(b, parameter->shape().element_type()));
+    argument_types.push_back(mlir::RankedTensorType::get({}, element_type));
+  }
+  mlir::Block* reducer =
+      b.createBlock(&reduction->getRegion(0), {}, argument_types,
+                    SmallVector<mlir::Location>(argument_types.size(), loc));
   b.setInsertionPointToStart(reducer);
 
   std::vector<const HloInstruction*> to_emit;
@@ -1344,10 +1397,8 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
   for (const HloInstruction* instr :
        reduction_computation->MakeInstructionPostOrder()) {
     if (instr->opcode() == HloOpcode::kParameter) {
-      int parameter_number = instr->parameter_number();
-      TF_RET_CHECK(parameter_number < 2);
       auto argument = mlir::cast<mlir::TypedValue<mlir::RankedTensorType>>(
-          reducer->getArgument(parameter_number));
+          reducer->getArgument(instr->parameter_number()));
 
       if (!argument) {
         return Internal("Expected reducer argument to be a tensor.");
@@ -1361,8 +1412,9 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
 
   TF_RET_CHECK(!to_emit.empty());
 
-  ABSL_ASSIGN_OR_RETURN(TensorValue result, EmitScope(b, to_emit, region_values));
-  mlir::stablehlo::ReturnOp::create(b, SmallVector<Value>({result}));
+  ABSL_RETURN_IF_ERROR(EmitScope(b, to_emit, region_values).status());
+  mlir::stablehlo::ReturnOp::create(
+      b, GetComputationResults(*reduction_computation, region_values));
   b.setInsertionPointAfter(reduction);
   return absl::OkStatus();
 }

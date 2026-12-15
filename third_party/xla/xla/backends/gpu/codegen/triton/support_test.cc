@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -48,11 +49,10 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/gpu_device_info_for_tests.h"
-#include "xla/service/gpu/target_constants.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -203,6 +203,11 @@ class SupportTest : public HloHardwareIndependentTestBase,
       ASSERT_EQ(
           output_tile_sizes[0].size(),
           GetExpectedTileRank(root_instruction, root_instruction->shape()));
+    } else if (root_instruction->opcode() == HloOpcode::kReduce) {
+      // The outputs of a variadic reduce have equal tiles.
+      ASSERT_EQ(output_tile_sizes.size(), 1);
+      ASSERT_EQ(output_tile_sizes[0].size(),
+                root_instruction->shape().tuple_shapes(0).dimensions().size());
     } else if (root_instruction->shape().IsTuple()) {
       ASSERT_EQ(output_tile_sizes.size(),
                 root_instruction->shape().tuple_shapes().size());
@@ -288,6 +293,73 @@ TEST_F(SupportTest, IsTritonSupportedComputationSkipsRootTuple) {
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_TRUE(IsTritonSupportedComputation(
+      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+}
+
+// TODO(b/593322743): Remove this test along with
+// `IsTritonSupportedInstructionForFusion` once PriorityFusion can fuse shift
+// ops without severely regressing compile time (verify b/592705587).
+TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    p0 = u32[16] parameter(0)
+    p1 = u32[16] parameter(1)
+    shl = u32[16] shift-left(p0, p1)
+    srl = u32[16] shift-right-logical(p0, p1)
+    sra = u32[16] shift-right-arithmetic(p0, p1)
+    add = u32[16] add(p0, p1)
+    ROOT res = (u32[16], u32[16], u32[16], u32[16]) tuple(shl, srl, sra, add)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  for (absl::string_view name : {"shl", "srl", "sra"}) {
+    const HloInstruction* instr = FindInstruction(module.get(), name);
+    ASSERT_NE(instr, nullptr);
+    EXPECT_TRUE(IsTritonSupportedInstruction(*instr, cc));
+    EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*instr, cc));
+  }
+  const HloInstruction* add = FindInstruction(module.get(), "add");
+  ASSERT_NE(add, nullptr);
+  EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
+}
+
+TEST_F(SupportTest, IsTritonSupportedComputationAllowsGetTupleElementOfReduce) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  argmax {
+    acc_v = f32[] parameter(0)
+    acc_i = s32[] parameter(1)
+    v = f32[] parameter(2)
+    i = s32[] parameter(3)
+    ge = pred[] compare(acc_v, v), direction=GE
+    best_v = f32[] select(ge, acc_v, v)
+    best_i = s32[] select(ge, acc_i, i)
+    ROOT res = (f32[], s32[]) tuple(best_v, best_i)
+  }
+  ENTRY main {
+    p0 = f32[8,16] parameter(0)
+    idx = s32[8,16] iota(), iota_dimension=1
+    lowest = f32[] constant(-inf)
+    zero = s32[] constant(0)
+    reduce = (f32[8], s32[8]) reduce(p0, idx, lowest, zero), dimensions={1}, to_apply=argmax
+    ROOT index = s32[8] get-tuple-element(reduce), index=1
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_TRUE(IsTritonSupportedComputation(
+      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+}
+
+TEST_F(SupportTest,
+       IsTritonSupportedComputationDisallowsGetTupleElementOfParameter) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    p0 = (f32[8], s32[8]) parameter(0)
+    ROOT gte = f32[8] get-tuple-element(p0), index=0
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_FALSE(IsTritonSupportedComputation(
       *module->entry_computation(), se::CudaComputeCapability::Hopper()));
 }
 
@@ -851,8 +923,7 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
-TEST_P(ReduceTest,
-       UnsupportedReduceWithMoreThanOneOperandsFailsGracefullyWithTriton) {
+TEST_P(ReduceTest, IsTritonSupportedVariadicReduce) {
   auto [data_type, opcode, cc] = GetParam();
   const std::string kHloTestTemplate = absl::Substitute(R"(
 add {
@@ -876,8 +947,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  RunSupportTestMultipleOutputTiles(std::move(ti),
-                                    /*output_tile_sizes=*/{{1}, {1}}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 TEST_P(ReduceTest, ReduceWithNonConstReduceValueIsSupportedWithTriton) {
@@ -941,12 +1011,94 @@ ENTRY triton_computation {
   const se::GpuComputeCapability cc = DefaultDeviceForTesting();
   CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
   EXPECT_FALSE(decision);
-  EXPECT_THAT(decision.Explain(),
-              ::testing::HasSubstr(
-                  "Reduction computation that just returns a parameter is not "
-                  "supported"));
+  EXPECT_THAT(
+      decision.Explain(),
+      ::testing::HasSubstr("has to depend on an accumulator and an input"));
   // The emitter has to reject the computation as well: a padded tile must not
   // silently reduce to the init value.
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
+TEST_F(SupportTest, InputOnlyReducerNotSupported) {
+  constexpr absl::string_view kHloTestTemplate = R"(
+negate_last {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT negate = f32[] negate(p1)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4, 8] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT reduce = f32[4] reduce(p0, p1), dimensions={1}, to_apply=negate_last
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("has to depend on an accumulator and an input"));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
+TEST_F(SupportTest, VariadicParameterOnlyReducerNotSupported) {
+  constexpr absl::string_view kHloTestTemplate = R"(
+max_and_take_last {
+  p0 = f32[] parameter(0)
+  p1 = s32[] parameter(1)
+  p2 = f32[] parameter(2)
+  p3 = s32[] parameter(3)
+  max = f32[] maximum(p0, p2)
+  ROOT t = (f32[], s32[]) tuple(max, p3)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4, 8] parameter(0)
+  p1 = s32[4, 8] parameter(1)
+  init0 = f32[] parameter(2)
+  init1 = s32[] parameter(3)
+  ROOT reduce = (f32[4], s32[4]) reduce(p0, p1, init0, init1), dimensions={1}, to_apply=max_and_take_last
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
+                                                      HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("has to depend on an accumulator and an input"));
+  // The emitter has to reject the computation as well.
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
+}
+
+TEST_F(SupportTest, VariadicReduceWithFp8SecondInputNotSupported) {
+  constexpr absl::string_view kHloTestTemplate = R"(
+add_pair {
+  acc0 = f32[] parameter(0)
+  acc1 = $0[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = $0[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = $0[] add(acc1, x1)
+  ROOT t = (f32[], $0[]) tuple(sum0, sum1)
+}
+
+ENTRY triton_computation {
+  p0 = f32[4,8] parameter(0)
+  p1 = $0[4,8] parameter(1)
+  c0 = f32[] constant(0)
+  c1 = $0[] constant(0)
+  ROOT reduce = (f32[4], $0[4]) reduce(p0, p1, c0, c1), dimensions={1}, to_apply=add_pair
+})";
+  ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
+                       ParseTemplateAndGetInstruction(
+                           kHloTestTemplate, F8E4M3FN, HloOpcode::kReduce));
+  const se::GpuComputeCapability cc = DefaultDeviceForTesting();
+  CodegenDecision decision = IsTritonSupportedInstruction(ti.Instruction(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(), HasSubstr("not supported for reductions"));
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
@@ -1039,15 +1191,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(
       TestedInstruction ti,
       ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
-  bool crashes_on_failure = data_type == PrimitiveType::F8E4M3FN ||
-                            data_type == PrimitiveType::F8E5M2;
-  if (cc.IsRocm()) {
-    crashes_on_failure |= data_type == PrimitiveType::F8E5M2FNUZ ||
-                          data_type == PrimitiveType::F8E4M3FNUZ;
-  }
-  RunSupportTest(
-      std::move(ti), /*output_tile_sizes=*/{1}, cc,
-      crashes_on_failure ? ExpectedFailMode::kCrash : ExpectedFailMode::kFail);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1}, cc);
 }
 
 constexpr std::array kTestedOpsScan = {HloOpcode::kScan};
@@ -1429,10 +1573,10 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
 }
 
-TEST_P(ConcatenateDeviceTest, TritonDoesNotSupportUnalignedConcatenate) {
+TEST_P(ConcatenateDeviceTest, TritonSupportsConcatenateOfOddSizedOperand) {
   auto cc = GetParam();
-  // Operand 0 has size 63 along concat dim (1), which is not divisible by 8.
-  // Operand 1 has size 128 (aligned).
+  // Operand 0 has an odd size (63) along concat dim (1), so only a tile size of
+  // 1 along that dimension keeps every tile inside one operand.
   const std::string kHloTestTemplate = R"(
 ENTRY triton_computation {
   p0 = $0[18,63,20] parameter(0)
@@ -1442,7 +1586,7 @@ ENTRY triton_computation {
   ASSERT_OK_AND_ASSIGN(TestedInstruction ti,
                        ParseTemplateAndGetInstruction(kHloTestTemplate, F32,
                                                       HloOpcode::kConcatenate));
-  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 64, 1}, cc);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{1, 1, 1}, cc);
 }
 
 TEST_P(ConcatenateDeviceTest, TritonSupportsSub64AlignedConcatenate) {

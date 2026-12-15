@@ -19,7 +19,9 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -65,12 +67,7 @@ class Boundary : public std::vector<HloInstruction*> {
     }
     return res;
   }
-  bool operator==(const Boundary& that) const {
-    return position_ == that.position_ &&
-           absl::c_equal(
-               static_cast<const std::vector<HloInstruction*>&>(*this),
-               static_cast<const std::vector<HloInstruction*>&>(that));
-  }
+  bool operator==(const Boundary& that) const = default;
   template <typename H>
   friend H AbslHashValue(H h, const Boundary& boundary) {
     return H::combine(

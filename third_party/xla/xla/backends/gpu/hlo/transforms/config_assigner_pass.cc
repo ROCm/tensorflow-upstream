@@ -46,12 +46,13 @@ limitations under the License.
 #include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/core/autotuner/profiler.h"
 #include "xla/backends/core/autotuner/tiered_cache.h"
-#include "xla/backends/gpu/autotuner/factory.h"
-#include "xla/backends/gpu/autotuner/gpu_default_backend_policy.h"
-#include "xla/backends/gpu/autotuner/gpu_profiler.h"
-#include "xla/backends/gpu/autotuner/legacy_cache.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/core/autotuner/factory.h"
+#include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
+#include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
+#include "xla/backends/gpu/core/autotuner/legacy_cache.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -63,7 +64,6 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
@@ -373,9 +373,17 @@ ConfigAssigner::Options GetConfigAssignerOptions(
       !debug_options.xla_gpu_exclude_nondeterministic_ops() &&
       debug_options.xla_gpu_autotune_level() > 0 && !is_deviceless;
 
-  options.prefer_estimated_configs =
-      debug_options.xla_gpu_experimental_cost_model_gemm_tiling_default() &&
-      !debug_options.xla_gpu_exhaustive_tiling_search();
+  // The flag covers GEMM tilings, so only the GEMM backends are listed to avoid
+  // picking up estimates from other backends.
+  if (debug_options.xla_gpu_experimental_cost_model_gemm_tiling_default() &&
+      !debug_options.xla_gpu_exhaustive_tiling_search()) {
+    options.backends_to_prefer_estimated_configs = {
+        autotuner::Backend::TRITON,
+        autotuner::Backend::CUBLASLT_FISSION,
+        autotuner::Backend::HIPBLASLT_FISSION,
+        autotuner::Backend::CUDNN_FISSION,
+    };
+  }
 
   // Like the other autotune cache fields, the new field takes precedence when
   // it is set, so that it can also override the deprecated one to false.

@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/core/autotuner/profiler.h"
 #include "xla/backends/core/autotuner/tiered_cache.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/gpu_compiler.h"
@@ -56,7 +57,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/platform_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -335,10 +335,12 @@ absl::Status RunAutotuning(const std::vector<std::string>& hlo_files,
                    CreateAutotunerEnvironment(debug_options));
 
   std::unique_ptr<AutotunerCacheInterface> autotuner_cache;
+  DirectoryStore* directory_store = nullptr;
   if (!cache_dir.empty()) {
     auto primary = std::make_unique<InMemoryStore>();
     auto secondary = std::make_unique<DirectoryStore>(std::string(cache_dir),
                                                       CacheMode::kReadWrite);
+    directory_store = secondary.get();
     KeyMatchingMode matching_mode =
         debug_options.xla_autotune_cache_require_strict_codegen_match()
             ? KeyMatchingMode::kStrict
@@ -385,6 +387,9 @@ absl::Status RunAutotuning(const std::vector<std::string>& hlo_files,
     combined_status.Update(InsertTuningResultsToCache(
         *results, autotuner_cache.get(),
         cache_dir.empty() ? nullptr : env.thread_pool.get()));
+    if (directory_store != nullptr) {
+      directory_store->Flush();
+    }
 
     env.compiler->ClearMlirContextPool();
     absl::Duration total_duration = absl::Now() - start_time;

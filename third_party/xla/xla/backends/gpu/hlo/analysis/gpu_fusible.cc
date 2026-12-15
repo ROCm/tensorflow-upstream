@@ -48,10 +48,10 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/side_effect_util.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/util.h"
@@ -81,12 +81,12 @@ bool ContainsTransposeWithSmallMostMinorDim(const HloFusionAdaptor& fusion,
     // merging adjacent logical dimensions. If this normalized dimension is
     // large enough, the unrolled accesses will be coalesced, justifying the
     // unroll factor.
-    absl::InlinedVector<int64_t, 3> permutation;
-    auto normalized_dims_or = ShapeUtil::GetNormalizedLogicalTransposeShape(
-        transpose.operand(0)->shape(), transpose.shape(),
-        transpose.dimensions(), permutation);
-    if (normalized_dims_or.ok()) {
-      return normalized_dims_or.value().back() < unroll_factor;
+    absl::StatusOr<NormalizedTranspose> normalized =
+        GetNormalizedLogicalTransposeShape(transpose.operand(0)->shape(),
+                                           transpose.shape(),
+                                           transpose.dimensions());
+    if (normalized.ok()) {
+      return normalized->dimensions.back() < unroll_factor;
     }
     return transpose.shape().dimensions().back() < unroll_factor;
   });
@@ -109,8 +109,8 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     return kDefaultUnrollFactor;
   }
 
-  // On Blackwell we would like to increase the maximum unroll factor to 8, as
-  // we need more vectorization for full performance.
+  // On Blackwell and newer architectures we would like to increase the maximum
+  // unroll factor to 8, as we need more vectorization for full performance.
   // However we need to check additional conditions:
   //   - Unrolling is potentially bad for fusions with reductions, where one
   //     thread will handle the full reduction dimension, so more unrolling
@@ -136,14 +136,14 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
   // On PTX level, we can efficiently vectorize up to 128/256 bits (v4/v8.b32).
   // So we allow aggressive unrolling for narrow types to reach this width.
   const int64_t max_vector_bit_width =
-      (analysis->device_info().cuda_compute_capability().IsBlackwell() &&
+      (analysis->device_info().cuda_compute_capability().IsAtLeastBlackwell() &&
        analysis->device_info().compile_time_toolkit_version() >=
            stream_executor::SemanticVersion(12, 9, 0))
           ? 256
           : 128;
   const int max_bits_for_aggressive_unrolling =
       max_vector_bit_width / kDefaultUnrollFactor;
-  if (analysis->device_info().cuda_compute_capability().IsBlackwell() &&
+  if (analysis->device_info().cuda_compute_capability().IsAtLeastBlackwell() &&
       (analysis->emitter_fusion_kind() ==
            HloFusionAnalysis::EmitterFusionKind::kLoop ||
        analysis->emitter_fusion_kind() ==
@@ -1098,43 +1098,24 @@ std::vector<HloComputation*> GetFusibleComputations(
   return result;
 }
 
-int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis,
-                            bool unroll_small_inputs) {
-  return ComputeLoopFusionConfig(analysis, analysis.first_result_shape(),
-                                 unroll_small_inputs);
+int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis) {
+  return ComputeLoopFusionConfig(analysis, analysis.first_result_shape());
 }
 
 int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis,
-                            const Shape& element_shape,
-                            bool unroll_small_inputs) {
+                            const Shape& element_shape) {
   int unroll_factor = 1;
   // Unrolling is good to read large inputs with small elements
   // due to vector loads, but increases the register pressure when one
-  // thread has to produce multiple output elements.
-  // Fusions are called 'small' here when they use fewer threads than the GPU
-  // has (i.e. number of SMs * threads per SM):
-  // * If `unroll_small_inputs` is false, small fusions use one thread per
-  //   output element (i.e. no unroll).
-  // * If `unroll_small_inputs` is true, small fusions are unrolled. This allows
-  //   thread block specialized kernels to fit more work into a thread block (or
-  //   thread block cluster). However, once a fusion fits into a single GPU
-  //   thread block, it is not unrolled any further. Doing so would increase
-  //   register pressure for no additional gains.
+  // thread has to produce multiple output elements. Fusions using fewer threads
+  // than the GPU has (i.e. number of SMs * threads per SM) are considered small
+  // and use one thread per output element (i.e. no unroll).
   int64_t num_elements = ShapeUtil::ElementsIn(element_shape);
   int64_t n_threads_max = analysis.device_info().threads_per_core_limit() *
                           analysis.device_info().core_count();
   if (!MayCausePerformanceDropIfUnrolled(analysis.fusion())) {
     if (num_elements >= n_threads_max) {
       unroll_factor = std::gcd(num_elements, MaxUnrollFactor(&analysis));
-    } else if (unroll_small_inputs) {
-      uint64_t num_blocks =
-          CalculateLaunchDimensions(element_shape, analysis.device_info())
-              .num_blocks();
-      if (num_blocks > 1) {
-        int64_t max_unroll = std::min<int64_t>(MaxUnrollFactor(&analysis),
-                                               absl::bit_ceil(num_blocks));
-        unroll_factor = std::gcd(num_elements, max_unroll);
-      }
     } else {
       int64_t max_reduce_input_elements =
           GetMaxReduceInputElements(analysis.fusion()).value_or(0);
