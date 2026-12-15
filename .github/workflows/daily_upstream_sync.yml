@@ -75,9 +75,14 @@ on:
         default: "master"
         type: string
   schedule:
-    # 05:17 UTC daily - off the hour on purpose, see rocm-ci-weekly.yml's
-    # own cron comment for why (avoids the GitHub-wide :00 stampede).
-    - cron: "17 5 * * *"
+    # 05:17 UTC every 3 days (day-of-month step, the standard cron idiom for
+    # this - not perfectly evenly spaced across a month boundary, but close
+    # enough for this purpose) - off the hour on purpose, see
+    # rocm-ci-weekly.yml's own cron comment for why (avoids the GitHub-wide
+    # :00 stampede). Was daily; dropped to every 3 days since each sync
+    # already keeps running (conflict resolution, fix-tests) long after the
+    # next one would otherwise have started.
+    - cron: "17 5 */3 * *"
   # Lets a PR that touches this pipeline's own moving parts (its own
   # workflow files, or any skill Claude invokes as part of it) smoke-test
   # the sync logic itself - not that PR's own pending edits. create-sync-branch
