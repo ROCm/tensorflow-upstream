@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -35,7 +36,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/stream_executor/device_description.h"
 
 // TODO(b/112957171): Extract logic to determine fusibility of HLO ops from
@@ -311,12 +311,10 @@ bool MayCausePerformanceDropIfUnrolled(const HloFusionAdaptor& fusion);
 // Returns the max loop unroll factor.
 int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis = nullptr);
 
-int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis,
-                            bool unroll_small_inputs = false);
+int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis);
 
 int ComputeLoopFusionConfig(const HloFusionAnalysis& analysis,
-                            const Shape& shape,
-                            bool unroll_small_inputs = false);
+                            const Shape& shape);
 
 // Returns whether the instruction is a scan or, in the case of a fusion,
 // contains a scan operation.

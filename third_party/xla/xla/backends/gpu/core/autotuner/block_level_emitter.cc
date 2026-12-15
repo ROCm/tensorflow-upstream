@@ -27,16 +27,18 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
-#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/backends/gpu/codegen/triton/tma_utils.h"
-#include "xla/backends/gpu/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/codegen/tiling/tiling_util.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -48,7 +50,6 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/gpu/tma_metadata.h"
 #include "xla/tsl/concurrency/executor.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/xla.pb.h"
@@ -78,24 +79,6 @@ std::unique_ptr<BackendConfig> Pack(
   auto config = std::make_unique<BackendConfig>();
   *config->mutable_block_level() = block_level_config;
   return config;
-}
-
-void ExtendConfigsWithTma(
-    std::vector<std::unique_ptr<BackendConfig>>& configs) {
-  int64_t original_size = configs.size();
-  for (int64_t i = 0; i < original_size; ++i) {
-    if (!configs[i]->has_block_level()) {
-      // This should not happen based on how configs are created.
-      LOG(ERROR) << "Expected BlockLevelFusionConfig";
-      continue;
-    }
-    BlockLevelFusionConfig original_config = configs[i]->block_level();
-    if (IsTmaRecommended(original_config)) {
-      BlockLevelFusionConfig new_config = original_config;
-      new_config.set_is_tma_allowed(true);
-      configs.push_back(Pack(new_config));
-    }
-  }
 }
 
 // Attempt to extract an existing BlockLevelFusionConfig from the instruction.
@@ -177,11 +160,44 @@ BlockLevelEmitterBackend::GetSupportedConfigs(const HloInstruction& instr) {
   if (configs.empty() && pre_existing_config.has_value()) {
     configs.push_back(Pack(*pre_existing_config));
   }
-  if (stream_executor::gpu::IsTmaAvailableForDevice(
-          target_config().device_description)) {
-    ExtendConfigsWithTma(configs);
-  }
   return configs;
+}
+
+absl::StatusOr<std::vector<std::optional<absl::Duration>>>
+BlockLevelEmitterBackend::EstimateConfigs(
+    const HloInstruction& instr,
+    absl::Span<const BackendConfig* const> configs) {
+  if (!IsSupported(instr)) {
+    return absl::InvalidArgumentError(
+        "BlockLevelEmitterBackend does not support this instruction.");
+  }
+
+  auto fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(Cast<HloFusionInstruction>(&instr));
+  std::vector<std::optional<absl::Duration>> results;
+  results.reserve(configs.size());
+  for (const BackendConfig* config : configs) {
+    if (!config->has_block_level()) {
+      return absl::InvalidArgumentError(
+          "Expected BlockLevelFusionConfig for BlockLevelEmitterBackend.");
+    }
+    const xla::xtile::BlockLevelParameters params =
+        xla::xtile::BlockLevelParameters::FromBlockLevelFusionConfig(
+            config->block_level());
+    if (params.num_warps <= 0 || params.output_tile_sizes.empty()) {
+      results.push_back(std::nullopt);
+      continue;
+    }
+    absl::StatusOr<EstimateRunTimeData> runtime_data =
+        indexing_performance_model_.EstimateRunTimeForTiledFusion(
+            *fusion_adaptor, params);
+    if (runtime_data.ok()) {
+      results.push_back(runtime_data->exec_time);
+    } else {
+      results.push_back(std::nullopt);
+    }
+  }
+  return results;
 }
 
 absl::StatusOr<BlockLevelFusionConfig>

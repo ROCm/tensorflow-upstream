@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/core/autotuner/codegen_backend.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/fission_backend.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -43,7 +44,6 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_dnn.h"
@@ -434,6 +434,54 @@ TEST_F(CudnnBackendTest, GetSupportedConfigsFromCudnnConvolutionFusion) {
       backend_->GetSupportedConfigs(
           (*hlo_module->entry_computation()->root_instruction()));
   EXPECT_THAT(configs, absl_testing::IsOkAndHolds(SizeIs(Gt(0))));
+}
+
+TEST_F(CudnnBackendTest,
+       GetSupportedConfigsCapsRuntimeCompiledConvFusionByDefault) {
+  constexpr absl::string_view kRuntimeCompiledConvFusionHlo = R"hlo(
+  fusion1 {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    scale = f32[64] parameter(2)
+    bias = f32[64] parameter(3)
+    conv = f32[4,48,48,64] convolution(p0, p1),
+      window={size=3x3 pad=1_1x1_1},
+      dim_labels=b01f_o01i->b01f,
+      convolution_kind=fprop
+    scale_b = f32[4,48,48,64] broadcast(scale), dimensions={3}
+    bias_b = f32[4,48,48,64] broadcast(bias), dimensions={3}
+    scaled = f32[4,48,48,64] multiply(conv, scale_b)
+    biased = f32[4,48,48,64] add(scaled, bias_b)
+    ROOT act = f32[4,48,48,64] tanh(biased)
+  }
+
+  ENTRY e {
+    p0 = f32[4,48,48,64] parameter(0)
+    p1 = f32[64,3,3,64] parameter(1)
+    p2 = f32[64] parameter(2)
+    p3 = f32[64] parameter(3)
+    ROOT _ = f32[4,48,48,64] fusion(p0, p1, p2, p3), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> hlo_module,
+      ParseAndReturnVerifiedModule(kRuntimeCompiledConvFusionHlo));
+  const HloInstruction& fusion =
+      *hlo_module->entry_computation()->root_instruction();
+
+  DebugOptions debug_options = debug_options_;
+  debug_options.set_xla_gpu_cudnn_gemm_max_plans(5);
+  debug_options.set_xla_gpu_use_runtime_fusion(false);
+  CudnnBackend capped_backend(stream_executor_, &debug_options, &compiler_,
+                              &target_config_);
+  EXPECT_THAT(capped_backend.GetSupportedConfigs(fusion),
+              IsOkAndHolds(SizeIs(1)));
+
+  debug_options.set_xla_gpu_use_runtime_fusion(true);
+  CudnnBackend full_backend(stream_executor_, &debug_options, &compiler_,
+                            &target_config_);
+  EXPECT_THAT(full_backend.GetSupportedConfigs(fusion),
+              IsOkAndHolds(SizeIs(Gt(1))));
 }
 
 TEST_F(CudnnBackendTest, GetSupportedConfigsFromTritonGemmFusion) {

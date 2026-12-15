@@ -41,13 +41,14 @@ limitations under the License.
 #include "xla/backends/core/autotuner/config_assigner.h"
 #include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/core/autotuner/profiler.h"
-#include "xla/backends/gpu/autotuner/autotuner_cache.h"
-#include "xla/backends/gpu/autotuner/block_level_emitter.h"
-#include "xla/backends/gpu/autotuner/cublaslt.h"
-#include "xla/backends/gpu/autotuner/cudnn.h"
-#include "xla/backends/gpu/autotuner/native_emitter.h"
-#include "xla/backends/gpu/autotuner/triton.h"
+#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
+#include "xla/backends/gpu/core/autotuner/cublaslt.h"
+#include "xla/backends/gpu/core/autotuner/cudnn.h"
+#include "xla/backends/gpu/core/autotuner/native_emitter.h"
+#include "xla/backends/gpu/core/autotuner/triton.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
@@ -58,7 +59,6 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/mlir_context_pool.h"
 #include "xla/service/platform_util.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -84,6 +84,7 @@ using ::testing::Ge;
 using ::testing::IsEmpty;
 using ::testing::IsSupersetOf;
 using ::testing::Not;
+using ::testing::UnorderedElementsAre;
 using ::tsl::proto_testing::EqualsProto;
 
 se::StreamExecutor* GpuExecutor() {
@@ -1718,6 +1719,23 @@ TEST_F(ConfigAssignerPassTest, ForceConfigPropagatesToConfigAssignerOptions) {
   auto options =
       GetConfigAssignerOptions(debug_options, /*is_deviceless=*/false);
   EXPECT_EQ(options.force_config, forced_config);
+}
+
+TEST_F(ConfigAssignerPassTest,
+       CostModelTilingDefaultSetsBackendsToPreferEstimatedConfigs) {
+  DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.set_xla_gpu_experimental_cost_model_gemm_tiling_default(false);
+  EXPECT_THAT(GetConfigAssignerOptions(debug_options, /*is_deviceless=*/false)
+                  .backends_to_prefer_estimated_configs,
+              IsEmpty());
+
+  debug_options.set_xla_gpu_experimental_cost_model_gemm_tiling_default(true);
+  EXPECT_THAT(GetConfigAssignerOptions(debug_options, /*is_deviceless=*/false)
+                  .backends_to_prefer_estimated_configs,
+              UnorderedElementsAre(autotuner::Backend::TRITON,
+                                   autotuner::Backend::CUBLASLT_FISSION,
+                                   autotuner::Backend::HIPBLASLT_FISSION,
+                                   autotuner::Backend::CUDNN_FISSION));
 }
 
 TEST_F(ConfigAssignerPassTest,

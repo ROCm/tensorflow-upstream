@@ -1583,6 +1583,7 @@ def tf_gen_op_wrapper_py(
     kwargs = {}
     if py_lib_rule == _plain_py_library:
         kwargs["strict_deps"] = False
+        kwargs["type_checking"] = False
     py_lib_rule(
         name = generated_target_name,
         srcs = [out],
@@ -2438,6 +2439,7 @@ def tf_custom_op_py_library(
         **kwargs):
     _ignore = [kernels]
     _make_tags_mutable(kwargs)
+    kwargs.setdefault("type_checking", False)
     _plain_py_library(
         name = name,
         data = dso,
@@ -2445,7 +2447,7 @@ def tf_custom_op_py_library(
         srcs_version = srcs_version,
         visibility = visibility,
         deps = deps,
-        **kwargs
+        **({"type_checking": False} | kwargs)
     )
 
 # In tf_py_wrap_cc_opensource generated libraries
@@ -2514,6 +2516,7 @@ def pywrap_tensorflow_macro_opensource(
             name = name,
             srcs = [],
             deps = [],
+            type_checking = False,
         )
         return
 
@@ -2642,6 +2645,7 @@ def pywrap_tensorflow_macro_opensource(
                 ":" + cc_shared_library_name,
             ],
         }),
+        type_checking = False,
     )
 
 # Export open source version of pywrap_tensorflow_macro under base name as well.
@@ -2692,6 +2696,7 @@ def py_test(
         _make_tags_mutable(kwargs)
         if test_rule == _plain_py_test:
             kwargs["strict_deps"] = False
+            kwargs.setdefault("type_checking", False)
         test_rule(
             deps = select({
                 "//conditions:default": deps,
@@ -2719,6 +2724,7 @@ def py_binary(name, deps = [], **kwargs):
     _plain_py_library(
         name = name + "_deps",
         deps = deps,
+        type_checking = False,
     )
 
     # Python version placeholder
@@ -2729,13 +2735,13 @@ def py_binary(name, deps = [], **kwargs):
             "//conditions:default": [":" + name + "_deps"],
             clean_dep("//tensorflow:no_tensorflow_py_deps"): [],
         }),
-        **kwargs
+        **({"type_checking": False} | kwargs)
     )
 
 def pytype_library(name, pytype_deps = [], pytype_srcs = [], **kwargs):
     # Types not enforced in OSS.
     _make_tags_mutable(kwargs)
-    _plain_py_library(name = name, **kwargs)
+    _plain_py_library(name = name, **({"type_checking": False} | kwargs))
 
 # TODO(b/356020232): remove completely after migration is done
 # Tensorflow uses rules_python 0.0.1, and in that version of rules_python,
@@ -3388,6 +3394,7 @@ def pybind_extension_opensource(
         deprecation = deprecation,
         restricted_to = restricted_to,
         compatible_with = compatible_with,
+        type_checking = False,
     )
 
 # Export open source version of pybind_extension under base name as well.
@@ -3626,6 +3633,9 @@ def tfcompile_dfsan_enabled():
     return False
 
 def tfcompile_dfsan_abilists():
+    return []
+
+def tfcompile_msan_flags():
     return []
 
 def tfcompile_friends():

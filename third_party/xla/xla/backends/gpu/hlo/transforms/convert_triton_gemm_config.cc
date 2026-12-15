@@ -34,7 +34,8 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/backends/gpu/cost_model/triton_emitter_constraints.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
@@ -51,7 +52,6 @@ limitations under the License.
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
@@ -310,6 +310,7 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
         config.is_warp_specialization_allowed;
     params.waves_per_eu = config.waves_per_eu;
     params.mfma_size = config.mfma_size;
+    params.kpack = config.kpack;
     return params;
   } while (absl::c_next_permutation(parallel_tile_sizes));
 

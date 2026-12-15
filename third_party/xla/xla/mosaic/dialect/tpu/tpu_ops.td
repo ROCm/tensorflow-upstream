@@ -702,13 +702,22 @@ def TPU_BroadcastInSublanesOp : TPU_Op<"broadcast_in_sublanes", [Pure]> {
 //
 // Bits    28  24  20  16  12   8   4   0
 //       ------------abcd------------efgh
+//
+// `subelement_pairing` selects how 8-bit -> 16-bit interleaved subelements are
+// paired within each 32-bit word:
+//   - `strided` (default): index 0 extracts {s0, s2}, index 1 extracts
+//     {s1, s3}.
+//   - `contiguous`: index 0 extracts {s0, s1}, index 1 extracts {s2, s3}.
 def TPU_UnpackSubelementsOp : TPU_Op<"unpack_subelements", [Pure]> {
   let arguments = (ins
     AnyVectorOfNonZeroRank:$source,
     I32Attr:$index,
     TPU_PackFormatEnum:$pack_format,
     DefaultValuedAttr<BoolAttr, "true">:$integer_extended,
-    DefaultValuedAttr<BoolAttr, "false">:$unsigned_integers
+    DefaultValuedAttr<BoolAttr, "false">:$unsigned_integers,
+    DefaultValuedOptionalAttr<
+        TPU_SubelementPairingEnum,
+        "::mlir::tpu::SubelementPairing::kStrided">:$subelement_pairing
   );
   let results = (outs AnyVectorOfNonZeroRank:$output);
   let assemblyFormat = [{ $source `,` $index prop-dict attr-dict `:` type($source) `->` type($output) }];
@@ -956,29 +965,6 @@ def TPU_TruncFOp : TPU_Op<"truncf", [Pure, ElementwiseMappable]> {
   );
   let results = (outs AnyFloatLike:$out);
   let assemblyFormat = [{ $in prop-dict attr-dict `:` type($in) `->` type($out) }];
-}
-
-// TODO(apaszke): Think hard about precision
-def TPU_MatmulOp : TPU_Op<"matmul", [Pure]> {
-  let arguments = (ins
-    AnyVectorOfNonZeroRank:$lhs,
-    AnyVectorOfNonZeroRank:$rhs,
-    AnyVectorOfNonZeroRank:$acc,
-    // These flags are deprecated - if dimension_numbers are defined,
-    // these flags are ignored. They will always be false after canonicalize.
-    DefaultValuedAttr<BoolAttr, "false">:$transpose_lhs,
-    DefaultValuedAttr<BoolAttr, "false">:$transpose_rhs,
-    OptionalAttr<TPU_ContractPrecisionEnum>:$precision,
-    // NOTE: User-level optional, once canonicalized, always present.
-    OptionalAttr<TPU_DotDimensionNumbersAttr>:$dimension_numbers,
-    // Hint to compilers whether to fuse the transposed LHS in the matmul.
-    BoolAttr:$transpose_lhs_hint
-  );
-  let results = (outs AnyVectorOfNonZeroRank:$result);
-  let assemblyFormat = [{
-    $lhs `,` $rhs `,` $acc prop-dict attr-dict `:` type($lhs) `,` type($rhs) `,` type($acc) `->` type($result)
-  }];
-  let hasVerifier = 1;
 }
 
 def TPU_ConvOp : TPU_Op<"conv", [Pure]> {
@@ -1526,6 +1512,19 @@ def TPU_AllocaSemaphoreOp : TPU_Op<"sem_alloc"> {
   let arguments = (ins);
   let results = (outs MemRefOf<[TPU_SomeSemaphoreType]>:$result);
   let assemblyFormat = [{ attr-dict `:` type($result) }];
+}
+
+// Allocates multiple aliasing groups of VMEM or SMEM references. `group_sizes`
+// specifies the segment lengths along which `results` are split into groups
+// (and so the sum must equal the number of results). References in each group
+// never alias, but they may alias across groups in arbitrary ways.
+def TPU_AllocaUnionOp : TPU_Op<"alloca_union", [
+    MemoryEffects<[MemAlloc<AutomaticAllocationScopeResource>]>
+  ]> {
+  let arguments = (ins DenseI32ArrayAttr:$group_sizes);
+  let results = (outs Variadic<AnyMemRef>:$results);
+  let assemblyFormat = [{ $group_sizes attr-dict `:` type($results) }];
+  let hasVerifier = 1;
 }
 
 def TPU_GetBarrierSemaphoreOp : TPU_Op<"sem_barrier"> {

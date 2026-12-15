@@ -37,6 +37,7 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -130,6 +131,12 @@ class EmitterContext {
     CHECK_EQ(results.size(), 1)
         << "Expected a single result for " << tiled_hlo.hlo()->ToString();
     return results.front();
+  }
+
+  // Returns all results of `tiled_hlo`.
+  llvm::ArrayRef<TensorValue> TiledHloToTensorValues(
+      const gpu::TiledHloInstruction& tiled_hlo) const {
+    return tiled_hlo_to_tensors_.at(&tiled_hlo);
   }
 
   // Returns result `result_index` of `tiled_hlo`.
@@ -229,8 +236,11 @@ class EmitterContext {
 // tiles.
 class TileInfo {
  public:
+  // `output_index` selects the output, and its tile, of a tuple-shaped
+  // `tiled_hlo`.
   static absl::StatusOr<TileInfo> Construct(
-      EmitterContext& ctx, const gpu::TiledHloInstruction& tiled_hlo);
+      EmitterContext& ctx, const gpu::TiledHloInstruction& tiled_hlo,
+      int64_t output_index = 0);
 
   // Tile offsets in storage coordinates. Its size is equal to the rank of the
   // output shape.
@@ -500,6 +510,19 @@ absl::StatusOr<TensorValue> EmitScope(
     absl::Span<const HloInstruction* const> instructions,
     absl::flat_hash_map<const HloInstruction*, TensorValue>& values);
 
+// Returns the values that `computation` returns: the operands of a root tuple,
+// or the root itself. `values` must hold all of them.
+llvm::SmallVector<mlir::Value> GetComputationResults(
+    const HloComputation& computation,
+    const absl::flat_hash_map<const HloInstruction*, TensorValue>& values);
+
+// Returns true if each result of the reduction `combiner` depends on at least
+// one accumulator parameter and at least one input parameter. The padding of a
+// tile is masked with the init value, which has to be neutral for the combiner.
+// A combiner that ignores one side, e.g. the `(a, b) -> b` of a "take last"
+// reduction, has no neutral value.
+bool CombinerResultsUseAccumulatorAndInput(const HloComputation& combiner);
+
 // Same as HLO BroadcastInDims. The sorted indices in `dims` specify the
 // mapping of the input dimensions to the output dimensions.
 TensorValue BroadcastInDims(mlir::ImplicitLocOpBuilder& b, TensorValue value,
@@ -580,10 +603,6 @@ absl::StatusOr<llvm::SmallVector<mlir::Type>> GetFnArgTypes(
     const CollectiveEntrySpec& collective_spec,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc);
 
-// Function to check if the operands of a concatenation are valid for tiling.
-absl::Status CheckConcatenateOperands(
-    const HloConcatenateInstruction& hlo_concat, int64_t concat_dim_tile_size);
-
 absl::StatusOr<TensorValue> EmitTiledReshape(mlir::ImplicitLocOpBuilder& b,
                                              llvm::ArrayRef<int64_t> tile_sizes,
                                              TensorValue input);
@@ -606,10 +625,10 @@ TensorValue EmitTiledTranspose(mlir::ImplicitLocOpBuilder& b,
                                llvm::SmallVector<int64_t> dimensions,
                                TensorValue input);
 
-// Emits a reduction computation (two scalar arguments of `element_type`) as
-// the region of `reduction`.
+// Emits a reduction computation as the region of `reduction`. The region takes
+// one scalar argument per parameter of the computation, and returns one value
+// per reduction input.
 absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
-                                   PrimitiveType element_type,
                                    const HloComputation* reduction_computation,
                                    mlir::Operation* reduction);
 }  // namespace xla::xtile

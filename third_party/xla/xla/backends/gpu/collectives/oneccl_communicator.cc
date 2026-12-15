@@ -57,12 +57,19 @@ static size_t ToOnecclCount(PrimitiveType dtype, size_t count) {
 static absl::StatusOr<onecclDataType_t> ToCclDataType(PrimitiveType dtype,
                                                       bool is_reduction_op) {
   switch (dtype) {
-    case S8:
     case F8E5M2:
     case F8E4M3FN:
     case F8E5M2FNUZ:
     case F8E4M3FNUZ:
+    case F8E5M3FNU:
     case F8E8M0FNU:
+      if (is_reduction_op) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("Unsupported data type for reduction operation: %s",
+                            primitive_util::LowercasePrimitiveTypeName(dtype)));
+      }
+      [[fallthrough]];
+    case S8:
       return onecclInt8;
     case PRED:
     case U8:
@@ -285,6 +292,22 @@ absl::Status OnecclCommunicator::LaunchReduceScatter(
   ABSL_RETURN_IF_ERROR(XLA_ONECCL_STATUS(onecclReduceScatter(
       send_buffer.opaque(), recv_buffer.opaque(), ToOnecclCount(dtype, count),
       ccl_dtype, ToCclReduction(reduction_kind), comm_, sycl_queue)));
+  return absl::OkStatus();
+}
+
+absl::Status OnecclCommunicator::LaunchReduce(
+    se::DeviceAddressBase send_buffer, se::DeviceAddressBase recv_buffer,
+    PrimitiveType dtype, size_t count, ReductionKind reduction_kind,
+    RankId root, const Communicator::Executor& executor, bool is_rma) {
+  se::Stream* stream = ToStream(executor);
+  void* stream_handle = stream->platform_specific_handle().stream;
+  ::sycl::queue* sycl_queue = static_cast<::sycl::queue*>(stream_handle);
+  ABSL_ASSIGN_OR_RETURN(onecclDataType_t ccl_dtype,
+                   ToCclDataType(dtype, /*is_reduction_op=*/true));
+  ABSL_RETURN_IF_ERROR(XLA_ONECCL_STATUS(onecclReduce(
+      send_buffer.opaque(), recv_buffer.opaque(), ToOnecclCount(dtype, count),
+      ccl_dtype, ToCclReduction(reduction_kind), root.value(), comm_,
+      sycl_queue)));
   return absl::OkStatus();
 }
 

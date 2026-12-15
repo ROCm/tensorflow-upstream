@@ -41,6 +41,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/autotune_cache.pb.h"
 #include "xla/autotuning.pb.h"
+#include "xla/backends/core/autotuner/autotune_fingerprint.h"
 #include "xla/backends/core/autotuner/autotuner.h"
 #include "xla/backends/core/autotuner/autotuner_cache_interface.h"
 #include "xla/backends/core/autotuner/backends.pb.h"
@@ -368,7 +369,7 @@ ConfigAssigner::GetForcedOrCachedConfig(const HloInstruction* instr) {
 
 tsl::Future<std::optional<ConfigAssigner::Config>>
 ConfigAssigner::GetConfigUsingEstimations(const HloInstruction* instr) {
-  if (!options_.prefer_estimated_configs) {
+  if (options_.backends_to_prefer_estimated_configs.empty()) {
     return std::nullopt;
   }
   absl::StatusOr<std::vector<Config>> configs = GetEstimatedConfigs(instr);
@@ -466,7 +467,8 @@ absl::StatusOr<std::vector<ConfigAssigner::Config>>
 ConfigAssigner::GetEstimatedConfigs(const HloInstruction* instr) {
   ABSL_ASSIGN_OR_RETURN(
       std::vector<CodegenOrchestrator::EstimatedConfig> estimated_configs,
-      orchestrator_->GetSupportedConfigsWithEstimates(*instr));
+      orchestrator_->GetSupportedConfigsWithEstimates(
+          *instr, options_.backends_to_prefer_estimated_configs));
 
   // Order estimated configs putting configs with estimates first.
   absl::c_stable_sort(estimated_configs,
@@ -667,31 +669,41 @@ absl::Status ConfigAssigner::DumpHlo(const HloInstruction& instr,
   const HloModule* parent_module = instr.GetModule();
   std::unique_ptr<HloModule> module = ExtractInstructionIntoNewModule(instr);
   module->set_name(std::string(instr.name()));
+  HloPrintOptions print_options =
+      HloPrintOptions().set_print_large_constants(true);
+  // To stay within filename limits.
+  constexpr size_t kMaxInstructionNameLength = 120;
   std::string id =
-      absl::StrCat("autotuner_", dump_counter_++, ".", instr.name());
+      absl::StrCat("autotuner_", dump_counter_++, ".",
+                   instr.name().substr(0, kMaxInstructionNameLength), ".",
+                   AutotuneFingerprintToString(GetHloFingerprint(instr)));
   DumpToFileInDirOrStdout(*parent_module, "", absl::StrCat(id, ".before.txt"),
-                          module->ToString());
+                          module->ToString(print_options));
   HloInstruction* root = module->entry_computation()->root_instruction();
   ABSL_RETURN_IF_ERROR(orchestrator_->ApplyConfig(*root, config));
   DumpToFileInDirOrStdout(*parent_module, "", absl::StrCat(id, ".after.txt"),
-                          module->ToString());
+                          module->ToString(print_options));
   return absl::OkStatus();
 }
 
 std::string ConfigAssigner::Options::ToString() const {
+  std::string backends = absl::StrJoin(
+      backends_to_prefer_estimated_configs, ", ",
+      [](std::string* out, autotuner::Backend backend) {
+        absl::StrAppend(out, "\"", autotuner::Backend_Name(backend), "\"");
+      });
   return absl::StrFormat(
       R"json({
   "expect_all_instructions_in_cache": %v,
   "allow_autotuning": %v,
-  "prefer_estimated_configs": %v,
+  "backends_to_prefer_estimated_configs": [%s],
   "dump_hlos": %v,
   "use_new_cache_format": %v,
   "compile_all_supported_configs": %v,
   "force_config": "%s"
 })json",
-      expect_all_instructions_in_cache, allow_autotuning,
-      prefer_estimated_configs, dump_hlos, use_new_cache_format,
-      compile_all_supported_configs, force_config);
+      expect_all_instructions_in_cache, allow_autotuning, backends, dump_hlos,
+      use_new_cache_format, compile_all_supported_configs, force_config);
 }
 
 AutotunerCacheInterface::CacheStats ConfigAssigner::GetCacheStats() const {
