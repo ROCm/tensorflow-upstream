@@ -1,4 +1,4 @@
-/* Copyright 2017 The OpenXLA Authors.
+/* Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -13,21 +13,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_SERVICE_HLO_PROFILE_PRINTER_H_
-#define XLA_SERVICE_HLO_PROFILE_PRINTER_H_
+#ifndef XLA_MLIR_TOOLS_MLIR_INTERPRETER_DIALECTS_VECTOR_H_
+#define XLA_MLIR_TOOLS_MLIR_INTERPRETER_DIALECTS_VECTOR_H_
 
-#include <cstdint>
-#include <string>
-#include <vector>
+#include "xla/mlir/tools/mlir_interpreter/framework/registration.h"
 
-#include "xla/service/hlo_profile_printer_data.pb.h"
-#include "xla/types.h"
+namespace mlir {
+namespace interpreter {
 
-namespace xla {
-// Pretty-print an array of profile counters using hlo_profile_printer_data.
-std::string PrintHloProfile(
-    const HloProfilePrinterData& hlo_profile_printer_data,
-    const int64_t* counters, double clock_rate_ghz);
-}  // namespace xla
+// Registers interpreter handlers for the `vector` dialect into `registry`.
+void RegisterVectorOps(OpRegistry& registry);
 
-#endif  // XLA_SERVICE_HLO_PROFILE_PRINTER_H_
+}  // namespace interpreter
+}  // namespace mlir
+
+#endif  // XLA_MLIR_TOOLS_MLIR_INTERPRETER_DIALECTS_VECTOR_H_
