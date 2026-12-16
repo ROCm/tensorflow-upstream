@@ -431,7 +431,14 @@ jobs:
     # the same as a failed one, so a conflict-free merge (the common case)
     # would skip this job too, and with it validate-and-land, fix-tests and
     # ever landing the PR as ready for review.
-    if: needs.merge-upstream.result == 'success' && (needs.resolve-conflicts.result == 'success' || needs.resolve-conflicts.result == 'skipped')
+    # `!cancelled()` is load-bearing, not decoration: GitHub silently
+    # prepends an implicit success() to any job `if:` that doesn't itself
+    # call a status-check function, which would make this condition false
+    # whenever resolve-conflicts was skipped - exactly the bug this is
+    # fixing. !cancelled() (rather than always(), which would also run
+    # this job after the workflow run itself was cancelled) suppresses
+    # that implicit success() instead.
+    if: "!cancelled() && needs.merge-upstream.result == 'success' && (needs.resolve-conflicts.result == 'success' || needs.resolve-conflicts.result == 'skipped')"
     runs-on: ubuntu-latest
     permissions:
       contents: write
