@@ -834,6 +834,23 @@ xla_cc_test(
     ],
 )
 
+xla_cc_test(
+    name = "cuda_blas_lt_cpu_test",
+    srcs = ["cuda_blas_lt_cpu_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":cublas_plugin",
+        "//xla:xla_data_proto_cc",
+        "//xla/stream_executor:blas",
+        "//xla/stream_executor/gpu:gpu_blas_lt",
+        "@com_google_googletest//:gtest_main",
+        "@local_config_cuda//cuda:cuda_headers",
+    ],
+)
+
 xla_test(
     name = "cuda_blas_lt_test",
     srcs = ["cuda_blas_lt_test.cc"],
@@ -3491,9 +3508,9 @@ cc_library(
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/ffi",
+        "//xla/backends/gpu/libraries/cub:cub_support_utils",
         "//xla/ffi",
         "//xla/ffi:ffi_api",
-        "//xla/service/gpu:cublas_cudnn",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -3519,12 +3536,12 @@ xla_test(
         ":cuda_platform",
         ":cuda_status",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/libraries/cub:cub_support_utils",
         "//xla/ffi",
         "//xla/ffi:call_frame",
         "//xla/ffi:ffi_registry",
         "//xla/ffi:invoke",
         "//xla/ffi/api:c_api",
-        "//xla/service/gpu:cublas_cudnn",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:platform_manager",
@@ -3578,8 +3595,8 @@ cc_library(
         ":cub_scan_kernel_cuda_impl",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/ffi",
+        "//xla/backends/gpu/libraries/cub:cub_support_utils",
         "//xla/ffi",
-        "//xla/service/gpu:cublas_cudnn",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
@@ -3781,6 +3798,7 @@ cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
+        "@tsl//tsl/profiler/lib:traceme",
     ],
 )
 

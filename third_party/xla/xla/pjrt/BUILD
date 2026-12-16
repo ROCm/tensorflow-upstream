@@ -262,6 +262,7 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
         "//xla/backends/cpu:alignment",
         "//xla/error:error_codes",
         "//xla/hlo/ir:hlo",
@@ -2127,20 +2128,6 @@ cc_library(
     visibility = internal_visibility([":friends"]),
     deps = ["//xla/pjrt/se:pjrt_stream_executor_client"],
     alwayslink = 1,
-)
-
-cc_library(
-    name = "stream_executor_executable",
-    hdrs = ["stream_executor_executable.h"],
-    visibility = internal_visibility([":friends"]),
-    deps = ["//xla/pjrt/se:stream_executor_executable"],
-    alwayslink = 1,
-)
-
-alias(
-    name = "stream_executor_executable_proto_cc",
-    actual = "//xla/pjrt/se:stream_executor_executable_proto_cc",
-    visibility = ["//visibility:public"],
 )
 
 cc_library(

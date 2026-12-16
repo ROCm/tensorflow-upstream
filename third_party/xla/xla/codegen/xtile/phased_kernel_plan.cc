@@ -16,28 +16,49 @@ limitations under the License.
 #include "xla/codegen/xtile/phased_kernel_plan.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/peer_ops.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing_analysis.h"
+#include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
@@ -153,6 +174,225 @@ void AddIncomingEdges(
   graph.num_stages = std::max(graph.num_stages, node.stage + 1);
 }
 
+// Returns true if `reduce` reduces over dim 0 (the GPU dim) of an @all_to_all
+// result. Example: x = f32[4,64] from 4 GPUs: reduce over dimensions={0} ->
+// true, dimensions={1} -> false.
+//  - `input_dim` is the reduced dim of the reduce's input.
+//  - `bounds` are the fusion's boundary @all_to_all ops in deterministic order.
+//  - Fails if the link from `reduce` back to an @all_to_all in `bounds` can't
+//    be computed.
+absl::StatusOr<bool> ReducesAllToAllPeerDim(
+    const HloFusionAdaptor& adaptor, const HloReduceInstruction& reduce,
+    int64_t input_dim, absl::Span<const HloInstruction* const> bounds,
+    mlir::MLIRContext* mlir_context) {
+  if (bounds.empty()) {
+    return false;
+  }
+  for (const HloInstruction* input : reduce.inputs()) {
+    GroupedByOpIndexing grouped = ComputeGroupedOutputToInputIndexing(
+        adaptor, HloInstructionAdaptor(*input, &adaptor), mlir_context);
+    bool reduces_peer = false;
+    for (const HloInstruction* exchange : bounds) {
+      auto it = grouped.find(exchange);
+      if (it == grouped.end()) {
+        continue;
+      }
+      const OperandIndexingSet& maps = it->second;
+      if (absl::c_any_of(maps, [](const OperandIndexing& idx) {
+            return idx.IsUndefined();
+          })) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Undefined indexing map between ", reduce.name(),
+                         " and ", exchange->name()));
+      }
+      reduces_peer =
+          reduces_peer ||
+          absl::c_any_of(maps, [input_dim](const OperandIndexing& idx) {
+            return idx.map().GetSymbolicMap().GetResult(0).IsFunctionOfVariable(
+                input_dim);
+          });
+    }
+    if (reduces_peer) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Tiles one node, from `root` back to what it reads.
+//  - Stops at the @all_to_all results in `bounds`; fusion parameters are
+//    reached as usual.
+//  - `tile` is the output tile; sizes are rounded up to a power of two.
+//  - A reduce that reduces over the GPU dim of an @all_to_all gets tile
+//    size 1 on that dim.
+// Example: tile {16, 16} on f32[256,128] -> 16x16 tiles of `root` and of
+// everything it reads; reduce-scatter on 4 GPUs reading f32[4,64] -> loop
+// reduces 4 rows one at a time.
+absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
+    const HloInstruction* root, absl::Span<const HloInstruction* const> bounds,
+    absl::Span<const int64_t> tile, mlir::MLIRContext* mlir_context) {
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForSubgraph({root}, bounds);
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> space,
+                   TilingSpace::Create(*adaptor, mlir_context));
+  BlockLevelParameters params;
+  params.output_tile_sizes.emplace_back(tile.begin(), tile.end());
+  ABSL_ASSIGN_OR_RETURN(
+      llvm::SmallVector<int64_t> sizes,
+      GetTilingSpaceConcreteSizes(
+          *space, params, /*enable_same_shape_multi_output_fusion=*/false));
+  size_t idx = 0;
+  for (const TilingSpace::DimensionInfo& dim : space->dimensions()) {
+    if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
+      continue;
+    }
+    if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+        dim.hlo->opcode() == HloOpcode::kReduce) {
+      const auto* reduce = Cast<HloReduceInstruction>(dim.hlo);
+      const int64_t out_rank = GetOutputShape(dim.hlo, 0).dimensions().size();
+      const int64_t red_idx = dim.dim_position - out_rank;
+      ABSL_ASSIGN_OR_RETURN(const bool reduces_peer,
+                       ReducesAllToAllPeerDim(*adaptor, *reduce,
+                                              reduce->dimensions()[red_idx],
+                                              bounds, mlir_context));
+      if (reduces_peer) {
+        sizes[idx] = 1;
+      }
+    }
+    ++idx;
+  }
+  // A loop dim can have size 0 (e.g. a reduce over f32[2,0]);
+  // GetPaddedTileSizes turns 0 into 1. The caller already checked `tile` with
+  // GetCheckedPaddedTileSizes.
+  sizes = GetPaddedTileSizes(sizes);
+  ABSL_RETURN_IF_ERROR(space->AssignTileSizes(sizes));
+  ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled,
+                   TiledHloComputation::Tile(*adaptor, std::move(space)));
+  tiled.Simplify();
+  tiled.SortInstructionsPostOrder();
+  return tiled;
+}
+
+using LeafInstMap =
+    llvm::DenseMap<const HloInstruction*,
+                   llvm::SmallVector<const TiledHloInstruction*, 1>>;
+
+void CollectBoundaryLeaves(const TiledHloRegion& region,
+                           absl::Span<const HloInstruction* const> boundaries,
+                           LeafInstMap& leaves) {
+  for (const TiledHloInstruction* ti : region.instructions()) {
+    if (absl::c_linear_search(boundaries, ti->hlo())) {
+      leaves[ti->hlo()].push_back(ti);
+    }
+    for (const TiledHloRegion& sub : ti->hlo_regions()) {
+      CollectBoundaryLeaves(sub, boundaries, leaves);
+    }
+  }
+}
+
+// Finds the output dim whose tiles each read from a single GPU.
+// Example: 2 GPUs, out = f32[256,128] with 16x16 tiles reads
+// x = f32[2,128,128]. Rows 0-127 come from GPU 0 and rows 128-255 from GPU
+// 1, so tile row t reads GPU t / 8 -> returns dim 0.
+//  - Returns nullopt if no dim lines up like that.
+std::optional<int64_t> MatchLoadPeerDim(const TiledHloInstruction& tiled_load,
+                                        const Shape& root_shape,
+                                        absl::Span<const int64_t> root_tile,
+                                        int32_t world_size) {
+  const SymbolicExpr offset0 = tiled_load.tile().dim_tiles()[0].offset;
+  llvm::DenseSet<VariableID> vars;
+  offset0.GetUsedVariables(vars);
+  if (vars.size() != 1) {
+    return std::nullopt;
+  }
+  const int64_t g = *vars.begin();
+  const int64_t rank = root_shape.dimensions().size();
+  // TODO(b/579307586): Handle outputs where only part of the dim comes from
+  // other GPUs. Example, 2 GPUs, tile 8:
+  //   out = f32[24]: rows 0-7 from GPU 0, rows 8-15 from GPU 1, rows 16-23
+  //   from a local input.
+  //   Tile 0 reads GPU 0, tile 1 reads GPU 1, tile 2 reads only local data.
+  // Every tile reads at most one GPU, but the check below assumes each GPU
+  // owns 24 / 2 = 12 rows. 12 isn't a multiple of 8, so the reader waits for
+  // all GPUs. One fix: take each GPU's row count from the @all_to_all (8
+  // here) instead of dividing the output size.
+  if (g < 0 || g >= rank || root_shape.dimensions(g) % world_size != 0 ||
+      (root_shape.dimensions(g) / world_size) % root_tile[g] != 0) {
+    return std::nullopt;
+  }
+  const int64_t inner_g =
+      (root_shape.dimensions(g) / world_size) / root_tile[g];
+  const SymbolicExpr dim_g = CreateDimExpr(g, tiled_load.tile().mlir_context());
+  return offset0 == dim_g.floorDiv(inner_g) ? std::make_optional(g)
+                                            : std::nullopt;
+}
+
+// Example: out reads x split by GPU on dim 0 -> out.peer_dim = 0 and its
+// edge waits for one GPU.
+//  - Sets peer_dim on node `id` and the wait kind on each incoming edge.
+void ClassifyIncomingEdges(const PeerOpGraph& graph, int32_t id,
+                           PeerOpTiling& tiling) {
+  const PeerOpNode& node = graph.nodes[id];
+  TiledPeerOpNode& tnode = tiling.nodes[id];
+  const Shape& shape = node.root->shape();
+  const bool is_store = node.sends();
+  if (is_store && graph.world_size > 1) {
+    tnode.peer_dim = 0;
+  }
+  std::optional<int64_t> shared_peer_dim;
+  bool all_edges_match = true;
+  for (size_t e : graph.incoming_edges[id]) {
+    std::optional<int64_t> edge_peer_dim;
+    for (const TiledHloInstruction* tl : tiling.edge_tiled_loads[e]) {
+      std::optional<int64_t> load_peer_dim =
+          MatchLoadPeerDim(*tl, shape, tnode.tile_sizes, graph.world_size);
+      if (!load_peer_dim.has_value() ||
+          (edge_peer_dim.has_value() && *edge_peer_dim != *load_peer_dim)) {
+        edge_peer_dim = std::nullopt;
+        break;
+      }
+      edge_peer_dim = *load_peer_dim;
+    }
+    if (edge_peer_dim.has_value() &&
+        (!is_store || tnode.peer_dim == edge_peer_dim)) {
+      tiling.edge_needs[e] = EdgePeerNeed::kOnePeer;
+      if (!shared_peer_dim.has_value()) {
+        shared_peer_dim = *edge_peer_dim;
+      }
+      all_edges_match &= (*shared_peer_dim == *edge_peer_dim);
+    } else {
+      tiling.edge_needs[e] = EdgePeerNeed::kAllPeers;
+      all_edges_match = false;
+    }
+  }
+  if (!is_store && all_edges_match && shared_peer_dim.has_value()) {
+    tnode.peer_dim = *shared_peer_dim;
+  } else if (!tnode.peer_dim.has_value()) {
+    for (size_t e : graph.incoming_edges[id]) {
+      tiling.edge_needs[e] = EdgePeerNeed::kAllPeers;
+    }
+  }
+}
+
+// Example: f32[256,128], tile {16,16}, peer_dim 0, 2 GPUs -> counts {8, 8}
+// per GPU, 128 tiles in total.
+void CountNodeTiles(const Shape& shape, int32_t world_size,
+                    TiledPeerOpNode& tnode) {
+  const int64_t rank = shape.dimensions().size();
+  tnode.dim_tile_counts.resize(rank);
+  int64_t per_group = 1;
+  for (int64_t d = 0; d < rank; ++d) {
+    const int64_t cnt =
+        (tnode.peer_dim == d)
+            ? shape.dimensions(d) / world_size / tnode.tile_sizes[d]
+            : CeilOfRatio(shape.dimensions(d), tnode.tile_sizes[d]);
+    tnode.dim_tile_counts[d] = cnt;
+    per_group *= cnt;
+  }
+  tnode.num_tiles =
+      tnode.peer_dim.has_value() ? world_size * per_group : per_group;
+}
+
 }  // namespace
 
 absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
@@ -202,6 +442,197 @@ absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     return absl::InvalidArgumentError("Fusion contains no peer ops.");
   }
   return graph;
+}
+
+absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
+    const PeerOpGraph& graph,
+    absl::Span<const std::vector<int64_t>> output_tile_sizes,
+    int64_t max_tile_elements, mlir::MLIRContext* absl_nonnull mlir_context) {
+  if (graph.output_node_ids.empty() ||
+      output_tile_sizes.size() != graph.output_node_ids.size()) {
+    return absl::InvalidArgumentError("Expected one output tile per root.");
+  }
+
+  std::vector<std::vector<int64_t>> node_tile_sizes(graph.nodes.size());
+  std::vector<std::optional<TiledHloComputation>> node_tiled(
+      graph.nodes.size());
+  std::vector<llvm::SmallVector<const TiledHloInstruction*, 1>>
+      edge_tiled_loads(graph.edges.size());
+  for (size_t i = 0; i < graph.output_node_ids.size(); ++i) {
+    node_tile_sizes[graph.output_node_ids[i]] = output_tile_sizes[i];
+  }
+
+  // 1. Walk the nodes from last to first, so readers come before senders.
+  // For each node:
+  //  - Tile it from its output back to the parameters and @all_to_all
+  //    results it reads.
+  //  - For each @all_to_all it reads, give that op's send node the tile
+  //    this node loads.
+  // A node that reads only parameters skips the second step.
+  for (int32_t id = static_cast<int32_t>(graph.nodes.size()) - 1; id >= 0;
+       --id) {
+    const PeerOpNode& node = graph.nodes[id];
+    const Shape& shape = node.root->shape();
+    if (!shape.IsArray() ||
+        node_tile_sizes[id].size() != shape.dimensions().size()) {
+      return BadTileError(*node.root, node_tile_sizes[id],
+                          "tile rank does not match array shape");
+    }
+    if (absl::c_any_of(shape.dimensions(), [](int64_t d) { return d <= 0; })) {
+      return BadTileError(*node.root, node_tile_sizes[id],
+                          "shape dims must be > 0");
+    }
+    ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> padded_sizes,
+                     GetCheckedPaddedTileSizes(*node.root, node_tile_sizes[id],
+                                               max_tile_elements));
+    node_tile_sizes[id].assign(padded_sizes.begin(), padded_sizes.end());
+    if (IsXTileAllToAll(node.root) && node_tile_sizes[id][0] != 1) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Tile spans multiple peers on ", node.root->name()));
+    }
+    const HloInstruction* tiled_root =
+        node.sends() ? node.root->operand(0) : node.root;
+    ABSL_ASSIGN_OR_RETURN(node_tiled[id],
+                     TilePeerSubgraph(tiled_root, node.tile_boundaries,
+                                      node_tile_sizes[id], mlir_context));
+    if (graph.incoming_edges[id].empty()) {
+      continue;
+    }
+
+    LeafInstMap leaves;
+    CollectBoundaryLeaves(node_tiled[id]->tiled_root_region(),
+                          node.tile_boundaries, leaves);
+
+    // The send node's tile is the tile this node loads from the exchange.
+    // Its dim 0 (the GPU dim) must be 1; that is checked when the send node
+    // is tiled.
+    for (size_t e : graph.incoming_edges[id]) {
+      const PeerOpEdge& edge = graph.edges[e];
+      std::vector<int64_t>& from_tile = node_tile_sizes[edge.from];
+      const HloInstruction* exchange = graph.nodes[edge.from].root;
+      auto it = leaves.find(exchange);
+      if (it == leaves.end()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Missing tiled leaf ", exchange->name()));
+      }
+      for (const TiledHloInstruction* ti : it->second) {
+        ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> ts,
+                         ti->tile().GetStaticTileSizes());
+        if (from_tile.empty()) {
+          from_tile.assign(ts.begin(), ts.end());
+        } else if (!absl::c_equal(from_tile, ts)) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Conflicting tiles for ", exchange->name()));
+        }
+      }
+      edge_tiled_loads[e].assign(it->second.begin(), it->second.end());
+    }
+  }
+
+  PeerOpTiling tiling;
+  tiling.nodes.reserve(graph.nodes.size());
+  for (size_t i = 0; i < graph.nodes.size(); ++i) {
+    tiling.nodes.push_back({.tile_sizes = std::move(node_tile_sizes[i]),
+                            .tiled = *std::move(node_tiled[i])});
+  }
+  tiling.edge_needs.assign(graph.edges.size(), EdgePeerNeed::kNone);
+  tiling.edge_tiled_loads = std::move(edge_tiled_loads);
+
+  // 2. For each node, decide which output dim, if any, is cut by GPU, and
+  // what each reader waits for.
+  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
+    ClassifyIncomingEdges(graph, id, tiling);
+    CountNodeTiles(graph.nodes[id].root->shape(), graph.world_size,
+                   tiling.nodes[id]);
+  }
+  return tiling;
+}
+
+absl::StatusOr<BarrierStep> ResolveEdgeBarrier(const PeerSchedule& producer,
+                                               const PeerSchedule& consumer,
+                                               EdgePeerNeed need,
+                                               TileOrder tile_order,
+                                               int32_t world_size,
+                                               int64_t grid_size) {
+  // Each side is either not split by GPU, or split into one group per GPU with
+  // the same number of blocks in every group.
+  auto is_bad_split = [world_size](const PeerSchedule& s) {
+    return (s.num_groups != 1 && s.num_groups != world_size) ||
+           (s.num_groups > 1 && s.num_blocks % s.num_groups != 0);
+  };
+  if (world_size <= 0 || is_bad_split(producer) || is_bad_split(consumer)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Barrier needs num_groups of 1 or world_size with a whole positive "
+        "number of blocks per group (producer=%d blocks/%d groups, "
+        "consumer=%d blocks/%d groups, W=%d).",
+        producer.num_blocks, producer.num_groups, consumer.num_blocks,
+        consumer.num_groups, world_size));
+  }
+  const int32_t producer_stride = producer.stride();
+  const int32_t consumer_stride = consumer.stride();
+  const int32_t producer_blocks = producer.num_blocks;
+  const int32_t consumer_blocks = consumer.num_blocks;
+  const bool same_work = producer.start_block == consumer.start_block &&
+                         producer.tiles_per_group == consumer.tiles_per_group &&
+                         tile_order == TileOrder::kSame;
+  // The sender has one group of blocks per GPU. grid_size may be a multiple
+  // of its block count: the extra blocks only pair up with each other.
+  const bool producer_grouped =
+      producer.num_groups > 1 && producer_stride > 0 &&
+      producer_blocks == int64_t{world_size} * producer_stride &&
+      grid_size > 0 && grid_size % producer_blocks == 0;
+  // One producer block per group (producer_stride == 1), or one producer
+  // block in total (producer_blocks == 1):
+  //  - That block writes every tile of its group before it signals.
+  //  - So the reader can wait for just that block, whatever order it reads in.
+  if (need == EdgePeerNeed::kOnePeer && producer_grouped &&
+      consumer.num_groups > 1 && consumer_blocks == producer_blocks &&
+      (same_work || producer_stride == 1)) {
+    return BarrierStep{BarrierMode::kPairwiseSymmetric, producer_stride};
+  }
+  const bool consumer_matches_stride =
+      consumer.num_groups > 1 ? (consumer_blocks == producer_blocks)
+                              : (consumer_blocks == producer_stride);
+  if (need == EdgePeerNeed::kAllPeers && producer_grouped &&
+      ((consumer_matches_stride && same_work) ||
+       (producer_stride == 1 && consumer_blocks > 0 &&
+        consumer_blocks <= producer_blocks))) {
+    return BarrierStep{BarrierMode::kProducerSymmetric, producer_stride};
+  }
+  if (need == EdgePeerNeed::kAllPeers && producer.num_groups == 1 &&
+      consumer.num_groups == 1 && producer_blocks > 0 &&
+      producer_blocks == consumer_blocks && grid_size >= producer_blocks &&
+      // Else each sender block would have to write every tile to every GPU.
+      (producer_blocks == 1 || (world_size == 1 && same_work))) {
+    return BarrierStep{BarrierMode::kSymmetric, 0};
+  }
+  return absl::InvalidArgumentError(absl::StrFormat(
+      "No valid barrier mode (producer stride=%d blocks=%d tiles=%d, "
+      "consumer stride=%d blocks=%d tiles=%d, need=%d, same_order=%d, W=%d, "
+      "grid=%d).",
+      producer_stride, producer_blocks, producer.tiles_per_group,
+      consumer_stride, consumer_blocks, consumer.tiles_per_group,
+      static_cast<int>(need), tile_order == TileOrder::kSame, world_size,
+      grid_size));
+}
+
+std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
+                                             const BarrierStep& b) {
+  if (a.signal_stride != b.signal_stride) {
+    return std::nullopt;
+  }
+  if (a.mode == b.mode) {
+    return a;
+  }
+  const bool pairwise_and_producer =
+      (a.mode == BarrierMode::kPairwiseSymmetric &&
+       b.mode == BarrierMode::kProducerSymmetric) ||
+      (a.mode == BarrierMode::kProducerSymmetric &&
+       b.mode == BarrierMode::kPairwiseSymmetric);
+  if (pairwise_and_producer) {
+    return BarrierStep{BarrierMode::kProducerSymmetric, a.signal_stride};
+  }
+  return std::nullopt;
 }
 
 }  // namespace xla::xtile
