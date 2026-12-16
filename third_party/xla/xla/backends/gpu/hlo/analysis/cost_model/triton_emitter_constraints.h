@@ -19,8 +19,8 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/types/span.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/service/decision.h"
 #include "xla/stream_executor/device_description.h"
 
@@ -36,6 +36,9 @@ inline constexpr int64_t kMaxTensorNumElements = 1048576;
 // tile sizes without requiring construction of concrete tiled HLO instructions.
 // This allows us to prune invalid tiling candidates early, but doesn't replace
 // the full verification in `VerifyTritonConstraints`.
+//
+// `padded_tile_sizes` must match the ordering produced by
+// `TilingSpace::GetCandidateTilings` (excluding `kReplica` dimensions).
 Decision VerifySubsetOfTritonConstraints(
     absl::Span<const int64_t> padded_tile_sizes,
     const TilingSpace& tiling_space, const se::DeviceDescription& device_info);

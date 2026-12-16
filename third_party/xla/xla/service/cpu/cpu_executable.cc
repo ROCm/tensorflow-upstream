@@ -28,7 +28,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/base/dynamic_annotations.h"
 #include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -57,7 +56,6 @@ limitations under the License.
 #include "xla/service/custom_call_status.h"
 #include "xla/service/custom_call_status_internal.h"
 #include "xla/service/executable.h"
-#include "xla/service/hlo_execution_profile.h"
 #include "xla/service/hlo_module_executable.h"
 #include "xla/service/hlo_profile_printer_data.pb.h"
 #include "xla/service/hlo_value.h"
@@ -246,11 +244,6 @@ static absl::StatusOr<MaybeOwningDeviceAddress> MemoryForAllocation(
   VLOG(3) << "buffer allocated " << buffer_size << " bytes [" << out->opaque()
           << "]";
 
-  // Since the output buffer and all the temporary buffers were written into
-  // by the JITed code, memory sanitizer has no way of knowing their memory was
-  // initialized. Mark them initialized so that memory sanitizer doesn't flag
-  // loads from these buffers.
-  ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(out->opaque(), buffer_size);
   return MaybeOwningDeviceAddress{std::move(out)};
 }
 
