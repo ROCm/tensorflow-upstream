@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
 #include "xla/debug_options_flags.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/xla.pb.h"
@@ -51,9 +52,9 @@ const char* const kAddModule = R"(
 int GetExpectedUnrollFactor(
     const stream_executor::DeviceDescription& device_description) {
   // The default unrolling factor is 4 (128 bit vector loads and stores), but
-  // CUDA 12.9+ supports 256 bit wide vector loads and stores on Blackwell
-  // hardware, therefore we expect an unrolling factor of 8.
-  if (device_description.cuda_compute_capability().IsBlackwell() &&
+  // CUDA 12.9+ supports 256 bit wide vector loads and stores on Blackwell and
+  // newer hardware, therefore we expect an unrolling factor of 8.
+  if (device_description.cuda_compute_capability().IsAtLeastBlackwell() &&
       device_description.compile_time_toolkit_version() >=
           stream_executor::SemanticVersion(12, 9, 0)) {
     return 8;
@@ -70,7 +71,7 @@ TEST_F(GpuUnrollingTest, UnrollDefaultTimes) {
   EXPECT_OK(CompileAndVerifyIr(
       std::move(hlo_module),
       absl::Substitute(MakePlatformSpecificLlvm(R"(
-; CHECK-LABEL: @{{[a-z_]*}}fusion
+; CHECK-LABEL: @wrapped_add
 ; CHECK-NOT: load float
 ; CHECK-NOT: store float
 ; CHECK: load <$0 x float>

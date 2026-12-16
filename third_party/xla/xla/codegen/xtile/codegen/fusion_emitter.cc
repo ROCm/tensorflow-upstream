@@ -101,7 +101,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
-namespace {
 
 using ::llvm::ArrayRef;
 using ::llvm::SmallVector;
@@ -117,12 +116,10 @@ namespace arith = ::mlir::arith;
 namespace stablehlo = ::mlir::stablehlo;
 namespace gpu = ::xla::gpu;
 
+namespace {
+
 // One tensor per result of a tiled HLO instruction.
 using EmittedResults = SmallVector<TensorValue, 1>;
-
-absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
-    EmitterContext& emitter_ctx, const gpu::TiledHloRegion& region,
-    absl::Span<const gpu::TiledHloInstruction* const> roots);
 
 absl::StatusOr<EmittedResults> EmitTiledHloInstruction(
     EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo);
@@ -362,8 +359,8 @@ absl::StatusOr<TensorValue> EmitAllReduce(
     SetCollectiveStrategy(all_reduce_op, *strategy);
   }
 
-  ABSL_RETURN_IF_ERROR(EmitReduceComputation(b, all_reduce->shape().element_type(),
-                                        all_reduce->to_apply(), all_reduce_op));
+  ABSL_RETURN_IF_ERROR(
+      EmitReduceComputation(b, all_reduce->to_apply(), all_reduce_op));
   return mlir::cast<TensorValue>(all_reduce_op.getResult(0));
 }
 
@@ -409,11 +406,6 @@ absl::StatusOr<EmittedResults> EmitReduceScatter(
     output_types.push_back(mlir::RankedTensorType::get(
         GetPaddedTileSizes(tile_sizes), output_element_type));
   }
-  // All operands share the reducer, so they share the element type.
-  const PrimitiveType element_type =
-      is_variadic ? reduce_scatter->shape().tuple_shapes(0).element_type()
-                  : reduce_scatter->shape().element_type();
-
   auto replica_groups_type = mlir::RankedTensorType::get(
       {static_cast<int64_t>(reduce_scatter->replica_groups().size()),
        static_cast<int64_t>(
@@ -430,8 +422,8 @@ absl::StatusOr<EmittedResults> EmitReduceScatter(
       b, mlir::TypeRange{output_types}, operands,
       reduce_scatter->scatter_dimension(), replica_groups_attr);
 
-  ABSL_RETURN_IF_ERROR(EmitReduceComputation(
-      b, element_type, reduce_scatter->to_apply(), reduce_scatter_op));
+  ABSL_RETURN_IF_ERROR(
+      EmitReduceComputation(b, reduce_scatter->to_apply(), reduce_scatter_op));
   EmittedResults results;
   results.reserve(num_outputs);
   for (Value result : reduce_scatter_op->getResults()) {
@@ -645,7 +637,7 @@ int64_t GetNumSequentialDimIds(const HloInstruction& hlo) {
 SmallVector<int64_t> GetSequentialDimIds(const HloInstruction& hlo) {
   int64_t num_sequential_dims = GetNumSequentialDimIds(hlo);
   SmallVector<int64_t> sequential_dim_ids;
-  int64_t output_rank = hlo.shape().dimensions().size();
+  int64_t output_rank = gpu::GetFirstShape(&hlo).dimensions().size();
   for (int64_t dim_id = output_rank, e = output_rank + num_sequential_dims;
        dim_id < e; ++dim_id) {
     sequential_dim_ids.push_back(dim_id);
@@ -665,7 +657,7 @@ absl::StatusOr<SmallVector<int64_t>> GetSequentialLoopIterationCounts(
   }
   const gpu::TilingSpace& tiling_space = tiled_hlo.tile().tiling_space();
 
-  int64_t output_rank = hlo.shape().dimensions().size();
+  int64_t output_rank = gpu::GetFirstShape(&hlo).dimensions().size();
   SmallVector<int64_t> loop_iteration_counts;
   for (int64_t dim_id : sequential_dim_ids) {
     const gpu::TilingSpace::DimensionInfo& dim_info =
@@ -2439,38 +2431,53 @@ absl::StatusOr<std::vector<TensorValue>> EmitScan(
   return results;
 }
 
-absl::StatusOr<TensorValue> EmitReduceWithNoRegion(
+absl::StatusOr<EmittedResults> EmitStablehloReduce(
+    ImplicitLocOpBuilder& b, const HloReduceInstruction& reduce_hlo,
+    mlir::ValueRange inputs, mlir::ValueRange init_values) {
+  stablehlo::ReduceOp reduction = stablehlo::ReduceOp::create(
+      b, inputs, init_values, reduce_hlo.dimensions());
+  ABSL_RETURN_IF_ERROR(EmitReduceComputation(b, reduce_hlo.to_apply(), reduction));
+  EmittedResults results;
+  for (Value result : reduction.getResults()) {
+    results.push_back(mlir::cast<TensorValue>(result));
+  }
+  return results;
+}
+
+absl::StatusOr<EmittedResults> EmitReduceWithNoRegion(
     EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo) {
   ImplicitLocOpBuilder& b = emitter_ctx.b();
   const HloReduceInstruction& reduce_hlo =
       *::xla::Cast<HloReduceInstruction>(tiled_hlo.hlo());
-  const gpu::TiledHloInstruction* tiled_input = tiled_hlo.operand(0);
-  TensorValue input_value = emitter_ctx.TiledHloToTensorValue(*tiled_input);
-  ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> mask_dim_bounds,
-                   tiled_input->tile().GetStaticTileSizes());
-  for (int64_t reduce_dim : reduce_hlo.dimensions()) {
-    mask_dim_bounds[reduce_dim] =
-        tiled_input->hlo()->shape().dimensions(reduce_dim);
+  const int64_t num_inputs = reduce_hlo.input_count();
+  SmallVector<Value> input_values;
+  SmallVector<Value> init_values;
+  for (int64_t i = 0; i < num_inputs; ++i) {
+    const gpu::TiledHloInstruction* tiled_input = tiled_hlo.operand(i);
+    ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> mask_dim_bounds,
+                     tiled_input->tile().GetStaticTileSizes());
+    for (int64_t reduce_dim : reduce_hlo.dimensions()) {
+      mask_dim_bounds[reduce_dim] =
+          tiled_input->hlo()->shape().dimensions(reduce_dim);
+    }
+    TensorValue init_value =
+        emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(num_inputs + i));
+    mlir::Value neutral_value = mlir::tensor::ExtractOp::create(b, init_value);
+    input_values.push_back(b.createOrFold<xtile::MaskOp>(
+        emitter_ctx.TiledHloToTensorValue(*tiled_input), mask_dim_bounds,
+        neutral_value));
+    init_values.push_back(init_value);
   }
-  TensorValue init_value =
-      emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(1));
-  mlir::Value neutral_value = mlir::tensor::ExtractOp::create(b, init_value);
-  input_value = mlir::cast<TensorValue>(b.createOrFold<xtile::MaskOp>(
-      input_value, mask_dim_bounds, neutral_value));
-  stablehlo::ReduceOp reduction = stablehlo::ReduceOp::create(
-      b, input_value, init_value, reduce_hlo.dimensions());
-  ABSL_RETURN_IF_ERROR(EmitReduceComputation(b, reduce_hlo.shape().element_type(),
-                                        tiled_hlo.hlo()->to_apply(),
-                                        reduction));
-  return mlir::cast<TensorValue>(reduction.getResult(0));
+  return EmitStablehloReduce(b, reduce_hlo, input_values, init_values);
 }
 
 // Emits a single element-wise accumulation step by binding the reduction
-// combiner parameters (Parameter 0: accumulator, Parameter 1: input tile)
-// to their concrete MLIR values and executing the combiner computation.
-absl::StatusOr<TensorValue> EmitCombinerStep(
+// combiner parameters (the accumulators, followed by the input tiles) to their
+// concrete MLIR values and executing the combiner computation. Returns one
+// value per reduce input.
+absl::StatusOr<mlir::scf::ValueVector> EmitCombinerStep(
     mlir::ImplicitLocOpBuilder& b, const HloReduceInstruction& reduce_hlo,
-    mlir::Value acc_value, TensorValue input_tile) {
+    mlir::ValueRange acc_values, absl::Span<const TensorValue> input_tiles) {
   absl::flat_hash_map<const HloInstruction*, TensorValue> region_values;
   std::vector<const HloInstruction*> to_emit;
   const HloComputation* combiner = reduce_hlo.to_apply();
@@ -2483,21 +2490,20 @@ absl::StatusOr<TensorValue> EmitCombinerStep(
       continue;
     }
     int64_t parameter_number = instr->parameter_number();
-    region_values[instr] = parameter_number < num_inputs
-                               ? mlir::cast<TensorValue>(acc_value)
-                               : input_tile;
+    region_values[instr] =
+        parameter_number < num_inputs
+            ? mlir::cast<TensorValue>(acc_values[parameter_number])
+            : input_tiles[parameter_number - num_inputs];
   }
-  // A combiner that only selects one of its parameters, e.g. the `(a, b) -> b`
-  // combiner of a "take last" reduction, has no instruction to emit. Such
-  // combiners have no neutral value and are rejected before codegen, so
-  // EmitScope reports an error for the empty instruction list.
-  return EmitScope(b, to_emit, region_values);
+  ABSL_RETURN_IF_ERROR(EmitScope(b, to_emit, region_values).status());
+  return GetComputationResults(*combiner, region_values);
 }
 
 // We perform tiled reduction by accumulating partial reduction results
 // element-wise across tiles along the reduction dimension, and then
-// performing a final reduction on the accumulated tile.
-absl::StatusOr<TensorValue> EmitReduceWithRegion(
+// performing a final reduction on the accumulated tile. A variadic reduction
+// carries one accumulator per input.
+absl::StatusOr<EmittedResults> EmitReduceWithRegion(
     EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo) {
   TF_RET_CHECK(tiled_hlo.hlo_regions().size() == 1)
       << "Expected exactly one HLO region in tiled reduction instruction: "
@@ -2506,25 +2512,30 @@ absl::StatusOr<TensorValue> EmitReduceWithRegion(
   auto& b = emitter_ctx.b();
   const HloReduceInstruction& reduce_hlo =
       *::xla::Cast<HloReduceInstruction>(tiled_hlo.hlo());
-  const gpu::TiledHloInstruction* tiled_input = tiled_hlo.operand(0);
-  const gpu::TiledHloInstruction* tiled_init = tiled_hlo.operand(1);
+  const int64_t num_inputs = reduce_hlo.input_count();
+  const llvm::ArrayRef<const gpu::TiledHloInstruction*> tiled_inputs =
+      tiled_hlo.operands().take_front(num_inputs);
 
-  TensorValue init_value = emitter_ctx.TiledHloToTensorValue(*tiled_init);
-
-  // N.B.: Our implementation initializes the loop accumulator using the HLO's
-  // reduction initial value. This assumes the initial value is also the
-  // mathematical neutral value (identity) of the reduction operation (e.g., 0.0
-  // for add, -inf for max). While this is almost always true in practice, it
-  // will produce incorrect results for HLOs where the initial value differs
-  // from the identity (e.g., `reduce(p0, init=1.0), to_apply=add`), because the
-  // initial value gets applied multiple times across tiled loop steps and the
-  // final reduction.
-  mlir::Value neutral_value = mlir::tensor::ExtractOp::create(b, init_value);
-
-  ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> input_tile_shape,
-                   tiled_input->tile().GetStaticTileSizes());
-
-  TensorValue accumulator = xtile::Splat(b, neutral_value, input_tile_shape);
+  // N.B.: Our implementation initializes the loop accumulators using the HLO's
+  // reduction initial values. This assumes that folding an initial value in
+  // more than once does not change the result (e.g. 0.0 for add, any value for
+  // max or argmax). While this is almost always true in practice, it will
+  // produce incorrect results otherwise (e.g. `reduce(p0, init=1.0),
+  // to_apply=add`), because the initial values get applied multiple times
+  // across tiled loop steps and the final reduction.
+  SmallVector<Value> init_values;
+  SmallVector<Value> neutral_values;
+  SmallVector<Value> accumulators;
+  for (int64_t i = 0; i < num_inputs; ++i) {
+    init_values.push_back(
+        emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(num_inputs + i)));
+    neutral_values.push_back(
+        mlir::tensor::ExtractOp::create(b, init_values.back()));
+    ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> input_tile_shape,
+                     tiled_inputs[i]->tile().GetStaticTileSizes());
+    accumulators.push_back(
+        xtile::Splat(b, neutral_values.back(), input_tile_shape));
+  }
 
   SmallVector<int64_t> sequential_dim_ids =
       GetSequentialDimIds(*tiled_hlo.hlo());
@@ -2547,7 +2558,7 @@ absl::StatusOr<TensorValue> EmitReduceWithRegion(
   absl::Status loop_nest_status = absl::OkStatus();
   mlir::scf::LoopNest loop_nest = mlir::scf::buildLoopNest(
       b, b.getLoc(), lbs, ubs, steps,
-      /*iterArgs=*/mlir::ValueRange{accumulator},
+      /*iterArgs=*/mlir::ValueRange(accumulators),
       [&](mlir::OpBuilder& loop_builder, mlir::Location loc,
           mlir::ValueRange ivs,
           mlir::ValueRange iter_args) -> mlir::scf::ValueVector {
@@ -2574,26 +2585,25 @@ absl::StatusOr<TensorValue> EmitReduceWithRegion(
           }
 
           ABSL_ASSIGN_OR_RETURN(
-              std::vector<TensorValue> results,
+              std::vector<TensorValue> input_tiles,
               EmitTiledComputation(emitter_ctx, tiled_hlo.hlo_regions().front(),
-                                   {tiled_input}));
-          TF_RET_CHECK(!results.empty())
-              << "EmitTiledComputation returned no results";
-          TensorValue input_tile = results[0];
+                                   tiled_inputs));
+          TF_RET_CHECK(input_tiles.size() == num_inputs)
+              << "EmitTiledComputation returned " << input_tiles.size()
+              << " results for " << num_inputs << " reduce inputs";
 
           for (int i = 0; i < sequential_dim_ids.size(); ++i) {
             int64_t reduce_dim = reduce_hlo.dimensions()[i];
             mlir::Value iv_i32 = Cast(nested_b, ivs[i], nested_b.getI32Type());
-            ABSL_ASSIGN_OR_RETURN(input_tile,
-                             MaskOperand(nested_b, *tiled_input, input_tile,
-                                         iv_i32, reduce_dim, neutral_value));
+            for (int64_t k = 0; k < num_inputs; ++k) {
+              ABSL_ASSIGN_OR_RETURN(
+                  input_tiles[k],
+                  MaskOperand(nested_b, *tiled_inputs[k], input_tiles[k],
+                              iv_i32, reduce_dim, neutral_values[k]));
+            }
           }
 
-          ABSL_ASSIGN_OR_RETURN(TensorValue combine_result,
-                           EmitCombinerStep(nested_b, reduce_hlo,
-                                            iter_args.front(), input_tile));
-
-          return mlir::scf::ValueVector{combine_result};
+          return EmitCombinerStep(nested_b, reduce_hlo, iter_args, input_tiles);
         };
 
         absl::StatusOr<mlir::scf::ValueVector> result = body();
@@ -2605,27 +2615,18 @@ absl::StatusOr<TensorValue> EmitReduceWithRegion(
       });
 
   ABSL_RETURN_IF_ERROR(loop_nest_status);
-  TF_RET_CHECK(!loop_nest.results.empty())
-      << "Loop nest builder for reduce did not return any results";
-  TensorValue loop_result = mlir::cast<TensorValue>(loop_nest.results.front());
-
-  stablehlo::ReduceOp reduction = stablehlo::ReduceOp::create(
-      b, loop_result, init_value, reduce_hlo.dimensions());
-  ABSL_RETURN_IF_ERROR(EmitReduceComputation(b, reduce_hlo.shape().element_type(),
-                                        reduce_hlo.to_apply(), reduction));
-  return mlir::cast<TensorValue>(reduction.getResult(0));
+  return EmitStablehloReduce(b, reduce_hlo, loop_nest.results, init_values);
 }
 
 // Emits a tiled reduction instruction, dispatching to loop-tiled reduction or
-// flat (untiled) reduction based on region configuration.
-absl::StatusOr<TensorValue> EmitReduce(
+// flat (untiled) reduction based on region configuration. Returns one result
+// per reduce input.
+absl::StatusOr<EmittedResults> EmitReduce(
     EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo) {
-  if (tiled_hlo.hlo()->operand_count() != 2) {
-    // Currently we only support reduce on one input.
-    // TODO(b/525357362): Add variadic support.
+  if (!CombinerResultsUseAccumulatorAndInput(*tiled_hlo.hlo()->to_apply())) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Only reduce with two operands is supported. Got ",
-                     tiled_hlo.hlo()->operand_count(), " operands."));
+        "Each result of the reduction computation has to depend on an "
+        "accumulator and an input.");
   }
   return tiled_hlo.hlo_regions().empty()
              ? EmitReduceWithNoRegion(emitter_ctx, tiled_hlo)
@@ -2787,6 +2788,182 @@ absl::StatusOr<EmittedResults> EmitTiledHloInstruction(
   return std::move(std::get<EmittedResults>(result));
 }
 
+struct RootInsertTarget {
+  Value buffer;
+  SmallVector<Value> offsets;
+};
+
+// Selects the peer output buffer from output_arg and shifts collective_dim by
+// rank * shard_size when root_hlo uses per-peer buffers.
+absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
+    EmitterContext& emitter_ctx, const HloInstruction& root_hlo,
+    int64_t output_index, const TileInfo& tile_info, Value output_arg) {
+  SmallVector<Value> offsets = llvm::to_vector(tile_info.offsets());
+  std::optional<RootPeerBufferInfo> peer_buf = GetRootPeerBufferInfo(
+      emitter_ctx.tiled_computation().tiling_space(), root_hlo);
+  if (!peer_buf.has_value()) {
+    return RootInsertTarget{output_arg, std::move(offsets)};
+  }
+
+  ImplicitLocOpBuilder& b = emitter_ctx.b();
+  xtile::EntryFuncOp fn = emitter_ctx.entry_func();
+  TF_RET_CHECK(fn.getHasRank());
+  auto dest_memref = mlir::dyn_cast<mlir::MemRefType>(output_arg.getType());
+  TF_RET_CHECK(dest_memref != nullptr && dest_memref.getRank() == 1 &&
+               dest_memref.getElementType().isInteger(64) &&
+               dest_memref.getDimSize(0) == peer_buf->world_size);
+  ABSL_ASSIGN_OR_RETURN(SmallVector<Value> peer_ids,
+                   emitter_ctx.EvaluateTilingParameters({CreateDimExpr(
+                       peer_buf->replica_dim_id.value(), b.getContext())}));
+  ABSL_ASSIGN_OR_RETURN(mlir::MemRefType spatial_memref_type,
+                   GetMemRefType(gpu::GetFirstShape(&root_hlo, output_index),
+                                 tile_info.storage_type()));
+  Value dest_buffer =
+      xtile::SelectBufferOp::create(b, spatial_memref_type, output_arg,
+                                    peer_ids[0], /*offset=*/mlir::Value());
+  TF_RET_CHECK(tile_info.storage_shape()[peer_buf->collective_dim] %
+                   peer_buf->world_size ==
+               0);
+  int64_t shard_size = tile_info.storage_shape()[peer_buf->collective_dim] /
+                       peer_buf->world_size;
+  TF_RET_CHECK(shard_size %
+                   tile_info.padded_tile_sizes()[peer_buf->collective_dim] ==
+               0);
+  Value rank_offset =
+      arith::MulIOp::create(b, fn.getRank(), MakeIndex(b, shard_size));
+  offsets[peer_buf->collective_dim] =
+      arith::AddIOp::create(b, offsets[peer_buf->collective_dim], rank_offset);
+  return RootInsertTarget{dest_buffer, std::move(offsets)};
+}
+
+// Emits the tiles of one program id: computes the tile offsets from
+// `schedule`, emits the fused computation and inserts the root tiles into
+// `output_buffers`. When a program id handles several tiles, the body goes into
+// an scf.for over them. Leaves the insertion point inside the emitted code.
+absl::Status EmitTilesForProgramId(
+    ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const gpu::TiledHloComputation& tiled_computation,
+    const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
+    ValueRange output_buffers, Value program_id, MLIRContext* mlir_context,
+    bool is_cpu) {
+  Value tile_id = program_id;
+  // If there are more than one tile per pid, we need to add a scf.for loop to
+  // iterate through the tiles.
+  int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
+  if (num_tiles_per_pid > 1) {
+    Value zero = arith::ConstantIndexOp::create(b, 0);
+    Value one = arith::ConstantIndexOp::create(b, 1);
+    SymbolicExpr pid_dim = CreateDimExpr(0, mlir_context);
+    SymbolicExpr num_tiles_expr =
+        CreateSymbolicConstant(schedule.num_tiles, mlir_context);
+    SymbolicExpr upper_bound_expr =
+        (num_tiles_expr - pid_dim * num_tiles_per_pid).min(num_tiles_per_pid);
+    SymbolicMap symbolic_map =
+        SymbolicMap::Get(mlir_context, /*num_dimensions=*/1, /*num_symbols=*/0,
+                         {upper_bound_expr});
+    Value upper_bound =
+        xla::ApplyIndexingOp::create(
+            b, ValueRange{program_id}, symbolic_map,
+            {IndexingMap::Variable{{0, schedule.num_pids - 1}, "pid"}},
+            /*range_vars=*/{})
+            .getResult(0);
+    auto for_op = mlir::scf::ForOp::create(b, zero, upper_bound, one);
+
+    tile_id = for_op.getInductionVar();
+    b.setInsertionPointToStart(for_op.getBody());
+  }
+  // Apply GROUP_SIZE L2 tile reordering for kRaggedNonContracting and
+  // kRaggedContracting ragged-dot fusions where
+  // BlockLevelFusionConfig.group_size > 1.  The remapping transforms the flat
+  // tile id to an L2-friendly tile coordinate before EmitterContext is
+  // constructed, so that all EvaluateTilingParameters calls automatically yield
+  // the reordered tile coordinates.
+  tile_id = ApplyGroupSizeTileIdRemapping(b, fusion, tile_id);
+  EmitterContext emitter_ctx{b,        &fusion, program_id,        tile_id,
+                             schedule, fn,      tiled_computation, is_cpu};
+
+  VLOG(2) << "EmitTiledComputation: " << tiled_computation.ToString();
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<ScopedSequentialDimBinding> fully_tiled_dim_bindings,
+      EmitFullyTiledSequentialDimensions(b, emitter_ctx, tiled_computation));
+  // Emit tiled scans first to open their loop and bind its induction variable,
+  // which epilogue instructions tiled along the scan dimension (e.g. an iota)
+  // depend on.
+  for (const gpu::TiledHloInstruction* tiled_hlo :
+       tiled_computation.tiled_root_region().instructions()) {
+    if (tiled_hlo->hlo()->opcode() == HloOpcode::kScan &&
+        !tiled_hlo->hlo_regions().empty()) {
+      ABSL_RETURN_IF_ERROR(
+          EmitRegionInstructionWithDependencies(
+              emitter_ctx, tiled_computation.tiled_root_region(), tiled_hlo)
+              .status());
+    }
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      auto results,
+      EmitTiledComputation(emitter_ctx, tiled_computation.tiled_root_region(),
+                           tiled_computation.roots()));
+  // A root writes one buffer per tile, i.e. per output.
+  TF_RET_CHECK(output_buffers.size() == results.size());
+  int64_t buffer_index = 0;
+  for (const gpu::TiledHloInstruction* root : tiled_computation.roots()) {
+    const int64_t num_outputs = root->tiles().size();
+    TF_RET_CHECK(emitter_ctx.TiledHloToTensorValues(*root).size() ==
+                 num_outputs)
+        << "Mismatch between tiles and emitted results for "
+        << root->hlo()->ToString();
+    for (int64_t output_index = 0; output_index < num_outputs;
+         ++output_index, ++buffer_index) {
+      ABSL_ASSIGN_OR_RETURN(auto tile_info,
+                       TileInfo::Construct(emitter_ctx, *root, output_index));
+      ABSL_ASSIGN_OR_RETURN(
+          RootInsertTarget target,
+          EmitRootInsertTarget(emitter_ctx, *root->hlo(), output_index,
+                               tile_info, output_buffers[buffer_index]));
+      xtile::InsertTileOp::create(b, results[buffer_index], target.buffer,
+                                  target.offsets, tile_info.padded_tile_sizes(),
+                                  tile_info.tile_strides());
+    }
+  }
+  // Close the loop of a tiled scan, see SetOpenScanLoop.
+  if (mlir::scf::ForOp for_op = emitter_ctx.open_scan_loop()) {
+    b.setInsertionPointToEnd(for_op.getBody());
+    mlir::scf::YieldOp::create(b, emitter_ctx.open_scan_carries());
+    emitter_ctx.ResetOpenScanLoop();
+  }
+  return absl::OkStatus();
+}
+
+absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
+                         const HloFusionInstruction& fusion,
+                         const gpu::TiledHloComputation& tiled_computation,
+                         const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
+                         MLIRContext* mlir_context, bool is_cpu) {
+  if (VLOG_IS_ON(6)) {
+    VLOG(6) << "Emitting XTile IR for fusion\n"
+            << ExtractInstructionIntoNewModule(fusion)->ToString();
+    VLOG(6) << "Tiled computation: \n" << tiled_computation.ToString();
+  }
+  b.setInsertionPointToStart(&fn.front());
+  Value program_id = fn.getProgramId();
+  // Record the bounds of the program id on the function argument. Otherwise
+  // they only live in the domains of the apply_indexing ops using it, and get
+  // lost when identity apply_indexing ops are folded.
+  fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
+                "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
+
+  const HloComputation* computation = fusion.fused_instructions_computation();
+  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(
+      b, fusion, tiled_computation, schedule, fn,
+      fn.getInputOutputBuffers().drop_front(computation->num_parameters()),
+      program_id, mlir_context, is_cpu));
+  b.setInsertionPointToEnd(&fn.front());
+  b.create<xtile::EntryFuncReturnOp>();
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
     EmitterContext& emitter_ctx, const gpu::TiledHloRegion& region,
     absl::Span<const gpu::TiledHloInstruction* const> roots) {
@@ -2804,7 +2981,8 @@ absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
   std::vector<TensorValue> results;
   results.reserve(roots.size());
   for (const auto* root : roots) {
-    results.push_back(emitter_ctx.TiledHloToTensorValue(*root));
+    absl::c_copy(emitter_ctx.TiledHloToTensorValues(*root),
+                 std::back_inserter(results));
   }
   VLOG(8) << "Emitted computation";
   return std::move(results);
@@ -3040,168 +3218,6 @@ Value ApplyGroupSizeTileIdRemapping(ImplicitLocOpBuilder& b,
   return arith::IndexCastOp::create(b, b.getIndexType(), remapped);
 }
 
-struct RootInsertTarget {
-  Value buffer;
-  SmallVector<Value> offsets;
-};
-
-// Selects the peer output buffer from output_arg and shifts collective_dim by
-// rank * shard_size when root_hlo uses per-peer buffers.
-absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
-    EmitterContext& emitter_ctx, const HloInstruction& root_hlo,
-    const TileInfo& tile_info, Value output_arg) {
-  SmallVector<Value> offsets = llvm::to_vector(tile_info.offsets());
-  std::optional<RootPeerBufferInfo> peer_buf = GetRootPeerBufferInfo(
-      emitter_ctx.tiled_computation().tiling_space(), root_hlo);
-  if (!peer_buf.has_value()) {
-    return RootInsertTarget{output_arg, std::move(offsets)};
-  }
-
-  ImplicitLocOpBuilder& b = emitter_ctx.b();
-  xtile::EntryFuncOp fn = emitter_ctx.entry_func();
-  TF_RET_CHECK(fn.getHasRank());
-  auto dest_memref = mlir::dyn_cast<mlir::MemRefType>(output_arg.getType());
-  TF_RET_CHECK(dest_memref != nullptr && dest_memref.getRank() == 1 &&
-               dest_memref.getElementType().isInteger(64) &&
-               dest_memref.getDimSize(0) == peer_buf->world_size);
-  ABSL_ASSIGN_OR_RETURN(SmallVector<Value> peer_ids,
-                   emitter_ctx.EvaluateTilingParameters({CreateDimExpr(
-                       peer_buf->replica_dim_id.value(), b.getContext())}));
-  ABSL_ASSIGN_OR_RETURN(mlir::MemRefType spatial_memref_type,
-                   GetMemRefType(root_hlo.shape(), tile_info.storage_type()));
-  Value dest_buffer =
-      xtile::SelectBufferOp::create(b, spatial_memref_type, output_arg,
-                                    peer_ids[0], /*offset=*/mlir::Value());
-  TF_RET_CHECK(tile_info.storage_shape()[peer_buf->collective_dim] %
-                   peer_buf->world_size ==
-               0);
-  int64_t shard_size = tile_info.storage_shape()[peer_buf->collective_dim] /
-                       peer_buf->world_size;
-  TF_RET_CHECK(shard_size %
-                   tile_info.padded_tile_sizes()[peer_buf->collective_dim] ==
-               0);
-  Value rank_offset =
-      arith::MulIOp::create(b, fn.getRank(), MakeIndex(b, shard_size));
-  offsets[peer_buf->collective_dim] =
-      arith::AddIOp::create(b, offsets[peer_buf->collective_dim], rank_offset);
-  return RootInsertTarget{dest_buffer, std::move(offsets)};
-}
-
-// Emits the tiles of one program id: computes the tile offsets from
-// `schedule`, emits the fused computation and inserts the root tiles into
-// `output_buffers`. When a program id handles several tiles, the body goes into
-// an scf.for over them. Leaves the insertion point inside the emitted code.
-absl::Status EmitTilesForProgramId(
-    ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
-    const gpu::TiledHloComputation& tiled_computation,
-    const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
-    ValueRange output_buffers, Value program_id, MLIRContext* mlir_context,
-    bool is_cpu) {
-  Value tile_id = program_id;
-  // If there are more than one tile per pid, we need to add a scf.for loop to
-  // iterate through the tiles.
-  int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
-  if (num_tiles_per_pid > 1) {
-    Value zero = arith::ConstantIndexOp::create(b, 0);
-    Value one = arith::ConstantIndexOp::create(b, 1);
-    SymbolicExpr pid_dim = CreateDimExpr(0, mlir_context);
-    SymbolicExpr num_tiles_expr =
-        CreateSymbolicConstant(schedule.num_tiles, mlir_context);
-    SymbolicExpr upper_bound_expr =
-        (num_tiles_expr - pid_dim * num_tiles_per_pid).min(num_tiles_per_pid);
-    SymbolicMap symbolic_map =
-        SymbolicMap::Get(mlir_context, /*num_dimensions=*/1, /*num_symbols=*/0,
-                         {upper_bound_expr});
-    Value upper_bound =
-        xla::ApplyIndexingOp::create(
-            b, ValueRange{program_id}, symbolic_map,
-            {IndexingMap::Variable{{0, schedule.num_pids - 1}, "pid"}},
-            /*range_vars=*/{})
-            .getResult(0);
-    auto for_op = mlir::scf::ForOp::create(b, zero, upper_bound, one);
-
-    tile_id = for_op.getInductionVar();
-    b.setInsertionPointToStart(for_op.getBody());
-  }
-  // Apply GROUP_SIZE L2 tile reordering for kRaggedNonContracting and
-  // kRaggedContracting ragged-dot fusions where
-  // BlockLevelFusionConfig.group_size > 1.  The remapping transforms the flat
-  // tile id to an L2-friendly tile coordinate before EmitterContext is
-  // constructed, so that all EvaluateTilingParameters calls automatically yield
-  // the reordered tile coordinates.
-  tile_id = ApplyGroupSizeTileIdRemapping(b, fusion, tile_id);
-  EmitterContext emitter_ctx{b,        &fusion, program_id,        tile_id,
-                             schedule, fn,      tiled_computation, is_cpu};
-
-  VLOG(2) << "EmitTiledComputation: " << tiled_computation.ToString();
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<ScopedSequentialDimBinding> fully_tiled_dim_bindings,
-      EmitFullyTiledSequentialDimensions(b, emitter_ctx, tiled_computation));
-  // Emit tiled scans first to open their loop and bind its induction variable,
-  // which epilogue instructions tiled along the scan dimension (e.g. an iota)
-  // depend on.
-  for (const gpu::TiledHloInstruction* tiled_hlo :
-       tiled_computation.tiled_root_region().instructions()) {
-    if (tiled_hlo->hlo()->opcode() == HloOpcode::kScan &&
-        !tiled_hlo->hlo_regions().empty()) {
-      ABSL_RETURN_IF_ERROR(
-          EmitRegionInstructionWithDependencies(
-              emitter_ctx, tiled_computation.tiled_root_region(), tiled_hlo)
-              .status());
-    }
-  }
-  ABSL_ASSIGN_OR_RETURN(
-      auto results,
-      EmitTiledComputation(emitter_ctx, tiled_computation.tiled_root_region(),
-                           tiled_computation.roots()));
-  TF_RET_CHECK(output_buffers.size() == tiled_computation.roots().size());
-  for (const auto& [root, result, arg] :
-       llvm::zip(tiled_computation.roots(), results, output_buffers)) {
-    ABSL_ASSIGN_OR_RETURN(auto tile_info, TileInfo::Construct(emitter_ctx, *root));
-    ABSL_ASSIGN_OR_RETURN(
-        RootInsertTarget target,
-        EmitRootInsertTarget(emitter_ctx, *root->hlo(), tile_info, arg));
-    xtile::InsertTileOp::create(b, result, target.buffer, target.offsets,
-                                tile_info.padded_tile_sizes(),
-                                tile_info.tile_strides());
-  }
-  // Close the loop of a tiled scan, see SetOpenScanLoop.
-  if (mlir::scf::ForOp for_op = emitter_ctx.open_scan_loop()) {
-    b.setInsertionPointToEnd(for_op.getBody());
-    mlir::scf::YieldOp::create(b, emitter_ctx.open_scan_carries());
-    emitter_ctx.ResetOpenScanLoop();
-  }
-  return absl::OkStatus();
-}
-
-absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
-                         const HloFusionInstruction& fusion,
-                         const gpu::TiledHloComputation& tiled_computation,
-                         const gpu::Schedule& schedule, xtile::EntryFuncOp fn,
-                         MLIRContext* mlir_context, bool is_cpu) {
-  if (VLOG_IS_ON(6)) {
-    VLOG(6) << "Emitting XTile IR for fusion\n"
-            << ExtractInstructionIntoNewModule(fusion)->ToString();
-    VLOG(6) << "Tiled computation: \n" << tiled_computation.ToString();
-  }
-  b.setInsertionPointToStart(&fn.front());
-  Value program_id = fn.getProgramId();
-  // Record the bounds of the program id on the function argument. Otherwise
-  // they only live in the domains of the apply_indexing ops using it, and get
-  // lost when identity apply_indexing ops are folded.
-  fn.setArgAttr(mlir::cast<mlir::BlockArgument>(program_id).getArgNumber(),
-                "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
-
-  const HloComputation* computation = fusion.fused_instructions_computation();
-  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(
-      b, fusion, tiled_computation, schedule, fn,
-      fn.getInputOutputBuffers().drop_front(computation->num_parameters()),
-      program_id, mlir_context, is_cpu));
-  b.setInsertionPointToEnd(&fn.front());
-  b.create<xtile::EntryFuncReturnOp>();
-  return absl::OkStatus();
-}
-
 // TODO(b/447133106): Contrary to the name, this function still does a lot of
 // triton specific things. It should be migrated to use non-triton specific
 // utilities.
@@ -3266,8 +3282,6 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModuleWithBody(
   }
   return xtile_module;
 }
-
-}  // namespace
 
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,

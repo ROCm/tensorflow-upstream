@@ -425,6 +425,7 @@ cc_library(
         "//tensorflow/compiler/mlir/tensorflow:tensorflow_types",
         "//tensorflow/compiler/tf2xla:xla_op_registry",
         "//tensorflow/core:framework",
+        "//tensorflow/core:protos_all_cc",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
@@ -454,40 +455,6 @@ tf_cc_test(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
         "@xla//xla/tsl/platform:statusor",
-    ],
-)
-
-cc_library(
-    name = "legalization_op_config",
-    srcs = ["legalization_op_config.cc"],
-    hdrs = ["legalization_op_config.h"],
-    visibility = [
-        "//tensorflow/compiler/mlir/tensorflow/transforms:__pkg__",
-        "//tensorflow/compiler/mlir/tf2xla/internal:__subpackages__",
-    ],
-    deps = [
-        "//tensorflow/compiler/mlir/tensorflow",
-        "//tensorflow/compiler/mlir/tensorflow:tpu_embedding_ops_registry",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:Support",
-    ],
-)
-
-tf_cc_test(
-    name = "legalization_op_config_test",
-    srcs = ["legalization_op_config_test.cc"],
-    deps = [
-        ":legalization_op_config",
-        ":legalize_tf",
-        "//tensorflow/compiler/jit",
-        "//tensorflow/compiler/mlir:register_common_dialects",
-        "//tensorflow/compiler/mlir/tensorflow",
-        "//tensorflow/compiler/tf2xla:xla_op_registry",
-        "//tensorflow/compiler/tf2xla/kernels:xla_ops",
-        "//tensorflow/core:protos_all_cc",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Support",
     ],
 )
 
