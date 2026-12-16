@@ -2377,7 +2377,6 @@ tf_cc_test(
         ":debug_ops",
         ":ops_testutil",
         ":ops_util",
-        "//tensorflow/core:core_cpu",
         "//tensorflow/core:debug_ops_op_lib",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
@@ -2387,6 +2386,7 @@ tf_cc_test(
         "//tensorflow/core:testlib",
         "//tensorflow/core/debug:debug_io_utils",
         "//tensorflow/core/debug:debug_node_key",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -6043,7 +6043,14 @@ tf_kernel_library(
         ":scatter_nd_util",
         ":training_op_helpers",
         ":variable_ops",
-    ],
+        "//tensorflow/core/util:bad_indices_policy",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ] + if_cuda_or_rocm([
+        "//tensorflow/core/platform:stream_executor",
+    ]),
 )
 
 tf_kernel_library(

@@ -45,15 +45,16 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/bitcast_utils.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/analysis/shape_tracker.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -146,6 +147,33 @@ const HloInstruction* SkipBitcasts(const HloInstruction* hlo) {
   return hlo;
 }
 
+// Number of users of `hlo`, not counting the root tuple of its computation,
+// which only passes the buffer through (loop-carried values in loop bodies).
+int64_t UserCountIgnoringRootTuple(const HloInstruction* hlo) {
+  const HloInstruction* root = hlo->parent()->root_instruction();
+  return absl::c_count_if(hlo->users(), [&](const HloInstruction* user) {
+    return user != root || user->opcode() != HloOpcode::kTuple;
+  });
+}
+
+// Tells if `operand` reads a buffer that already exists (a parameter, a
+// constant, or a tuple element of a parameter, as in loop bodies) through
+// bitcasts, reshapes and dynamic slices, all of which GemmFusion fuses anyway.
+// Every instruction on the way must have a single user.
+bool IsSingleUserBufferRead(const HloInstruction* operand) {
+  while (operand->user_count() == 1 &&
+         HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape,
+                          HloOpcode::kDynamicSlice>(operand)) {
+    operand = operand->operand(0);
+  }
+  if (HloPredicateIsOp<HloOpcode::kParameter, HloOpcode::kConstant>(operand)) {
+    return operand->user_count() == 1;
+  }
+  return operand->opcode() == HloOpcode::kGetTupleElement &&
+         operand->operand(0)->opcode() == HloOpcode::kParameter &&
+         UserCountIgnoringRootTuple(operand) == 1;
+}
+
 // Tells that fusing an instruction as an input is efficient.
 bool IsInputWorthFusing(const HloInstruction& hlo) {
   std::optional<int64_t> input_minus_output_bytes = InputMinusOutputBytes(hlo);
@@ -197,7 +225,7 @@ bool IsInputWorthFusing(const HloInstruction& hlo) {
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(0))) &&
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(1)));
   }
-  return hlo_query::AllOperandsAreParametersOrConstantsWithSingleUser(hlo);
+  return absl::c_all_of(hlo.operands(), IsSingleUserBufferRead);
 }
 
 // Tells that fusing an instruction as an output is efficient.

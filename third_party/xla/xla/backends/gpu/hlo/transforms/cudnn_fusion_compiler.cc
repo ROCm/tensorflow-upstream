@@ -41,12 +41,14 @@ limitations under the License.
 #include "third_party/cudnn_frontend/include/cudnn_frontend_utils.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend_version.h"
 #include "third_party/gpus/cudnn/cudnn_version.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/compiled_cudnn_graph_cache.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_gemm_dimensions.h"
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
@@ -63,7 +65,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cudnn_support_utils.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/matmul_indexing_utils.h"
@@ -485,8 +486,8 @@ class ConvDimensionAdapter {
     ConvolutionKind convolution_kind =
         DynCast<HloConvolutionInstruction>(maybe_conv)->convolution_kind();
     if (convolution_kind == CONVOLUTION_KIND_UNSET) {
-      LOG(ERROR) << "Conv kind is not set.";
-      return std::nullopt;
+      return absl::UnimplementedError(absl::StrCat(
+          "Conv kind is not set for instruction: ", maybe_conv->ToString()));
     }
 
     ConvolutionDimensionNumbers dnums_for_layout =
