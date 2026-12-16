@@ -42,10 +42,13 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/bitcast_utils.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
+#include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/codegen/tiling/tile.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
@@ -67,7 +70,6 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
-#include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -145,6 +147,33 @@ const HloInstruction* SkipBitcasts(const HloInstruction* hlo) {
   return hlo;
 }
 
+// Number of users of `hlo`, not counting the root tuple of its computation,
+// which only passes the buffer through (loop-carried values in loop bodies).
+int64_t UserCountIgnoringRootTuple(const HloInstruction* hlo) {
+  const HloInstruction* root = hlo->parent()->root_instruction();
+  return absl::c_count_if(hlo->users(), [&](const HloInstruction* user) {
+    return user != root || user->opcode() != HloOpcode::kTuple;
+  });
+}
+
+// Tells if `operand` reads a buffer that already exists (a parameter, a
+// constant, or a tuple element of a parameter, as in loop bodies) through
+// bitcasts, reshapes and dynamic slices, all of which GemmFusion fuses anyway.
+// Every instruction on the way must have a single user.
+bool IsSingleUserBufferRead(const HloInstruction* operand) {
+  while (operand->user_count() == 1 &&
+         HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape,
+                          HloOpcode::kDynamicSlice>(operand)) {
+    operand = operand->operand(0);
+  }
+  if (HloPredicateIsOp<HloOpcode::kParameter, HloOpcode::kConstant>(operand)) {
+    return operand->user_count() == 1;
+  }
+  return operand->opcode() == HloOpcode::kGetTupleElement &&
+         operand->operand(0)->opcode() == HloOpcode::kParameter &&
+         UserCountIgnoringRootTuple(operand) == 1;
+}
+
 // Tells that fusing an instruction as an input is efficient.
 bool IsInputWorthFusing(const HloInstruction& hlo) {
   std::optional<int64_t> input_minus_output_bytes = InputMinusOutputBytes(hlo);
@@ -196,7 +225,7 @@ bool IsInputWorthFusing(const HloInstruction& hlo) {
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(0))) &&
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(1)));
   }
-  return hlo_query::AllOperandsAreParametersOrConstantsWithSingleUser(hlo);
+  return absl::c_all_of(hlo.operands(), IsSingleUserBufferRead);
 }
 
 // Tells that fusing an instruction as an output is efficient.
@@ -1229,6 +1258,43 @@ std::optional<ShapeTracker> ComputeUserTracker(
   return std::nullopt;
 }
 
+bool DependsOnInstruction(const HloInstruction* root,
+                          const HloInstruction* target) {
+  absl::flat_hash_set<const HloInstruction*> visited;
+  std::vector<const HloInstruction*> worklist = {root};
+  while (!worklist.empty()) {
+    const HloInstruction* curr = worklist.back();
+    worklist.pop_back();
+    if (curr == target) {
+      return true;
+    }
+    if (!visited.insert(curr).second) {
+      continue;
+    }
+    for (const HloInstruction* operand : curr->operands()) {
+      worklist.push_back(operand);
+    }
+  }
+  return false;
+}
+
+bool IsUnaryChainOfEffectiveParamOrConst(const HloInstruction& instr) {
+  const HloInstruction* curr = &instr;
+  while (true) {
+    if (curr->opcode() == HloOpcode::kConstant ||
+        hlo_query::IsEffectiveParameter(*curr)) {
+      return true;
+    }
+    if (curr->operand_count() == 1 &&
+        (curr->IsElementwise() ||
+         HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(curr))) {
+      curr = curr->operand(0);
+      continue;
+    }
+    return false;
+  }
+}
+
 FusionDecision ShouldFuseUser(const HloInstruction* user,
                               const HloInstruction& original_user,
                               const HloInstruction* fusion,
@@ -1253,16 +1319,21 @@ FusionDecision ShouldFuseUser(const HloInstruction* user,
     if (i == src_operand_index) {
       continue;
     }
-    // Currently only
+    const HloInstruction* stripped = SkipBitcasts(operand);
+    // Currently only:
     //  - effective parameters
-    //  - broadcasts of effective parameters
-    //  - broadcasts of scalars
-    // are accepted as other inputs of non-unary operations in
-    // the output fusion.
-    if ((operand->opcode() == HloOpcode::kBroadcast &&
-         (ShapeUtil::IsScalar(operand->operand(0)->shape()) ||
-          hlo_query::IsEffectiveParameter(*operand->operand(0)))) ||
-        hlo_query::IsEffectiveParameter(*operand)) {
+    //  - broadcasts of scalars or unary chains of effective
+    //    parameters/constants (optionally bitcasted)
+    //  - elementwise residual operands of kAdd that do not depend on `fusion`
+    // are accepted as other inputs of non-unary operations in the output
+    // fusion.
+    if (hlo_query::IsEffectiveParameter(*operand) ||
+        (stripped->opcode() == HloOpcode::kBroadcast &&
+         (IsUnaryChainOfEffectiveParamOrConst(*stripped->operand(0)) ||
+          (ShapeUtil::IsScalar(stripped->operand(0)->shape()) &&
+           !DependsOnInstruction(stripped->operand(0), fusion)))) ||
+        (user->opcode() == HloOpcode::kAdd && stripped->IsElementwise() &&
+         !DependsOnInstruction(operand, fusion))) {
       continue;
     }
     return FusionDecision::Forbid(
