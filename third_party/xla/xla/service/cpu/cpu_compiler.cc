@@ -76,11 +76,15 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/constant_allocation.h"
+#include "xla/backends/cpu/core/backend_config.pb.h"
+#include "xla/backends/cpu/core/cpu_options.h"
+#include "xla/backends/cpu/core/metrics.h"
 #include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/cpu/thunk_emitter/thunk_emitter.h"
 #include "xla/backends/cpu/transforms/collectives/all_reduce_combiner.h"
 #include "xla/backends/cpu/transforms/conv_canonicalization.h"
 #include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
@@ -94,7 +98,6 @@ limitations under the License.
 #include "xla/backends/cpu/ynn_support.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
-#include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -107,6 +110,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/change_op_data_type.h"
+#include "xla/hlo/transforms/collectives/all_gather_combiner.h"
 #include "xla/hlo/transforms/collectives/all_reduce_promotion.h"
 #include "xla/hlo/transforms/collectives/all_to_all_decomposer.h"
 #include "xla/hlo/transforms/collectives/async_collective_custom_call_rewriter.h"
@@ -185,23 +189,18 @@ limitations under the License.
 #include "xla/hlo/transforms/while_loop_invariant_code_motion.h"
 #include "xla/hlo/transforms/while_loop_trip_count_annotator.h"
 #include "xla/literal_pool.h"
-#include "xla/map_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/cpu_float_support.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
-#include "xla/service/cpu/metrics.h"
 #include "xla/service/cpu/orc_function_library_loader.h"
-#include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
 #include "xla/service/dump.h"
 #include "xla/service/dynamic_dimension_inference.h"
@@ -223,7 +222,6 @@ limitations under the License.
 #include "xla/service/xla_transform.h"
 #include "xla/shape.h"
 #include "xla/shape_pool.h"
-#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/host/host_platform_id.h"
 #include "xla/stream_executor/platform.h"
@@ -244,10 +242,10 @@ limitations under the License.
 #endif
 
 #ifdef XLA_ONEDNN
+#include "xla/backends/cpu/libraries/onednn/onednn_float_support.h"
 #include "xla/backends/cpu/transforms/onednn_contraction_rewriter.h"
 #include "xla/backends/cpu/transforms/onednn_ops_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/simplify_fp_conversions.h"
-#include "xla/service/cpu/onednn_float_support.h"
 #endif  // XLA_ONEDNN
 
 namespace xla {
@@ -513,13 +511,6 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   async_collective_pipeline.AddPass<AsyncCollectiveReplacer>(acr_config);
   ABSL_RETURN_IF_ERROR(async_collective_pipeline.Run(module).status());
 
-  // Strip memory placement annotations early before SPMD partitioner runs.
-  {
-    HloPassPipeline pre_spmd_pipeline("pre-spmd-partitioner");
-    pre_spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>();
-    ABSL_RETURN_IF_ERROR(pre_spmd_pipeline.Run(module).status());
-  }
-
   if (num_partitions > 1) {
     if (!module->config().use_spmd_partitioning()) {
       return InvalidArgument(
@@ -532,11 +523,15 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
     AddHloVerifier(&spmd_pipeline);
     spmd_pipeline.AddPass<FlattenCallGraph>();
     spmd_pipeline.AddPass<CallInliner>();
-    spmd_pipeline.AddPass<ZeroSizedHloElimination>();
-    spmd_pipeline.AddPass<ConditionalCanonicalizer>();
     if (use_shardy_partitioner) {
       spmd_pipeline.AddPass<sdy::ShardyXLA>();
+      spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>(
+          StripMemoryPlacementAnnotations::ShardingMode::
+              kPostShardingPropagation);
+      spmd_pipeline.AddPass<ZeroSizedHloElimination>();
     } else {
+      spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>();
+      spmd_pipeline.AddPass<ZeroSizedHloElimination>();
       spmd_pipeline.AddPass<ShardingPropagation>(
           /*is_spmd=*/true, /*propagate_metadata=*/false);
     }
@@ -576,6 +571,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
       sharding_removal_pipeline.AddPass<sdy::ShardyXLA>(
           /*runSdyShardingPropagation=*/false);
     }
+    sharding_removal_pipeline.AddPass<StripMemoryPlacementAnnotations>();
     sharding_removal_pipeline.AddPass<ControlDepRewriter>();
     sharding_removal_pipeline.AddPass<NullaryFunctionWrapInliner>();
     sharding_removal_pipeline.AddPass<HloDCE>();
@@ -1034,6 +1030,15 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
   constexpr int64_t kCombineBytes = std::numeric_limits<int64_t>::max();
   constexpr int64_t kCombineCount = 256;
   pipeline.AddPass<CpuAllReduceCombiner>(kCombineBytes, kCombineCount);
+  const int64_t all_gather_threshold =
+      module->config()
+          .debug_options()
+          .xla_cpu_all_gather_combine_threshold_bytes();
+  if (all_gather_threshold > 0) {
+    pipeline.AddPass<AllGatherCombiner>(all_gather_threshold,
+                                        /*combine_threshold_count=*/64,
+                                        /*combine_by_dim=*/true);
+  }
   pipeline.AddPass<TupleSimplifier>();
 
   // The LayoutAssignment pass may leave behind kCopy instructions which are
@@ -1496,6 +1501,14 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
 
   std::unique_ptr<LlvmMultipleModuleCompiler> llvm_module_compiler;
 
+  std::optional<CompilationResultProto::SanitizerOptions> sanitizer_options;
+  if (ir_compiler->options().msan_enabled) {
+    sanitizer_options.emplace();
+    sanitizer_options->set_msan_enabled(true);
+    sanitizer_options->set_msan_track_origins(
+        ir_compiler->options().msan_track_origins);
+  }
+
   // We don't want to JIT in AOT compilation mode.
   if (!is_aot_compilation) {
     // Options for orchestrating the JIT compilation process.
@@ -1664,6 +1677,11 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
         return std::move(*llvm_module_compiler).Compile(compiled_symbols);
       }));
 
+  if (function_library != nullptr) {
+    function_library->set_is_msan_instrumented(
+        sanitizer_options.has_value() && sanitizer_options->msan_enabled());
+  }
+
   // Create constant allocations from the buffer assignment.
   ABSL_ASSIGN_OR_RETURN(std::vector<ConstantAllocation> constants,
                    CreateConstantAllocations(*assignment));
@@ -1698,6 +1716,10 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
   // export them to AOT compilation result.
   cpu_executable->set_symbol_type_id_to_function_type_id(
       symbol_type_id_to_function_type_id);
+
+  if (sanitizer_options.has_value()) {
+    cpu_executable->set_sanitizer_options(std::move(*sanitizer_options));
+  }
 
   if (embed_ir_in_executable) {
     cpu_executable->set_ir_module_string(ir_module_string);
@@ -1801,6 +1823,12 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
   const CpuAotCompilationOptions& options =
       static_cast<const CpuAotCompilationOptions&>(aot_options);
+  if (options.sanitize_memory_track_origins() < 0 ||
+      options.sanitize_memory_track_origins() > 2) {
+    return InvalidArgument(
+        "sanitize_memory_track_origins must be 0, 1 or 2; got %d",
+        options.sanitize_memory_track_origins());
+  }
   // Like the JIT path, let callers cross-compile without initializing the LLVM
   // targets themselves.
   IrCompiler::InitializeTargets();
@@ -1960,7 +1988,8 @@ CpuCompiler::CompileAheadOfTimeThunks(
       cpu_executable->get_compiled_symbols_proto(), thunk_sequence,
       std::move(*cpu_executable).consume_function_library(),
       cpu_executable->target_machine_options().ToProto(),
-      target_machine->createDataLayout().getStringRepresentation());
+      target_machine->createDataLayout().getStringRepresentation(),
+      cpu_executable->sanitizer_options());
 }
 
 se::Platform::Id CpuCompiler::PlatformId() const {
@@ -2006,7 +2035,7 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> CpuCompiler::Export(
       std::move(compiled_symbols_proto), *thunk_sequence,
       std::move(function_library),
       cpu_executable->target_machine_options().ToProto(),
-      cpu_executable->data_layout());
+      cpu_executable->data_layout(), cpu_executable->sanitizer_options());
 }
 
 absl::StatusOr<std::unique_ptr<CompiledModule>>
