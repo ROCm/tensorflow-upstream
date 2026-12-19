@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
@@ -85,7 +86,6 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -1227,6 +1227,9 @@ uint64_t ChooseClusterSize(const se::DeviceDescription& device_info,
 
 AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
                                    ThunkEmitterContext* thunk_emitter_context) {
+  if (sort->is_stable()) {
+    return Internal("Stable sort not supported. Did stable-sort-expander run?");
+  }
   std::string op_name(sort->name());
 
   int64_t dimension_to_sort = sort->sort_dimension();

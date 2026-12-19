@@ -100,11 +100,6 @@ xla_cc_test(
     ],
 )
 
-alias(
-    name = "tracked_cpu_device_buffer_test",
-    actual = ":cpu_device_memory_test",
-)
-
 cc_library(
     name = "abstract_cpu_buffer",
     srcs = [
@@ -136,7 +131,6 @@ cc_library(
         "//xla/pjrt:utils",
         "//xla/service:shaped_buffer",
         "//xla/service/cpu:cpu_executable",
-        "//xla/service/cpu:cpu_xfeed",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/concurrency:ref_count",
@@ -199,6 +193,7 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_executor",
         "//xla/backends/cpu/runtime:xfeed_manager",
         "//xla/backends/cpu/runtime/thunk_serdes:all_thunk_serdes",  # buildcleaner: keep
+        "//xla/backends/cpu/runtime/transfer_manager:cpu_xfeed",
         "//xla/client:executable_build_options",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
@@ -252,7 +247,6 @@ cc_library(
         "//xla/service/cpu:cpu_compiler_pure",
         "//xla/service/cpu:cpu_executable",
         "//xla/service/cpu:cpu_executable_run_options",
-        "//xla/service/cpu:cpu_xfeed",
         "//xla/service/llvm_ir:llvm_command_line_options",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
@@ -300,6 +294,8 @@ xla_cc_test(
         "//xla:types",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
+        "//xla/backends/cpu/collectives:in_process_collectives",
         "//xla/ffi",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/parser:hlo_parser",
@@ -314,7 +310,9 @@ xla_cc_test(
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/pjrt/plugin/xla_cpu:cpu_execute_options",
         "//xla/pjrt/plugin/xla_cpu:cpu_memory",
+        "//xla/pjrt/plugin/xla_cpu:cpu_topology",
         "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
+        "//xla/service:device_assignment",
         "//xla/service:hlo_proto_cc",
         "//xla/tests:literal_test_util",
         "//xla/tsl/lib/core:status_test_util",
@@ -325,10 +323,13 @@ xla_cc_test(
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_benchmark",
         "//xla/tsl/platform:test_main",
+        "//xla/tsl/testing:temporary_directory",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",

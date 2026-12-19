@@ -73,6 +73,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
 #include "xla/backends/gpu/codegen/nested_kernel_utils.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
@@ -99,7 +100,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
@@ -531,10 +531,14 @@ NestedKernelSpec BuildNestedKernelSpecImpl(
             spec.input_arg_indices[operand->parameter_number()]);
         continue;
       }
+      const HloInstruction* unwrapped = operand;
+      while (unwrapped->opcode() == HloOpcode::kBitcast) {
+        unwrapped = unwrapped->operand(0);
+      }
 
       CHECK(spec.kind == NestedKernelSpec::Kind::kPhased);
       auto [prod_inst, prod_shape_index] =
-          operand->LatestNonGteAncestorAndIndex();
+          unwrapped->LatestNonGteAncestorAndIndex();
       CHECK(absl::c_any_of(spec.children, [&](const NestedKernelSpec& c) {
         return c.fusion == prod_inst;
       }));
@@ -742,6 +746,12 @@ absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
 
   mlir::Block* entry_block = entry_function.addEntryBlock();
   b.setInsertionPointToStart(entry_block);
+
+  if (IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   device_info_.gpu_compute_capability())) {
+    mlir::NVVM::GriddepcontrolOp::create(b,
+                                         mlir::NVVM::GridDepActionKind::wait);
+  }
 
   // Add unrealized casts to LLVM pointers to be used when calling leaf kernels
   // as llvm functions.

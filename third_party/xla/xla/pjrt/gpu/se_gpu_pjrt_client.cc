@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -92,6 +93,7 @@ limitations under the License.
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/host_to_device_transfer_manager.h"
+#include "xla/pjrt/linearize_throttler.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -938,7 +940,9 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
                 auto* local_device = se_raw_buffer->local_device();
                 auto* executor = absl::down_cast<se::gpu::GpuExecutor*>(
                     local_device->executor());
-                auto* stream = local_device->GetDeviceToDeviceStream();
+                auto* stream = local_device->num_ready_d2d_streams() > 0
+                                   ? local_device->GetReadyCopyStream()
+                                   : local_device->GetDeviceToDeviceStream();
 
                 auto mem = se_raw_buffer->device_buffer()->mem();
                 const size_t size = se_raw_buffer->GetOnDeviceSizeInBytes();
@@ -1141,7 +1145,9 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
   // All buffers are on the same device.
   LocalDeviceState* local_device =
       raw_buffers[0]->down_cast<PjRtStreamExecutorRawBuffer>()->local_device();
-  se::Stream* stream = local_device->GetDeviceToDeviceStream();
+  se::Stream* stream = local_device->num_ready_d2d_streams() > 0
+                           ? local_device->GetReadyCopyStream()
+                           : local_device->GetDeviceToDeviceStream();
 
   std::vector<BufferSequencingEventRef> buffer_sequencing_events;
   buffer_sequencing_events.reserve(buffers.size());
@@ -1600,6 +1606,22 @@ void RegisterDistributedDeviceErrorListener(
       });
 }
 
+// Resolves the share of device-to-device copy streams reserved for ready
+// transfers: XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION if it is set, otherwise
+// `option`. Falls back to `option` if the environment variable is invalid.
+double ResolveReadyD2dStreamFraction(double option) {
+  float fraction = static_cast<float>(option);
+  // `ReadFloatFromEnvVar` keeps `option` when the variable is unset.
+  absl::Status status = tsl::ReadFloatFromEnvVar(
+      "XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION", fraction, &fraction);
+  if (!status.ok() || !std::isfinite(fraction)) {
+    LOG(ERROR) << "Invalid XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION (" << status
+               << "); using ready_d2d_stream_fraction=" << option << ".";
+    return option;
+  }
+  return static_cast<double>(fraction);
+}
+
 // Builds a LocalDeviceState for each GPU present. If `compute_stream_priority`
 // is set, each device's compute, host-to-device, and device-to-host streams
 // are created at that priority.
@@ -1609,20 +1631,18 @@ BuildLocalDeviceStates(
     std::optional<int> max_inflight_computations, int node_id, int num_nodes,
     const std::shared_ptr<KeyValueStoreInterface>& kv_store,
     const std::shared_ptr<std::atomic<bool>>& error_already_fired,
-    std::optional<int> compute_stream_priority = std::nullopt) {
+    std::optional<int> compute_stream_priority,
+    double ready_d2d_stream_fraction) {
   std::map<int, std::unique_ptr<LocalDeviceState>> addressable_devices;
-  // Only pass stream options when a priority is requested. The transfer stream
-  // counts stay at the client's defaults (LocalDeviceState::
-  // kNumDeviceToHostStreams and kNumDeviceToDeviceStreams, the counts used when
-  // no options are given. StreamOptions' own defaults are 1).
-  std::optional<LocalDeviceState::StreamOptions> stream_options;
-  if (compute_stream_priority.has_value()) {
-    stream_options = LocalDeviceState::StreamOptions{
-        .priority = *compute_stream_priority,
-        .num_device_to_host_streams = 4,
-        .num_device_to_device_streams = 4,
-    };
-  }
+  // Always pass stream options while keeping transfer stream counts at the GPU
+  // client's defaults (4 D2H and 4 D2D streams; StreamOptions' own defaults
+  // are 1).
+  LocalDeviceState::StreamOptions stream_options{
+      .priority = compute_stream_priority,
+      .num_device_to_host_streams = 4,
+      .num_device_to_device_streams = 4,
+      .ready_d2d_stream_fraction = ready_d2d_stream_fraction,
+  };
   for (se::StreamExecutor* executor :
        xla_client->backend().stream_executors()) {
     int device_ordinal = executor->device_ordinal();
@@ -2365,7 +2385,7 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
     std::unique_ptr<StreamExecutorGpuRawClient> raw_client,
     std::shared_ptr<KeyValueStoreInterface> kv_store,
     std::shared_ptr<xla::StreamExecutorGpuTopologyDescription> topology,
-    std::optional<int> num_processes, bool enable_swap_memory_space) {
+    std::optional<int> num_processes) {
   std::string platform_version =
       GpuPlatformVersionFromDevices(raw_client.get(), devices);
   PjRtPluginAttributes attrs;
@@ -2377,12 +2397,31 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
   attrs.attributes["allows_execute_recursion"] = true;
   attrs.attributes["use_stream_based_compaction"] = true;
   attrs.attributes["dump_on_deserialize"] = true;
+  const bool should_stage_host_to_device_transfers =
+      raw_client->should_stage_host_to_device_transfers() &&
+      !raw_client->confidential_computing_enabled();
   attrs.attributes["should_stage_host_to_device_transfers"] =
-      raw_client->should_stage_host_to_device_transfers();
-  auto result = std::make_unique<CommonPjRtClient>(
-      tsl::Fingerprint64(platform_name), platform_name, platform_version,
-      process_index, std::move(topology), std::move(raw_client),
-      std::move(kv_store), std::move(attrs));
+      should_stage_host_to_device_transfers;
+  constexpr int64_t kDefaultChunkedTransferTargetBytes = 2LL << 20;
+  attrs.attributes["chunked_transfer_target_bytes"] =
+      PjRtValueType(kDefaultChunkedTransferTargetBytes);
+  std::optional<LinearizeThrottler::Options> throttler_options;
+  if (should_stage_host_to_device_transfers &&
+      raw_client->GetHostMemoryAllocator() != nullptr) {
+    throttler_options.emplace();
+  }
+  PjRtPlatformId platform_id = tsl::Fingerprint64(platform_name);
+  auto result = std::make_unique<CommonPjRtClient>(CommonPjRtClientArgs{
+      .platform_id = platform_id,
+      .platform_name = std::move(platform_name),
+      .platform_version = std::move(platform_version),
+      .process_index = process_index,
+      .topology = std::move(topology),
+      .raw_client = std::move(raw_client),
+      .kv_store = std::move(kv_store),
+      .plugin_attributes = std::move(attrs),
+      .throttler_options = std::move(throttler_options),
+  });
   std::vector<std::unique_ptr<PjRtDevice>> devices_copy;
   devices_copy.reserve(devices.size());
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
@@ -2407,12 +2446,10 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
           baseUnpinnedId + id, device.get());
       device->AttachMemorySpace(unpinned.get());
       memory_spaces.push_back(std::move(unpinned));
-      if (enable_swap_memory_space) {
-        auto swap =
-            std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
-        device->AttachMemorySpace(swap.get());
-        memory_spaces.push_back(std::move(swap));
-      }
+      auto swap =
+          std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
+      device->AttachMemorySpace(swap.get());
+      memory_spaces.push_back(std::move(swap));
     }
     devices_copy.push_back(std::move(device));
   }
@@ -2484,12 +2521,14 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
       LocalClient * xla_client,
       GetGpuXlaClient(options.platform_name, options.allowed_devices));
   std::map<int, std::unique_ptr<LocalDeviceState>> local_device_states;
+  const double ready_d2d_stream_fraction =
+      ResolveReadyD2dStreamFraction(options.ready_d2d_stream_fraction);
   ABSL_ASSIGN_OR_RETURN(
       local_device_states,
-      BuildLocalDeviceStates(xla_client, use_async_dispatch,
-                             options.max_inflight_computations, options.node_id,
-                             options.num_nodes, kv_store, error_already_fired,
-                             options.compute_stream_priority));
+      BuildLocalDeviceStates(
+          xla_client, use_async_dispatch, options.max_inflight_computations,
+          options.node_id, options.num_nodes, kv_store, error_already_fired,
+          options.compute_stream_priority, ready_d2d_stream_fraction));
   EnablePeerAccess(xla_client->backend().stream_executors());
 
   GpuAllocatorConfig allocator_config = options.allocator_config;
@@ -2648,8 +2687,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
   return MakeStreamExecutorGpuClient(
       pjrt_platform_name, std::move(devices_and_topology.devices),
       options.node_id, std::move(raw_client), std::move(kv_store),
-      std::move(devices_and_topology.topology), options.num_nodes,
-      options.enable_swap_memory_space);
+      std::move(devices_and_topology.topology), options.num_nodes);
 }
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
@@ -2696,11 +2734,6 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
     LOG(INFO)
         << "Confidential computing is enabled. All transfers between host and "
            "device will use bounce buffers.";
-    if (host_memory_allocator != nullptr) {
-      return absl::InvalidArgumentError(
-          "Custom host memory allocator is not supported when confidential "
-          "computing mode is enabled.");
-    }
   }
 
   se::StreamExecutor* first_executor =
@@ -2724,7 +2757,7 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
       /*process_index=*/options.node_id, std::move(raw_client),
       std::move(kv_store),
       /*topology=*/std::move(devices_and_topology.topology),
-      /*num_processes=*/options.num_nodes, options.enable_swap_memory_space);
+      /*num_processes=*/options.num_nodes);
 }
 
 absl::Status ExchangeEmptyStreamExecutorGpuTopology(
