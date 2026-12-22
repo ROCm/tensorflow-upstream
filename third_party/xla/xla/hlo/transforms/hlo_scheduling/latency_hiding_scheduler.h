@@ -820,6 +820,12 @@ class DefaultSchedulerCore : public SchedulerCore {
     this->config_.memory_limit = new_limit;
   }
   int64_t GetRerunTimes() override { return config_.rerun; }
+  bool GetDepthBasedMemoryPressureReduction() const override {
+    return config_.depth_based_memory_pressure_reduction;
+  }
+  void SetDepthBasedMemoryPressureReduction(bool enabled) override {
+    config_.depth_based_memory_pressure_reduction = enabled;
+  }
   const SchedulerConfig& GetConfig() const { return config_; }
 
   // Returns the amount of resources an annotation group needs. The amount of
@@ -869,10 +875,6 @@ class DefaultSchedulerCore : public SchedulerCore {
       std::shared_ptr<const HloReachabilityMap> reachability = nullptr) const;
   virtual void LogInstruction(const HloInstruction* instr) const;
 
-  // Schedules the given annotated node.
-  absl::Status AnnotatedSchedulingStep(
-      HloGraphNode* node,
-      DefaultSchedulerCore::SchedulingState* sched_state) const;
   // Schedules all of the nodes with the given annotation in computation.
   absl::Status ScheduleAnnotation(
       const HloComputation* computation, int64_t annotation,

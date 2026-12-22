@@ -192,19 +192,48 @@ def TPU_SortOp : TPU_Op<"sort", [Pure]> {
   let hasVerifier = 1;
 }
 
+def TPU_TopKOp : TPU_Op<"top_k", [Pure, SameOperandsAndResultRank]> {
+  let summary = "Finds the top-k (or bottom-k) values and indices along an axis.";
+  let description = [{
+    Finds the `k` largest (when `largest` is true) or smallest (when `largest`
+    is false) elements and their indices along `axis` of `input`, where `k` is
+    determined by the output dimension size along `axis`.
+
+    Output `indices` are interpreted as unsigned integers. Each slice along
+    `axis` must contain at least `k` elements distinct from `-inf` (when
+    `largest` is true) or `+inf` (when `largest` is false); otherwise duplicate
+    or out-of-bounds indices may be returned. When `is_stable` is false, the
+    relative order of equal elements and NaN handling are unspecified.
+  }];
+  let arguments = (ins
+    AnyVectorOfNonZeroRank:$input,
+    I32Attr:$axis,
+    DefaultValuedAttr<BoolAttr, "true">:$largest,
+    DefaultValuedAttr<BoolAttr, "false">:$is_stable
+  );
+  let results = (outs
+    AnyVectorOfNonZeroRank:$values,
+    VectorOfNonZeroRankOf<[I16, I32]>:$indices
+  );
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` type($input) `->` `(` type($values) `,` type($indices) `)`
+  }];
+  let hasVerifier = 1;
+}
+
 def TPU_StoreOp : TPU_Op<"store", [DefaultMemWrite, AttrSizedOperandSegments]> {
   let arguments = (ins
     TPU_Vreg:$valueToStore,
     AnyMemRef:$base,
     Variadic<Index>:$indices,
-    DenseBoolArrayAttr:$sublane_mask,
+    FixedVectorOfRankAndType<[1], [I1]>:$sublane_mask,
     Optional<AnyType>:$mask,
     DefaultValuedAttr<I32Attr, "1">:$sublane_stride,  // In sublane-sized units
     DefaultValuedAttr<BoolAttr, "false">:$add
   );
   let results = (outs);
   let assemblyFormat = [{
-    $base `[` $indices `]` `,` $valueToStore (`masked` $mask^)? `sublanes` $sublane_mask  (`sublane_stride` $sublane_stride^)? prop-dict attr-dict `:` type($base) `,` type($valueToStore) `,` type($mask)
+    $base `[` $indices `]` `,` $valueToStore (`masked` $mask^)? `sublanes` $sublane_mask  (`sublane_stride` $sublane_stride^)? prop-dict attr-dict `:` type($base) `,` type($valueToStore) `,` type($sublane_mask) `,` type($mask)
   }];
 }
 
@@ -212,12 +241,12 @@ def TPU_LoadOp : TPU_Op<"load", [DefaultMemRead]> {
   let arguments = (ins
     AnyMemRef:$base,
     Variadic<Index>:$indices,
-    DenseBoolArrayAttr:$sublane_mask,
+    FixedVectorOfRankAndType<[1], [I1]>:$sublane_mask,
     DefaultValuedAttr<I32Attr, "1">:$sublane_stride  // In sublane-sized units
   );
   let results = (outs TPU_Vreg:$result);
   let assemblyFormat = [{
-    $base `[` $indices `]` `sublanes` $sublane_mask (`sublane_stride` $sublane_stride^)? attr-dict `:` type($base) `,` type($result)
+    $base `[` $indices `]` `sublanes` $sublane_mask (`sublane_stride` $sublane_stride^)? attr-dict `:` type($base) `,` type($result) `,` type($sublane_mask)
   }];
   let description = [{
     Similar to `vector::LoadOp` but with `sublane_mask` and `sublane_stride`.
@@ -553,6 +582,43 @@ def TPU_VectorStoreIdxOp :TPU_Op<"vector_store_idx", [DefaultMemWrite, AttrSized
   let results = (outs);
   let assemblyFormat = [{
     $base `[` $indices `]` `,` $valueToStore (`masked` $mask^)? prop-dict attr-dict `:` type($base) `[` type($indices) `]` `,` type($valueToStore) `,` type($mask)
+  }];
+  let hasVerifier = 1;
+}
+
+def TPU_VectorLoadStoreIdxAddOp : TPU_Op<"vector_load_store_idx_add", [
+    DefaultMemRead, DefaultMemWrite, AttrSizedOperandSegments,
+    AllTypesMatch<["valueToAdd", "result"]>
+]> {
+  let summary = [{
+    Performs an indexed read-modify-write addition on a VMEM memref and returns
+    the unmodified loaded values.
+  }];
+  let description = [{
+    Loads elements from `base` at the locations specified by `indices`,
+    adds `valueToAdd` elementwise, stores the updated values back to the same
+    locations, and returns the unmodified pre-add values.
+
+    `valueToAdd` and `result` must have identical vector types. The number of
+    index vectors must equal the rank of `base`, and each index vector and the
+    optional `mask` vector must have the exact same shape as `valueToAdd`.
+
+    If multiple active elements target the same index, memory is updated by the
+    sum of all active elements targeting that index, and each colliding active
+    element receives the intermediate value including updates from earlier
+    active elements in row-major element order. Masked-off elements do not read
+    or modify memory and their returned values are unspecified.
+  }];
+  // TODO(b/594467738): Support sub-32-bit element types.
+  let arguments = (ins
+    VectorOfNonZeroRankOf<[I32, F32]>:$valueToAdd,
+    MemRefOf<[I32, F32]>:$base,
+    Variadic<VectorOfNonZeroRankOf<[I32]>>:$indices,
+    Optional<VectorOfNonZeroRankOf<[I1]>>:$mask
+  );
+  let results = (outs VectorOfNonZeroRankOf<[I32, F32]>:$result);
+  let assemblyFormat = [{
+    $base `[` $indices `]` `,` $valueToAdd (`masked` $mask^)? attr-dict `:` type($base) `[` type($indices) `]` `,` type($valueToAdd) `,` type($mask)
   }];
   let hasVerifier = 1;
 }

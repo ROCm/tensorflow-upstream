@@ -234,12 +234,11 @@ HloComputation* HloModule::AddEntryComputationWithLayouts(
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(HloComputation* to_remove) {
-  auto it =
-      absl::c_find_if(computations_, [to_remove](const auto& computation) {
-        return computation.get() == to_remove;
-      });
-  TF_RET_CHECK(it != computations_.end());
-  return RemoveEmbeddedComputation(it);
+  TF_RET_CHECK(to_remove != nullptr);
+  const int32_t idx = to_remove->index_in_module_;
+  TF_RET_CHECK(idx >= 0 && static_cast<size_t>(idx) < computations_.size() &&
+               computations_[idx].get() == to_remove);
+  return RemoveEmbeddedComputation(computations_.begin() + idx);
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(
@@ -252,6 +251,7 @@ absl::Status HloModule::RemoveEmbeddedComputation(
   topological_sort_.RemoveNode(computation.get());
 
   to_be_deleted_computations_.push_back(std::move(*to_remove));
+  to_be_deleted_computations_.back()->index_in_module_ = -1;
   to_be_deleted_computations_.back()->ClearCalledComputations();
   // Moving a unique_ptr from computations_ to to_be_deleted_computations_ will
   // morally reset() the unique_ptr in computations_.
@@ -1130,10 +1130,10 @@ absl::StatusOr<std::unique_ptr<HloModule>> HloModule::CreateFromProto(
   }
 
   for (const auto& prefetch : proto.cross_program_prefetches()) {
-    module->AddCrossProgramPrefetch(
-        prefetch.parameter(),
-        ShapeIndex(prefetch.index().begin(), prefetch.index().end()),
-        prefetch.offset());
+    int64_t parameter = prefetch.parameter();
+    ShapeIndex index(prefetch.index().begin(), prefetch.index().end());
+    ABSL_RETURN_IF_ERROR(ValidateCrossProgramPrefetch(*entry, parameter, index));
+    module->AddCrossProgramPrefetch(parameter, index, prefetch.offset());
   }
 
   module->set_is_dynamic(proto.is_dynamic());
@@ -2267,6 +2267,28 @@ bool HloModule::IsEntryComputationUnboundedDynamic() const {
     return false;
   }
   return (*computations().begin())->IsEntryInstUnboundedDynamic();
+}
+
+/* static */ absl::Status HloModule::ValidateCrossProgramPrefetch(
+    const HloComputation& entry_computation, int64_t parameter,
+    const ShapeIndex& index) {
+  if (parameter < 0 || parameter >= entry_computation.num_parameters()) {
+    return InvalidArgument(
+        "CrossProgramPrefetch parameter %d is out of bounds for entry "
+        "computation with %d parameters.",
+        parameter, entry_computation.num_parameters());
+  }
+  const Shape& param_shape =
+      entry_computation.parameter_instruction(parameter)->shape();
+  ABSL_ASSIGN_OR_RETURN(const Shape* subshape,
+                   ShapeUtil::TryGetSubshape(param_shape, index));
+  if (subshape->IsTuple()) {
+    return InvalidArgument(
+        "CrossProgramPrefetch index %s for parameter %d refers to a tuple "
+        "shape %s, expected an array/leaf shape.",
+        index.ToString(), parameter, ShapeUtil::HumanString(param_shape));
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace xla

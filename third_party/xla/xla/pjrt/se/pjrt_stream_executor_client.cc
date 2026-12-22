@@ -1421,7 +1421,7 @@ PjRtStreamExecutorRawLoadedExecutable::Execute(
       raw_client_->gpu_run_options();
   const GpuMultiSliceConfig* multi_slice_config =
       options.multi_slice_config != nullptr
-          ? dynamic_cast<const GpuMultiSliceConfig*>(options.multi_slice_config)
+          ? options.multi_slice_config->down_cast<GpuMultiSliceConfig>()
           : raw_client_->multi_slice_config();
   std::shared_ptr<gpu::GpuExecutableRunOptions> launch_gpu_run_options;
   if (gpu_run_options && !options.incarnations.empty() &&
@@ -2174,10 +2174,14 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
 }
 
 absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
-    PjRtExecutable* executable) {
-  return executable->down_cast<StreamExecutorExecutable>()
-      ->GetOrLoadExecutable(raw_client_->client())
-      .status();
+    PjRtExecutableInterface* executable) {
+  auto* se_executable = executable != nullptr
+                            ? executable->down_cast<StreamExecutorExecutable>()
+                            : nullptr;
+  if (se_executable == nullptr) {
+    return absl::InvalidArgumentError("Expected StreamExecutorExecutable.");
+  }
+  return se_executable->GetOrLoadExecutable(raw_client_->client()).status();
 }
 
 absl::StatusOr<PjRtExecutableLoadStateRef>

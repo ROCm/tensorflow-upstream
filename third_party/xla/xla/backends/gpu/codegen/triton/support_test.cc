@@ -324,6 +324,23 @@ TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
   EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
 }
 
+TEST_F(SupportTest,
+       IsTritonSupportedInstructionForFusionDisallowsDynamicUpdateSlice) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule m
+  ENTRY main {
+    base = f32[16] parameter(0)
+    update = f32[4] parameter(1)
+    offset = s32[] parameter(2)
+    ROOT dus = f32[16] dynamic-update-slice(base, update, offset)
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* dus = module->entry_computation()->root_instruction();
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  EXPECT_TRUE(IsTritonSupportedInstruction(*dus, cc));
+  EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*dus, cc));
+}
+
 TEST_F(SupportTest, IsTritonSupportedComputationAllowsGetTupleElementOfReduce) {
   constexpr absl::string_view kHlo = R"(
   HloModule m
@@ -448,6 +465,25 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4}, cc);
 }
 
+TEST_P(PadTest, IsTritonSupportedLowPadWhenEnabled) {
+  auto [data_type, opcode, cc] = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  p0 = $0[4] parameter(0)
+  p1 = $0[] parameter(1)
+  ROOT pad = $0[8] $1(p0, p1), padding=4_0_0
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
+  ti.Module()
+      ->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4}, cc);
+}
+
 constexpr std::array kTestedOpsPad = {HloOpcode::kPad};
 
 INSTANTIATE_TEST_SUITE_P(PadTestSuite, PadTest,
@@ -469,6 +505,53 @@ ENTRY main {
   auto decision = IsTritonSupportedInstruction(
       *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
   EXPECT_TRUE(decision) << decision.Explain();
+}
+
+TEST_F(HloHardwareIndependentTestBase, NoOpPadIsForbidden) {
+  const std::string kHlo = R"(
+HloModule NoOpPad
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT pad = f32[4] pad(p0, p1), padding=0_0_0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* pad = module->entry_computation()->root_instruction();
+  CodegenDecision decision = IsTritonSupportedInstruction(
+      *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(), HasSubstr("No-op pad ops are not allowed."));
+}
+
+TEST_F(HloHardwareIndependentTestBase, LowPadIsAllowedWhenEnabled) {
+  const std::string kHlo = R"(
+HloModule LowPad
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT pad = f32[8] pad(p0, p1), padding=4_0_0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* pad = module->entry_computation()->root_instruction();
+  se::GpuComputeCapability cc(se::CudaComputeCapability::Ampere());
+
+  CodegenDecision disabled_decision = IsTritonSupportedInstruction(*pad, cc);
+  EXPECT_FALSE(disabled_decision);
+  EXPECT_THAT(disabled_decision.Explain(),
+              HasSubstr("xla_experimental_tiling_options=low_padding"));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
+  CodegenDecision enabled_decision = IsTritonSupportedInstruction(*pad, cc);
+  EXPECT_TRUE(enabled_decision) << enabled_decision.Explain();
 }
 
 TEST_F(HloHardwareIndependentTestBase, PadInsideGenericTritonFusionIsAllowed) {
@@ -1706,6 +1789,59 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(::testing::Values(S8, S16, S32, S64, U8, U16, U32, U64),
                        ::testing::ValuesIn(AllDevicesToTest())),
     SupportTestTypeAndDeviceToString);
+
+using DynamicUpdateSliceTest = SupportTestWithTypeAndDeviceParam;
+
+TEST_P(DynamicUpdateSliceTest, DynamicUpdateSlice2D) {
+  auto [data_type, cc] = GetParam();
+  constexpr absl::string_view kHloTestTemplate = R"(
+ENTRY triton_computation {
+  base = $0[256,256] parameter(0)
+  update = $0[32,256] parameter(1)
+  start_1 = s32[] parameter(2)
+  start_2 = s32[] constant(0)
+  ROOT dus_op = $0[256,256] dynamic-update-slice(base, update, start_1, start_2)
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type,
+                                     HloOpcode::kDynamicUpdateSlice));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 4}, cc);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DynamicUpdateSliceTestSuite, DynamicUpdateSliceTest,
+    ::testing::Combine(::testing::ValuesIn(AllXlaDataTypes()),
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
+
+using DynamicUpdateSliceOffsetTypesTest = SupportTestWithTypeAndDeviceParam;
+
+TEST_P(DynamicUpdateSliceOffsetTypesTest, DynamicUpdateSlice2D) {
+  auto [data_type, cc] = GetParam();
+  constexpr absl::string_view kHloTestTemplate = R"(
+ENTRY triton_computation {
+  base = f32[256,256] parameter(0)
+  update = f32[32,64] parameter(1)
+  start_1 = $0[] parameter(2)
+  start_2 = $0[] parameter(3)
+  ROOT dus_op = f32[256,256] dynamic-update-slice(base, update, start_1, start_2)
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type,
+                                     HloOpcode::kDynamicUpdateSlice));
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{2, 4}, cc);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DynamicUpdateSliceOffsetTypesTestSuite, DynamicUpdateSliceOffsetTypesTest,
+    ::testing::Combine(::testing::Values(S8, S16, S32, S64, U8, U16, U32, U64),
+                       ::testing::ValuesIn(AllDevicesToTest())),
+    SupportTestTypeAndDeviceToString);
+
+constexpr std::array kTestedOpsDynamicUpdateSlice = {
+    HloOpcode::kDynamicUpdateSlice};
 
 using CollectiveTest = SupportTestWithTypeAndDeviceParam;
 
@@ -3919,7 +4055,6 @@ constexpr std::array kUnsupportedOps = {
     // go/keep-sorted start
     HloOpcode::kDotGeneral,
     HloOpcode::kDynamicReshape,
-    HloOpcode::kDynamicUpdateSlice,
     HloOpcode::kExp2,
     HloOpcode::kGather,
     HloOpcode::kLog2,
@@ -3956,6 +4091,8 @@ absl::flat_hash_set<HloOpcode> AllTestedOpcodes() {
   ret.insert(kTestedOpsSlice.begin(), kTestedOpsSlice.end());
   ret.insert(kTestedOpsConcatenate.begin(), kTestedOpsConcatenate.end());
   ret.insert(kTestedOpsDynamicSlice.begin(), kTestedOpsDynamicSlice.end());
+  ret.insert(kTestedOpsDynamicUpdateSlice.begin(),
+             kTestedOpsDynamicUpdateSlice.end());
   ret.insert(kTestedOpsTranspose.begin(), kTestedOpsTranspose.end());
   ret.insert(kTestedOpsCollectives.begin(), kTestedOpsCollectives.end());
   ret.insert(kTestedOpsBroadcast.begin(), kTestedOpsBroadcast.end());
