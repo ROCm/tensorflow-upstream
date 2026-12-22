@@ -18,7 +18,7 @@ syntax = "proto3";
 package xla;
 
 import "google/protobuf/any.proto";
-import "xla/backends/core/autotuner/backends.proto";
+import "xla/core/autotuner/backends.proto";
 import "xla/service/hlo.proto";
 import "xla/xla_data.proto";
 
@@ -165,6 +165,15 @@ message DebugOptions {
     WHILE_LOOP_UNROLLING_MANUAL_UNROLL = 4;
   }
 
+  // Experimental options for XLA's tiling.
+  // Used with xla_experimental_tiling_options.
+  enum ExperimentalTilingOption {
+    EXPERIMENTAL_TILING_OPTION_UNSPECIFIED = 0;
+    EXPERIMENTAL_TILING_OPTION_ALL = 1;
+    // Enables low padding support in Triton/XTile codegen.
+    EXPERIMENTAL_TILING_OPTION_LOW_PADDING = 2;
+  }
+
   //--------------------------------------------------------------------------//
   // XLA backend-agnostic options.
   //--------------------------------------------------------------------------//
@@ -206,6 +215,13 @@ message DebugOptions {
   // Maximum size (in bytes) of an all-reduce that the while-loop all-reduce
   // code motion pass is allowed to hoist out of a loop.
   optional int64 xla_while_loop_all_reduce_dus_code_motion_max_size_bytes = 528;
+  // Experimental options for XLA's tiling.
+  //
+  // CLI flag syntax: comma-separated list of `ExperimentalTilingOption` names
+  // (without the `EXPERIMENTAL_TILING_OPTION_` prefix, e.g., `all`) to replace
+  // existing options, or incremental `+`/`-` modifiers to add/remove from
+  // existing options. An empty value clears all options.
+  repeated ExperimentalTilingOption xla_experimental_tiling_options = 603;
 
   // go/keep-sorted end
 
@@ -220,7 +236,7 @@ message DebugOptions {
   }
 
   // clang-format off
-  // go/keep-sorted start newline_separated=yes skip_lines=1 ignore_prefixes=["optional bool","optional int32","optional string", "optional XnnGraphFusionMode", "repeated LibraryFusionType", "optional CpuSchedulerType"]
+  // go/keep-sorted start newline_separated=yes skip_lines=1 ignore_prefixes=["optional bool","optional int32","optional int64","optional string", "optional XnnGraphFusionMode", "repeated LibraryFusionType", "optional CpuSchedulerType"]
   // clang-format on
   enum CpuSchedulerType {
     // Balances memory consumption and concurrency.
@@ -249,6 +265,10 @@ message DebugOptions {
 
   // XLA:CPU optimization preset.
   optional CpuOptPreset xla_cpu_opt_preset = 467;
+
+  // Maximum result bytes in an opt-in CPU all-gather combination.
+  // Zero disables combining.
+  optional int64 xla_cpu_all_gather_combine_threshold_bytes = 598;
 
   // When true, XLA:CPU bundles all compiled kernels into a single shared
   // object.
@@ -574,11 +594,14 @@ message DebugOptions {
   optional ThunkBufferDebugFilter
       xla_gpu_experimental_thunk_buffer_debug_filter = 424;
 
+  // Deprecated, use xla_gpu_use_symmetric_memory_for_collectives.
+  repeated CollectiveFilter xla_enable_nccl_symmetric_buffers_for_collectives =
+      503 [deprecated = true];
+
   // Enable NCCL symmetric buffers for specific collectives and sizes.
   // Example:
-  // --xla_enable_nccl_symmetric_buffers_for_collectives=allreduce:1024:0,alltoall:1024,allgather
-  repeated CollectiveFilter xla_enable_nccl_symmetric_buffers_for_collectives =
-      503;
+  // --xla_gpu_use_symmetric_memory_for_collectives=allreduce:1024:0,alltoall:1024,allgather
+  repeated CollectiveFilter xla_gpu_use_symmetric_memory_for_collectives = 602;
 
   // Preferred autotuner backend. If set and the preferred backend generates
   // valid configs for an instruction, the autotuner will pick a config from
@@ -1142,8 +1165,9 @@ message DebugOptions {
   optional bool xla_gpu_experimental_enable_heuristic_collective_combining =
       366;
 
-  // Enable NCCL symmetric buffers.
-  optional bool xla_gpu_experimental_enable_nccl_symmetric_buffers = 406;
+  // Deprecated, use xla_gpu_use_symmetric_memory_for_collectives with all.
+  optional bool xla_gpu_experimental_enable_nccl_symmetric_buffers = 406
+      [deprecated = true];
 
   // If true, XLA:GPU emits a CollectiveReduceThunk for kCollectiveReduce HLO
   // instructions. This is guarded behind a flag to preserve the 2-week
@@ -1326,6 +1350,11 @@ message DebugOptions {
   // Identify concurrent regions in GPU graphs and execute them concurrently.
   optional bool xla_gpu_graph_enable_concurrent_region = 215
       [deprecated = true];
+
+  // This number determines how many moved instructions like fusion kernels a
+  // region captured as a GPU graph can contain before it is split. 0 means no
+  // limit; otherwise it must be at least `xla_gpu_graph_min_graph_size`.
+  optional int32 xla_gpu_graph_max_graph_size = 600;
 
   // This number determines how many moved instructions like fusion kernels are
   // required for a region to be captured as a function to be launched as a GPU
@@ -2161,7 +2190,8 @@ message DebugOptions {
   }
   optional TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
 
-  // Permit moving a BF16 sum-scatter into a batched dot. Changes rounding.
+  // Permit moving a sum reduce-scatter into a BF16, F16, F32, or F64 batched
+  // dot. Reassociation can change floating-point rounding and overflow.
   optional bool xla_gpu_experimental_dot_reduce_scatter_rewrite = 597;
 
   // Kernels issued after a collective wait until the collective kernel is
@@ -2171,7 +2201,17 @@ message DebugOptions {
   // buffers.
   optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
 
-  // Next id: 598
+  optional bool xla_gpu_enable_miopen_fused_convs = 599;
+
+  // If true, WhileLoopConstantSinking in the GPU optimization pipeline
+  // (RunOptimizationPasses) also sinks loop-invariant broadcasts of constants,
+  // such as zero buffers hoisted out of a scan body, into while loops, so the
+  // loops stop carrying them as state buffers. A broadcast stays in the loop
+  // state when no use of it in the body can fuse it (every use is an operand
+  // updated in place, or an operand of a custom call, dot or convolution).
+  optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
+
+  // Next id: 604
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

@@ -60,6 +60,8 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/conv_operand_swapper.h"
+#include "xla/hlo/utils/hlo_invariants.h"
+#include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -2655,7 +2657,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleDivide(HloInstruction* divide) {
 
   // A/pow(B,C) => A*pow(B,-C), never for integers: there pow(B,-C) is 0 for
   // |B| > 1 (or a wrapped exponent), not a reciprocal.
-  if (!ShapeUtil::ElementIsIntegral(divide->shape()) &&
+  if (ShouldRewriteDivideByPower() &&
+      !ShapeUtil::ElementIsIntegral(divide->shape()) &&
       Match(divide, m::Divide(m::Op(&a), m::Power(m::Op(&b), m::Op(&c))))) {
     VLOG(10) << "transform [A/pow(B,C) => A*pow(B,-C)]: " << divide->ToString();
     // The output shape of the created negate operator should be the same as the
@@ -5194,6 +5197,9 @@ absl::Status AlgebraicSimplifierVisitor::TryToReorderConvAddMultiply(
                      .WithOneUser()))) {
     return absl::OkStatus();
   }
+  if (hlo_query::IsScaledConvolution(*convolution)) {
+    return absl::OkStatus();
+  }
   const ConvolutionDimensionNumbers& dnums =
       convolution->convolution_dimension_numbers();
   if (broadcast->dimensions().size() != 1 ||
@@ -5974,18 +5980,24 @@ absl::Status AlgebraicSimplifierVisitor::HandleCompare(
     }
   }
 
-  if (compare->comparison_direction() == ComparisonDirection::kLt &&
-      IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, false));
-  } else if (compare->comparison_direction() == ComparisonDirection::kGt &&
-             IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, false));
-  } else if (compare->comparison_direction() == ComparisonDirection::kGe &&
-             IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, true));
-  } else if (compare->comparison_direction() == ComparisonDirection::kLe &&
-             IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
-    return ReplaceInstruction(compare, MakeScalarLike(compare, true));
+  // IsNonNegative does not rule out NaNs for floating-point operands.
+  if (primitive_util::IsIntegralType(lhs->shape().element_type())) {
+    if (compare->comparison_direction() == ComparisonDirection::kLt &&
+        IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, false));
+    }
+    if (compare->comparison_direction() == ComparisonDirection::kGt &&
+        IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, false));
+    }
+    if (compare->comparison_direction() == ComparisonDirection::kGe &&
+        IsNonNegative(lhs, options_) && IsAll(rhs, 0)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, true));
+    }
+    if (compare->comparison_direction() == ComparisonDirection::kLe &&
+        IsAll(lhs, 0) && IsNonNegative(rhs, options_)) {
+      return ReplaceInstruction(compare, MakeScalarLike(compare, true));
+    }
   }
   if (lhs == rhs &&
       primitive_util::IsIntegralType(lhs->shape().element_type())) {
@@ -8473,6 +8485,92 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicSlice(
   return absl::OkStatus();
 }
 
+namespace {
+
+// Returns true if `dynamic_update_slice` writes a slice of its base tensor back
+// to the exact same position on static array shapes.
+bool IsNoOpDynamicUpdateSliceOfSlice(
+    const HloInstruction* dynamic_update_slice) {
+  const HloInstruction* base = dynamic_update_slice->operand(0);
+  const HloInstruction* update = dynamic_update_slice->operand(1);
+  const bool is_dynamic_slice = update->opcode() == HloOpcode::kDynamicSlice;
+  // Also match static slices: HandleDynamicSlice converts constant dynamic
+  // slices to `slice` before this visitor runs.
+  const bool is_unstrided_slice =
+      hlo_instruction_utils::IsUnstridedSlice(update);
+  if (!is_dynamic_slice && !is_unstrided_slice) {
+    return false;
+  }
+  if (update->operand(0) != base) {
+    return false;
+  }
+  if (!base->shape().is_static() || base->shape().IsBuffer()) {
+    return false;
+  }
+  if (!ShapeUtil::SameElementType(base->shape(), update->shape())) {
+    return false;
+  }
+  if (update->HasControlDependencies()) {
+    return false;
+  }
+
+  const int64_t rank = base->shape().dimensions().size();
+  auto has_scalar_indices = [rank](absl::Span<HloInstruction* const> indices) {
+    if (static_cast<int64_t>(indices.size()) != rank) {
+      return false;
+    }
+    return rank == 0 || ShapeUtil::IsScalar(indices[0]->shape());
+  };
+
+  absl::Span<HloInstruction* const> write_indices =
+      Cast<HloDynamicUpdateSliceInstruction>(dynamic_update_slice)
+          ->index_operands();
+  if (!has_scalar_indices(write_indices)) {
+    return false;
+  }
+  absl::Span<HloInstruction* const> read_indices;
+  if (is_dynamic_slice) {
+    read_indices = Cast<HloDynamicSliceInstruction>(update)->index_operands();
+    if (!has_scalar_indices(read_indices)) {
+      return false;
+    }
+  }
+
+  auto get_clamped_constant = [](const HloInstruction* index,
+                                 int64_t max_start) -> std::optional<int64_t> {
+    if (!Match(index, m::ConstantScalar())) {
+      return std::nullopt;
+    }
+    std::optional<int64_t> value = index->literal().GetFirstInteger();
+    if (!value.has_value()) {
+      return std::nullopt;
+    }
+    return std::clamp<int64_t>(*value, 0, max_start);
+  };
+
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    const int64_t max_start =
+        base->shape().dimensions(dim) - update->shape().dimensions(dim);
+    if (max_start == 0) {
+      continue;
+    }
+    if (is_dynamic_slice && write_indices[dim] == read_indices[dim]) {
+      continue;
+    }
+    std::optional<int64_t> write_start =
+        get_clamped_constant(write_indices[dim], max_start);
+    std::optional<int64_t> read_start =
+        is_dynamic_slice ? get_clamped_constant(read_indices[dim], max_start)
+                         : std::optional<int64_t>(update->slice_starts(dim));
+    if (!write_start.has_value() || write_start != read_start) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 absl::Status AlgebraicSimplifierVisitor::HandleDynamicUpdateSlice(
     HloInstruction* dynamic_update_slice) {
   // Skip optimizations for async dynamic update slices
@@ -8585,6 +8683,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicUpdateSlice(
   // equal to dus_update.
   if (SameShape(dynamic_update_slice, dus_update)) {
     return ReplaceInstruction(dynamic_update_slice, dus_update);
+  }
+
+  // Fold dynamic_update_slice(xs, dynamic_slice(xs, i...), i...) -> xs.
+  if (IsNoOpDynamicUpdateSliceOfSlice(dynamic_update_slice) &&
+      ReplaceInstructionIfCompatible(dynamic_update_slice, updated)) {
+    return absl::OkStatus();
   }
 
   // Rewriting dynamic_update_slice(pad(x), y) to concat(x, y) if y overwrites
@@ -9159,7 +9263,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
             m::AddAnyOrder(m::Parameter(0), m::Parameter(1)))) {
     ABSL_RETURN_IF_ERROR(reduce->ReplaceOperandWith(0, negate_arg));
     auto users = reduce->users();
-    auto* negated_reduce = arg->AddInstruction(HloInstruction::CreateUnary(
+    auto* negated_reduce = reduce->AddInstruction(HloInstruction::CreateUnary(
         reduce->shape(), HloOpcode::kNegate, reduce));
     MarkAsChanged();
     return reduce->ReplaceUsesWith(users, negated_reduce);
@@ -10405,8 +10509,7 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TryFoldTransposeIntoScatter(
 
   auto* scatter = Cast<HloScatterInstruction>(operand);
   // Intentionally restricted to non-variadic, simplified scatter operations.
-  if (scatter->scatter_operand_count() != 1 ||
-      !xla::ScatterSimplifier::IsSimplifiedScatter(scatter)) {
+  if (scatter->scatter_operand_count() != 1 || !IsSimplifiedScatter(scatter)) {
     return false;
   }
   const ScatterDimensionNumbers& old_dnums =
@@ -11286,14 +11389,21 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::SimplifyConvToMultiply(
 
 absl::Status AlgebraicSimplifierVisitor::HandleConvolution(
     HloInstruction* convolution) {
-  if (options_.enable_scalar_multiply_reduction()) {
-    ABSL_RETURN_IF_ERROR(ScalarMultiplyReduction(convolution));
-  }
-
   // Zero-sized input or filter.
   if (ShapeUtil::IsZeroElementArray(convolution->operand(0)->shape()) ||
       ShapeUtil::IsZeroElementArray(convolution->operand(1)->shape())) {
     return ReplaceInstruction(convolution, MakeScalarLike(convolution, 0));
+  }
+
+  // Do not hoist scalar multipliers, fold pads, or rewrite block scaled
+  // convolutions into dot or multiply, as those transforms do not preserve
+  // block_scaling_config or scale_fn semantics.
+  if (hlo_query::IsScaledConvolution(*convolution)) {
+    return absl::OkStatus();
+  }
+
+  if (options_.enable_scalar_multiply_reduction()) {
+    ABSL_RETURN_IF_ERROR(ScalarMultiplyReduction(convolution));
   }
 
   // Try to merge padding/dilation of the input with the convolution's window.

@@ -32,6 +32,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -2474,10 +2475,16 @@ absl::StatusOr<HloGraphNode::TimeCost> DefaultSchedulerCore::ScheduleNode(
   }
 
   // If this node is an instruction that occupies/releases resource(s), then
-  // handle the increase/decrease.
+  // handle the increase/decrease. Clamp releases at INT64_MAX so unlimited
+  // resources cannot overflow on unpaired releases in pipelined loops, while
+  // still decrementing on occupy so in-order resource checks can detect
+  // in-flight operations (`available < total_capacity`).
   for (auto& resource : n->GetNetResources()) {
     if (resource.second == ResourceUsageType::kResourceRelease) {
-      ++(sched_state->max_concurrent_resource[resource.first]);
+      int64_t& available = sched_state->max_concurrent_resource[resource.first];
+      if (available != std::numeric_limits<int64_t>::max()) {
+        ++available;
+      }
     } else if (resource.second == ResourceUsageType::kResourceOccupy) {
       --(sched_state->max_concurrent_resource[resource.first]);
       --(sched_state->resource_users_in_queue[resource.first]);
@@ -3380,9 +3387,6 @@ LatencyHidingScheduler::LatencyHidingStatistics(
     return it;
   };
   absl::flat_hash_map<AsyncKind, double> wasted_time_per_collective;
-  SchedulerConfig config;
-  config.schedule_send_recvs = true;
-  config.use_real_cost_model = true;
   auto instructions_post_order = computation->MakeInstructionPostOrder();
   HloScheduleGraph* schedule_graph;
   std::unique_ptr<HloScheduleGraph> schedule_graph_ptr;
@@ -3756,6 +3760,31 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
         }
         if (static_cast<uint64_t>(input_usage) <= initial_memory_limit) {
           break;
+        }
+      }
+      if (static_cast<uint64_t>(best_usage) > initial_memory_limit &&
+          scheduler_core_->GetDepthBasedMemoryPressureReduction()) {
+        // Preferring the deepest node can raise the peak on wide graphs by
+        // keeping the buffers of independent branches live, so retry the same
+        // memory limits without that preference.
+        LOG(INFO)
+            << "[" << name()
+            << "] LatencyHidingScheduler memory usage: " << best_usage
+            << " bytes still exceeds initial limit: " << initial_memory_limit
+            << ". Retrying without depth-based memory pressure reduction.";
+        scheduler_core_->SetDepthBasedMemoryPressureReduction(false);
+        absl::Cleanup restore_depth_reduction = [&] {
+          scheduler_core_->SetDepthBasedMemoryPressureReduction(true);
+        };
+        uint64_t limit = initial_memory_limit;
+        for (int64_t iter = 0; iter <= scheduler_core_->GetRerunTimes();
+             iter++) {
+          ABSL_ASSIGN_OR_RETURN(int64_t usage,
+                           run_rerun(base_input_sequences, limit));
+          if (static_cast<uint64_t>(usage) <= initial_memory_limit) {
+            break;
+          }
+          limit = static_cast<uint64_t>(limit * 0.9);
         }
       }
       // Restore the trial with the lowest memory usage. Only the module

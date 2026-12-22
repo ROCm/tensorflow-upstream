@@ -36,7 +36,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -66,14 +65,12 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
-#include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
@@ -82,12 +79,14 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
 #include "xla/backends/gpu/codegen/pad_to_static.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/rng_get_and_update_state.h"
 #include "xla/backends/gpu/codegen/slice_to_dynamic.h"
 #include "xla/backends/gpu/codegen/sort.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/executable/dense_data_intermediate.h"
@@ -99,7 +98,13 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_copy.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
+#include "xla/backends/gpu/hlo/utils/fingerprint_utils.h"
+#include "xla/backends/gpu/hlo/utils/hlo_utils.h"
+#include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 #include "xla/backends/gpu/runtime/all_gather_thunk.h"
@@ -160,6 +165,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/comparison_util.h"
 #include "xla/core/host_offloading/host_offloading_executable.pb.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/ffi/attribute_map.h"
 #include "xla/ffi/attributes.h"
 #include "xla/future.h"
@@ -176,7 +182,6 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
-#include "xla/mlir/utils/error_util.h"
 #include "xla/mlir_hlo/transforms/gpu_passes.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
@@ -185,9 +190,6 @@ limitations under the License.
 #include "xla/service/call_graph.h"
 #include "xla/service/collective_opt_utils.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/llvm_ir/buffer_assignment_util.h"
@@ -215,7 +217,6 @@ limitations under the License.
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "tsl/profiler/lib/traceme.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace xla::gpu {
 namespace {
@@ -277,38 +278,17 @@ void AppendGlobalConstant(llvm::Module* module, int64_t num_elements,
   module->insertGlobalVariable(global_for_const);
 }
 
-absl::StatusOr<TritonKernelSource> EmitTritonFrom(
-    const TritonCall& call, const std::string& kernel_name,
-    mlir::MLIRContext& mlir_context) {
-  VLOG(3) << "Generating: " << kernel_name;
-
-  mlir::OwningOpRef<mlir::ModuleOp> triton_module;
-  {
-    mlir::BaseScopedDiagnosticHandler diagnostic_handler(&mlir_context);
-    triton_module =
-        mlir::parseSourceString<mlir::ModuleOp>(call.ir, &mlir_context);
-    if (!triton_module) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Failed to parse Triton module: ",
-                       diagnostic_handler.ConsumeStatus().message(),
-                       "\ninput ir: \"", absl::CHexEscape(call.ir), "\""));
-    }
-  }
-
-  auto triton_fn = triton_module->lookupSymbol<mlir::triton::FuncOp>(call.name);
-  TF_RET_CHECK(triton_fn) << "Call name not found in the Triton module: "
-                          << call.name;
-  triton_fn.setName(kernel_name);
-
-  return TritonKernelSource(std::move(triton_module));
-}
-
 // TODO: move into a host_execute specific file.
 bool IsHostExecuteCustomCall(const HloInstruction& hlo) {
   return hlo.opcode() == HloOpcode::kCustomCall &&
          hlo.custom_call_target() ==
              "HostExecute";  // TODO: this constant string should be shared with
                              // the TPU one
+}
+
+bool IsCustomCallToPtxKernel(const HloInstruction& hlo) {
+  return hlo.opcode() == HloOpcode::kCustomCall &&
+         hlo.custom_call_target() == "__gpu$xla.gpu.ptx";
 }
 
 bool IsImplicitAsyncSendRecvStart(const HloInstruction* instr) {
@@ -1723,8 +1703,9 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
     std::string kernel_name =
         thunk_emitter_context_->GetSanitizedUniqueName(call.name);
 
-    ABSL_ASSIGN_OR_RETURN(TritonKernelSource triton_source,
-                     EmitTritonFrom(call, kernel_name, **borrowed_context));
+    ABSL_ASSIGN_OR_RETURN(
+        TritonKernelSource triton_source,
+        ParseTritonModule(call.ir, call.name, kernel_name, **borrowed_context));
 
     HloModule* hlo_module = instr->GetModule();
 
@@ -2162,9 +2143,6 @@ Future<ThunkSequence> ThunkEmitter::EmitRngGetAndUpdateState(
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitSort(const HloSortInstruction* sort) {
-  if (sort->is_stable()) {
-    return Internal("Stable sort not supported. Did stable_sort_expander run?");
-  }
   std::string op_name(sort->name());
   const Shape& keys_shape = sort->operand(0)->shape();
   ThunkSequence thunks;

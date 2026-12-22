@@ -2377,7 +2377,6 @@ tf_cc_test(
         ":debug_ops",
         ":ops_testutil",
         ":ops_util",
-        "//tensorflow/core:core_cpu",
         "//tensorflow/core:debug_ops_op_lib",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
@@ -2387,6 +2386,7 @@ tf_cc_test(
         "//tensorflow/core:testlib",
         "//tensorflow/core/debug:debug_io_utils",
         "//tensorflow/core/debug:debug_node_key",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -2578,8 +2578,12 @@ tf_kernel_library(
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
-        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
+        "@xla//xla/pjrt:transpose",
     ],
     alwayslink = True,
 )
@@ -2595,6 +2599,24 @@ tf_cc_test(
         "//tensorflow/core:test_main",
         "//tensorflow/core/framework:tensor_testutil",
         "@com_google_absl//absl/types:span",
+    ],
+)
+
+tf_cc_test(
+    name = "transpose_functor_cpu_test",
+    size = "small",
+    srcs = ["transpose_functor_cpu_test.cc"],
+    deps = [
+        ":transpose_functor",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:lib",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:span",
+        "@com_google_benchmark//:benchmark",
+        "@eigen_archive//:eigen3",
     ],
 )
 
@@ -4224,11 +4246,9 @@ tf_cuda_cc_test(
     deps = [
         ":matmul_op",
         ":ops_testutil",
-        ":ops_util",
         ":quantized_ops",
         "//tensorflow/cc:cc_ops",
         "//tensorflow/cc:cc_ops_internal",
-        "//tensorflow/cc:client_session",
         "//tensorflow/core:core_cpu",
         "//tensorflow/core:framework",
         "//tensorflow/core:framework_internal",
@@ -4240,6 +4260,8 @@ tf_cuda_cc_test(
         "//tensorflow/core:testlib",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
         "@xla//xla/tsl/platform:status",
     ],
 )
@@ -6043,7 +6065,14 @@ tf_kernel_library(
         ":scatter_nd_util",
         ":training_op_helpers",
         ":variable_ops",
-    ],
+        "//tensorflow/core/util:bad_indices_policy",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ] + if_cuda_or_rocm([
+        "//tensorflow/core/platform:stream_executor",
+    ]),
 )
 
 tf_kernel_library(

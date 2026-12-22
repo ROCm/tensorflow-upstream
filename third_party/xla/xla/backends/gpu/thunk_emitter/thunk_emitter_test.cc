@@ -35,12 +35,12 @@ limitations under the License.
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/TargetParser/Triple.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/cubin_custom_kernel_compiler.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_registry.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -55,7 +56,6 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/buffer_value.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
 #include "xla/shape_util.h"
@@ -468,6 +468,105 @@ ENTRY main {
     }
     EXPECT_THAT(collect_custom_call_targets(results), IsEmpty());
   }
+}
+
+TEST_F(CompileModuleToLlvmIrTest, RejectsFusedStableSort) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule test, is_scheduled=true
+
+compare {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT lt = pred[] compare(lhs, rhs), direction=LT
+}
+
+sort_fusion {
+  p0 = f32[8]{0} parameter(0)
+  ROOT sort = f32[8]{0} sort(p0), dimensions={0}, is_stable=true, to_apply=compare
+}
+
+ENTRY main {
+  p0 = f32[8]{0} parameter(0)
+  ROOT fusion = f32[8]{0} fusion(p0), kind=kCustom, calls=sort_fusion
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto dummy_llvm_compiler =
+      [](llvm::Module&, absl::optional_ref<const GpuKernelSpec>,
+         absl::string_view, const se::DeviceDescription&,
+         const DebugOptions&) -> absl::StatusOr<std::vector<uint8_t>> {
+    return absl::UnimplementedError("Unexpected LLVM compilation");
+  };
+  EXPECT_THAT(CompileToThunks(module.get(), dummy_llvm_compiler),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Stable sort not supported")));
+}
+
+TEST_F(CompileModuleToLlvmIrTest,
+       TritonFusionSeparatesCacheEntriesByPdlLaunch) {
+  constexpr absl::string_view kScheduledTritonHlo = R"hlo(
+    HloModule test, is_scheduled=true
+
+    triton_comp0 {
+      p0 = f32[128,128] parameter(0)
+      ROOT abs = f32[128,128] abs(p0)
+    }
+
+    triton_comp1 {
+      p0 = f32[128,128] parameter(0)
+      ROOT abs = f32[128,128] abs(p0)
+    }
+
+    triton_comp2 {
+      p0 = f32[128,128] parameter(0)
+      ROOT abs = f32[128,128] abs(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[128,128] parameter(0)
+      p1 = f32[128,128] parameter(1)
+      p2 = f32[128,128] parameter(2)
+      f0 = f32[128,128] fusion(p0), kind=kCustom, calls=triton_comp0,
+        backend_config={"fusion_backend_config":{
+          "kind":"__triton",
+          "block_level_fusion_config":{"output_tiles":[{"sizes":["4","128"]}],
+                                       "num_warps":"4",
+                                       "num_ctas":1,
+                                       "num_stages":1}}}
+      f1 = f32[128,128] fusion(p1), kind=kCustom, calls=triton_comp1,
+        backend_config={"fusion_backend_config":{
+          "kind":"__triton",
+          "block_level_fusion_config":{"output_tiles":[{"sizes":["4","128"]}],
+                                       "num_warps":"4",
+                                       "num_ctas":1,
+                                       "num_stages":1}}},
+        frontend_attributes={xla.pdl_launch="true"}
+      f2 = f32[128,128] fusion(p2), kind=kCustom, calls=triton_comp2,
+        backend_config={"fusion_backend_config":{
+          "kind":"__triton",
+          "block_level_fusion_config":{"output_tiles":[{"sizes":["4","128"]}],
+                                       "num_warps":"4",
+                                       "num_ctas":1,
+                                       "num_stages":1}}},
+        frontend_attributes={xla.pdl_launch="true"}
+      ROOT out = (f32[128,128], f32[128,128], f32[128,128]) tuple(f0, f1, f2)
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kScheduledTritonHlo));
+  std::atomic<int> compile_calls = 0;
+  auto llvm_compiler =
+      [&](llvm::Module&, absl::optional_ref<const GpuKernelSpec>,
+          absl::string_view, const se::DeviceDescription&,
+          const DebugOptions&) -> absl::StatusOr<std::vector<uint8_t>> {
+    compile_calls.fetch_add(1, std::memory_order_seq_cst);
+    return std::vector<uint8_t>{1};
+  };
+
+  ASSERT_OK(CompileToThunks(module.get(), std::move(llvm_compiler)));
+  EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 2);
 }
 }  // namespace
 }  // namespace xla::gpu

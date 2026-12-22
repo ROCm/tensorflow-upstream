@@ -362,15 +362,17 @@ inline TfLiteStatus CheckTypes(TfLiteContext* context,
 
   // optional bias tensor.
   const bool is_optional_bias_float = !bias || (bias->type == kTfLiteFloat32);
-  const bool is_optional_bias_int =
-      !bias || (bias->type == kTfLiteInt32) || (bias->type == kTfLiteInt64);
+  const bool is_optional_bias_int32 = !bias || (bias->type == kTfLiteInt32);
+  // Only the kernels for int16 input and output read an int64 bias.
+  const bool is_optional_bias_int32_or_int64 =
+      is_optional_bias_int32 || (bias->type == kTfLiteInt64);
 
   if (is_quantized) {
     if (is_shuffled) {
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteUInt8);
       TF_LITE_ENSURE_TYPES_EQ(context, filter->type, kTfLiteUInt8);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteInt16);
-      TF_LITE_ENSURE_EQ(context, is_optional_bias_int, true);
+      TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
     } else if (is_hybrid) {
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteFloat32);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteFloat32);
@@ -381,15 +383,43 @@ inline TfLiteStatus CheckTypes(TfLiteContext* context,
     } else if (filter->type == kTfLiteInt16) {
       TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt16);
       TF_LITE_ENSURE_TYPES_EQ(context, output->type, kTfLiteInt16);
-      TF_LITE_ENSURE_EQ(context, is_optional_bias_int, true);
+      TF_LITE_ENSURE_EQ(context, is_optional_bias_int32_or_int64, true);
     } else {
-      TF_LITE_ENSURE(context, input->type == kTfLiteUInt8 ||
-                                  input->type == kTfLiteInt8 ||
-                                  input->type == kTfLiteInt16);
-      TF_LITE_ENSURE(context, output->type == kTfLiteUInt8 ||
-                                  output->type == kTfLiteInt8 ||
-                                  output->type == kTfLiteInt16);
-      TF_LITE_ENSURE_EQ(context, is_optional_bias_int, true);
+      // `EvalQuantized` picks a kernel by the output type, and each kernel
+      // reads the input, the filter and the bias as the types required here.
+      const bool is_uint8_filter = filter->type == kTfLiteUInt8;
+      switch (output->type) {
+        case kTfLiteUInt8:
+          TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteUInt8);
+          TF_LITE_ENSURE_TYPES_EQ(context, filter->type, kTfLiteUInt8);
+          TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
+          break;
+        case kTfLiteInt8:
+          TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt8);
+          TF_LITE_ENSURE_MSG(context, !is_uint8_filter,
+                             "FullyConnected with int8 input and output "
+                             "requires an int8, int4 or int2 filter.");
+          TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
+          break;
+        case kTfLiteInt16:
+          if (input->type == kTfLiteInt16) {
+            TF_LITE_ENSURE_MSG(context, !is_uint8_filter,
+                               "FullyConnected with int16 input and output "
+                               "requires an int16, int8, int4 or int2 filter.");
+            TF_LITE_ENSURE_EQ(context, is_optional_bias_int32_or_int64, true);
+          } else {
+            // The uint8 kernel with an int16 output.
+            TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteUInt8);
+            TF_LITE_ENSURE_TYPES_EQ(context, filter->type, kTfLiteUInt8);
+            TF_LITE_ENSURE_EQ(context, is_optional_bias_int32, true);
+          }
+          break;
+        default:
+          TF_LITE_KERNEL_LOG(context,
+                             "FullyConnected with these input and filter "
+                             "types requires a uint8, int8 or int16 output.");
+          return kTfLiteError;
+      }
     }
   } else {
     // Only float32 is supported currently
@@ -723,10 +753,6 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       int exponent;
       QuantizeMultiplier(real_multiplier, &data->output_multiplier, &exponent);
       data->output_shift = exponent;
-    }
-
-    if (input->type == kTfLiteUInt8 && output->type == kTfLiteInt16) {
-      TF_LITE_ENSURE(context, filter->type == kTfLiteUInt8);
     }
 
     if (is_float_output) {
@@ -1285,19 +1311,41 @@ TfLiteStatus PrepareBlockwiseFilter(
                           accum_depth);
 }
 
+// A non-owning reference to a callable `void(int b, int n, double acc)` that
+// receives the accumulator of output element (b, n). The callable has to
+// outlive the reference.
+class BlockwiseStoreRef {
+ public:
+  template <typename F>
+  BlockwiseStoreRef(const F& store)  // NOLINT(google-explicit-constructor)
+      : store_(&store), call_([](const void* store, int b, int n, double acc) {
+          (*static_cast<const F*>(store))(b, n, acc);
+        }) {}
+
+  void operator()(int b, int n, double acc) const { call_(store_, b, n, acc); }
+
+ private:
+  const void* store_;
+  void (*call_)(const void* store, int b, int n, double acc);
+};
+
 // Accumulates the blockwise FULLY_CONNECTED for one weight storage type and
 // calls `store(b, n, acc)` with the accumulator of each output element, in
 // units of the input scale. Input row `b` has zero point
 // `row_zero_points[b]`, or `input_zero_point` if `row_zero_points` is null.
 // The accumulation of each block is exact; it is scaled and summed in double.
-template <typename WeightT, typename StoreFn>
+//
+// `store` is passed as a BlockwiseStoreRef rather than as a template parameter
+// so that this is instantiated once per weight type, not once per weight type
+// and caller.
+template <typename WeightT>
 void AccumulateBlockwiseFilter(
     const int8_t* input_data, int32_t input_zero_point,
     const int32_t* row_zero_points, const WeightT* weights, int batches,
     int num_units, int accum_depth, int unit_block_size, int depth_block_size,
     const std::vector<float>& scales, const std::vector<int64_t>& scale_strides,
     const std::vector<float>& zero_points,
-    const std::vector<int64_t>& zero_point_strides, StoreFn store) {
+    const std::vector<int64_t>& zero_point_strides, BlockwiseStoreRef store) {
   const int num_depth_blocks =
       (accum_depth == 0) ? 0 : (1 + (accum_depth - 1) / depth_block_size);
   std::vector<int32_t> centered_input(accum_depth);
@@ -1439,7 +1487,8 @@ TfLiteStatus EvalBlockwiseFilter(
   // Dispatches on the type rather than on which pointer is set: an empty
   // filter has null data.
   auto accumulate = [&](const int8_t* input_data, int32_t input_zero_point,
-                        const int32_t* row_zero_points, auto store) {
+                        const int32_t* row_zero_points,
+                        BlockwiseStoreRef store) {
     auto run = [&](const auto* weights) {
       AccumulateBlockwiseFilter(
           input_data, input_zero_point, row_zero_points, weights, batches,

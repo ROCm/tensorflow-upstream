@@ -1176,7 +1176,7 @@ def TFL_FullyConnectedOp : TFL_Op<"fully_connected", [
   let arguments = (ins
     TFL_TensorOf<[F32, F16, QI8, QUI8, QI16, QUI16]>:$input,
     TFL_TensorOf<[F32, F16, QI2, QI4, QI8, QUI8, QI16, TFL_BlockwiseQuantType]>:$filter,
-    TFL_TensorOfOrNone<[F32, F16, QI32, QUI32]>:$bias,
+    TFL_TensorOfOrNone<[F32, F16, QI32, QUI32, I64]>:$bias,
 
     TFL_AFAttr:$fused_activation_function,
     TFL_FullyConnectedOptionsWeightFormatAttr:$weights_format,
@@ -4625,6 +4625,11 @@ def TFL_QuantizeOp: TFL_Op<"quantize", [
 
 def TFL_DensifyOp: TFL_Op<"densify", [
     Pure,
+    PredOpTrait<"input and output must have same shape",
+      CPred<"llvm::cast<ShapedType>($_op.getOperand(0).getType()).hasRank() == "
+            "llvm::cast<ShapedType>($_op.getResult(0).getType()).hasRank() && "
+            "llvm::cast<ShapedType>($_op.getOperand(0).getType()).getShape() == "
+            "llvm::cast<ShapedType>($_op.getResult(0).getType()).getShape()">>,
     PredOpTrait<"input and output must have same element type",
       TFL_TCresVTEtIsSameAsOp<0, 0>>]> {
   let summary = "Densify operator";
