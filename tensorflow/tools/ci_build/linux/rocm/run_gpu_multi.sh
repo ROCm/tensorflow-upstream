@@ -75,6 +75,7 @@ bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.b
         --config=rocm_cache \
         --config=nonpip_multi_gpu \
         --config=sigbuild_local_cache \
+        --test_env=TF_FORCE_GPU_ALLOW_GROWTH=true \
         --action_env=TF_PYTHON_VERSION=$PYTHON_VERSION \
         --repo_env="ROCM_PATH=$ROCM_PATH" \
         --dynamic_mode=off
