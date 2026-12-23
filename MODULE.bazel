@@ -152,9 +152,9 @@ bazel_dep(name = "rules_ml_toolchain")
 
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-DyPpivV94o/rvCzthoVGLPacEFAnC3V4ryqqE/6Qdks=",
-    strip_prefix = "rules_ml_toolchain-c3a7158891712f5dba4a431b435f29f18df3fc67",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/c3a7158891712f5dba4a431b435f29f18df3fc67.tar.gz"],
+    integrity = "sha256-sbHpWMTmdcGhuWUIOJg6m9HnZOKHyA/4cBQFJdM0CGY=",
+    strip_prefix = "rules_ml_toolchain-1cd182385dc10193739336ca689d9200056e51f4",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/1cd182385dc10193739336ca689d9200056e51f4.tar.gz"],
 )
 
 bazel_dep(name = "xla", repo_name = "xla")
