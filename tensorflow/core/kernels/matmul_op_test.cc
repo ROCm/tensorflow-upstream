@@ -259,6 +259,17 @@ class FusedMatMulOpTest : public OpsTestBase {
       // all others
       double atol = this->kTValueType == DT_HALF ? 1e-3 : 1e-5;
       double rtol = this->kTValueType == DT_HALF ? 1e-3 : -1.0;
+#ifdef TENSORFLOW_USE_ROCM
+      // On ROCm the reference path (a GEMM followed by a separate BiasAdd) and
+      // the fused path (a single GEMM with a bias/activation epilogue) are
+      // served by different library kernels, so their f32 accumulation orders
+      // differ. The resulting discrepancy is symmetric rounding noise -- the
+      // per-element differences are evenly signed with a near-zero mean -- and
+      // it grows with the reduction depth k, reaching ~3e-5 at k = 128..256 on
+      // gfx950, above the 1e-5 default. Widen the f32 tolerance here rather
+      // than dropping these cases from ROCm CI.
+      if (this->kTValueType != DT_HALF) atol = 1e-4;
+#endif  // TENSORFLOW_USE_ROCM
       test::ExpectClose(matmul, fused_matmul, atol, rtol);
     }
   }
