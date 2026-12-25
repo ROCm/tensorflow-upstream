@@ -42,6 +42,7 @@
     * `tfl.embedding_lookup` now supports INT2, INT4, UINT4, INT8, UINT8 and INT16 tables quantized with N-D blockwise quantization (`BlockwiseQuantization.block_shape`), including fractional zero points such as a centered INT2 grid, with FLOAT32 or FLOAT16 outputs (EMBEDDING_LOOKUP op version 6). The converter folds constant blockwise dequantized tables into such lookups.
     * `tfl.logistic` now accepts FLOAT16 inputs and outputs (the LOGISTIC kernel already supports them at version 1), and the converter fuses float16 sigmoids into it, including the overflow-free `select(x >= 0, 1, exp(-|x|)) / (1 + exp(-|x|))` form that JAX lowers `jax.nn.sigmoid` to.
     * Added int8-input, float32/float16-output support to `FULLY_CONNECTED` (v18) and `BATCH_MATMUL` (v6) reference kernels.
+    * `tfl.svdf` now supports rank-3 sequence inputs `[batch, time, input_size]` producing `[batch, time, num_units]` outputs across float, hybrid, and full-integer kernels (SVDF op version 5).
 * `tf.function` / `PolymorphicFunction`:
     * Added `clear_cache()` method to `PolymorphicFunction` to explicitly clear compiled concrete functions and dispatch tables, freeing retained graph memory.
 * `tf.distribute.experimental`
@@ -70,7 +71,11 @@
 *   `tf.dtypes.saturate_cast`: `int64` inputs no longer get a wrong upper limit
     on x86 when the output dtype can hold the `int64` maximum, which clamped
     every value to the `int64` minimum. `uint32` and `uint64` inputs no longer
-    raise `NotFoundError`.
+    raise `NotFoundError`. Floating-point and complex casts to `int64` or
+    `uint64` now clamp overflowing positive values to one input ULP below 2^63
+    or 2^64 on all backends (matching 32-bit casts) to avoid undefined behavior.
+    Backends with saturating conversions (GPU, XLA, arm64) previously returned
+    the exact `int64`/`uint64` maximum.
 *   `tf.data.experimental.CsvDataset` and `make_csv_dataset`: restoring an
     iterator from a checkpoint with `header=True` no longer loses rows or fails
     with a parse error.

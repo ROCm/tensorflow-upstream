@@ -73,9 +73,11 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
 #include "xla/backends/gpu/codegen/nested_kernel_utils.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
@@ -89,6 +91,8 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/future.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -99,7 +103,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
@@ -456,12 +459,15 @@ NestedKernelSpec BuildNestedKernelSpecImpl(
 
   if (analysis.emitter_fusion_kind() ==
       HloFusionAnalysis::EmitterFusionKind::kTriton) {
-    std::optional<TritonFusion::LaunchConfig> launch_config =
+    absl::StatusOr<std::optional<TritonFusion::LaunchConfig>> launch_config =
         TritonFusion::GetLaunchConfig(&analysis);
-    CHECK(launch_config.has_value())
+    CHECK_OK(launch_config)
         << "Failed to get launch config for nested Triton fusion: "
         << analysis.fusion().ToString();
-    spec.launch_dims = launch_config->launch_dimensions;
+    CHECK(launch_config->has_value())
+        << "Failed to get launch config for nested Triton fusion: "
+        << analysis.fusion().ToString();
+    spec.launch_dims = (*launch_config)->launch_dimensions;
     spec.kind = NestedKernelSpec::Kind::kLeaf;
     return spec;
   }
@@ -531,10 +537,14 @@ NestedKernelSpec BuildNestedKernelSpecImpl(
             spec.input_arg_indices[operand->parameter_number()]);
         continue;
       }
+      const HloInstruction* unwrapped = operand;
+      while (unwrapped->opcode() == HloOpcode::kBitcast) {
+        unwrapped = unwrapped->operand(0);
+      }
 
       CHECK(spec.kind == NestedKernelSpec::Kind::kPhased);
       auto [prod_inst, prod_shape_index] =
-          operand->LatestNonGteAncestorAndIndex();
+          unwrapped->LatestNonGteAncestorAndIndex();
       CHECK(absl::c_any_of(spec.children, [&](const NestedKernelSpec& c) {
         return c.fusion == prod_inst;
       }));
@@ -743,6 +753,12 @@ absl::Status ThreadBlockSpecializedFusion::EmitLauncherBody(
   mlir::Block* entry_block = entry_function.addEntryBlock();
   b.setInsertionPointToStart(entry_block);
 
+  if (IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   device_info_.gpu_compute_capability())) {
+    mlir::NVVM::GriddepcontrolOp::create(b,
+                                         mlir::NVVM::GridDepActionKind::wait);
+  }
+
   // Add unrealized casts to LLVM pointers to be used when calling leaf kernels
   // as llvm functions.
   llvm::SmallVector<mlir::Value> arg_ptrs;
@@ -788,11 +804,20 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
   std::vector<const NestedKernelSpec*> leaf_specs =
       CollectLeafSpecs(root_spec_);
 
+  const bool use_pdl =
+      IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   device_info_.gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
   std::optional<emitters::KernelArguments> outer_args;
   if (buffer_assignment != nullptr) {
-    ABSL_ASSIGN_OR_RETURN(outer_args, emitters::KernelArguments::Create(
-                                     *buffer_assignment,
-                                     GetDefaultBufferAlignment(), &fusion));
+    ABSL_ASSIGN_OR_RETURN(outer_args,
+                     emitters::KernelArguments::Create(
+                         *buffer_assignment, GetDefaultBufferAlignment(),
+                         &fusion, arg_options));
   }
 
   int64_t max_shmem_bytes = 0;
@@ -811,21 +836,24 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
 
     if (nested_analysis.emitter_fusion_kind() ==
         HloFusionAnalysis::EmitterFusionKind::kTriton) {
-      std::optional<TritonFusion::LaunchConfig> launch_config =
-          TritonFusion::GetLaunchConfig(&nested_analysis);
-      TF_RET_CHECK(launch_config.has_value());
+      TF_RET_CHECK(nested_analysis.fusion_backend_config()
+                       .has_block_level_fusion_config());
+      ABSL_ASSIGN_OR_RETURN(xtile::BlockLevelParameters block_level_parameters,
+                       xtile::ParseAndVerifyBlockLevelParameters(
+                           *leaf_spec.fusion->fused_instructions_computation(),
+                           nested_analysis.fusion_backend_config()
+                               .block_level_fusion_config()));
 
       ABSL_ASSIGN_OR_RETURN(
           TritonKernelSource triton_source,
           CreateTritonModule(nested_fn_name, *leaf_spec.fusion, device_info_,
-                             launch_config->block_level_parameters,
-                             mlir_context));
+                             block_level_parameters, mlir_context));
       ABSL_ASSIGN_OR_RETURN(
           triton_source,
-          LowerTritonToLlvmDialect(
-              nested_fn_name, *fusion.GetModule(), device_info_,
-              launch_config->block_level_parameters, std::move(triton_source),
-              mlir_context, /*is_xla_fusion=*/true));
+          LowerTritonToLlvmDialect(nested_fn_name, *fusion.GetModule(),
+                                   device_info_, block_level_parameters,
+                                   std::move(triton_source), mlir_context,
+                                   /*is_xla_fusion=*/true));
       nested_module = std::move(triton_source).TakeModule();
     } else {
       std::unique_ptr<MlirKernelEmitter> nested_emitter =
@@ -889,10 +917,11 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
   mlir::OwningOpRef<mlir::ModuleOp> launcher_module =
       llvm_ir::CreateMlirModuleOp(loc);
 
-  ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
-                   emitters::EmitKernelApi(
-                       *launcher_module, fusion, buffer_assignment,
-                       GetDefaultBufferAlignment(), entry_function_name));
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::func::FuncOp entry_func,
+      emitters::EmitKernelApi(*launcher_module, fusion, buffer_assignment,
+                              GetDefaultBufferAlignment(), entry_function_name,
+                              arg_options));
   // Intermediate output buffers written before a block or cluster barrier and
   // read in a later phase appear in both `output_arg_indices` (from the root)
   // and a leaf's `input_arg_indices`. Mark them `xla.aliased` so
@@ -982,10 +1011,18 @@ AsyncThunkSequence ThreadBlockSpecializedFusion::Emit(
     }
   }
 
+  const bool use_pdl =
+      IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   thunk_emitter_context.gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments args,
                    emitters::KernelArguments::Create(
                        thunk_emitter_context.buffer_assignment(),
-                       GetDefaultBufferAlignment(), &fusion));
+                       GetDefaultBufferAlignment(), &fusion, arg_options));
 
   std::string discriminator = GetSpecCacheDiscriminator(root_spec_);
   std::string fingerprint = emitters::GetComputationFingerprint(
@@ -1013,10 +1050,6 @@ AsyncThunkSequence ThreadBlockSpecializedFusion::Emit(
                 kernel_name, thunk_emitter_context.data_layout(),
                 thunk_emitter_context.target_triple(),
                 safe_module.getModuleUnlocked()));
-
-            bool use_pdl =
-                IsPdlEnabled(fusion.GetModule()->config().debug_options(),
-                             thunk_emitter_context.gpu_compute_capability());
 
             GpuKernelSpec spec{std::move(kernel_name), std::move(launch_dims),
                                args, std::nullopt, use_pdl};

@@ -28,7 +28,9 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -37,16 +39,17 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_dot_fusion_cost_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -55,7 +58,6 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -121,8 +123,8 @@ class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
       absl::Span<const int64_t> tile_sizes) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
                      TilingSpace::Create(fusion_adaptor, &mlir_context_));
-    ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(
-        xla::xtile::GetPaddedTileSizes(tile_sizes)));
+    ABSL_RETURN_IF_ERROR(
+        tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
     ABSL_ASSIGN_OR_RETURN(
         TiledHloComputation tiled_hlo_computation,
         TiledHloComputation::Tile(fusion_adaptor, std::move(tiling_space)));
@@ -193,6 +195,28 @@ ENTRY e {
       indexing_cost_model_.EstimateRunTimeForTriton(root, &custom_params));
 
   EXPECT_NE(result_with_custom.exec_time, result_default.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTritonWithoutBlockLevelConfigReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+triton_fusion {
+  p0 = f32[128] parameter(0)
+  ROOT neg = f32[128] negate(p0)
+}
+
+ENTRY e {
+  p0 = f32[128] parameter(0)
+  ROOT fusion = f32[128] fusion(p0), kind=kCustom, calls=triton_fusion,
+    backend_config={"fusion_backend_config": {"kind": "__triton"}}
+}
+)"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(indexing_cost_model_.EstimateRunTimeForTriton(root, nullptr),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(GpuIndexingPerformanceModelTest, TritonGemmComputeBoundBf16NumStages1) {
@@ -2061,6 +2085,86 @@ ENTRY main {
 }
 
 TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTilingForFusionAsync_ReduceBelowMinTileSizeFloorRejected) {
+  // Concatenate operands of sizes 10 and 14 along the reduction dimension have
+  // gcd = 2, so the largest power-of-two tile size satisfying the constraints
+  // is 2, which is below the minimum reduction tile size floor (4).
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+reduce_fusion {
+  p0 = f32[64,10] parameter(0)
+  p1 = f32[64,14] parameter(1)
+  concat = f32[64,24] concatenate(p0, p1), dimensions={1}
+  init = f32[] constant(0)
+  ROOT reduce = f32[64] reduce(concat, init), dimensions={1}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[64,10] parameter(0)
+  p1 = f32[64,14] parameter(1)
+  ROOT fusion = f32[64] fusion(p0, p1), kind=kCustom, calls=reduce_fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
+                       indexing_cost_model_
+                           .TryFindBestTilingForFusionAsync(
+                               *HloFusionAdaptor::ForInstruction(root))
+                           .Await());
+  EXPECT_TRUE(
+      std::holds_alternative<FusionDecision>(tiled_runtime_data_or_error));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TryFindBestTilingForFusionAsync_TinyUntiledReduceSucceeds) {
+  // Unconstrained reduction with reduction_size == 2 (< min reduction tile size
+  // floor) still succeeds untiled.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+reduce_fusion {
+  p0 = f32[64,2] parameter(0)
+  init = f32[] constant(0)
+  ROOT reduce = f32[64] reduce(p0, init), dimensions={1}, to_apply=add
+}
+
+ENTRY main {
+  p0 = f32[64,2] parameter(0)
+  ROOT fusion = f32[64] fusion(p0), kind=kCustom, calls=reduce_fusion,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+})hlo"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
+                       indexing_cost_model_
+                           .TryFindBestTilingForFusionAsync(
+                               *HloFusionAdaptor::ForInstruction(root))
+                           .Await());
+  ASSERT_TRUE(
+      std::holds_alternative<TiledRunTimeData>(tiled_runtime_data_or_error));
+  const TiledRunTimeData& tiled_runtime_data =
+      std::get<TiledRunTimeData>(tiled_runtime_data_or_error);
+  EXPECT_THAT(tiled_runtime_data.block_level_parameters.sequential_tile_sizes,
+              IsEmpty());
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
        EstimateRunTimeForTiledFusion_DotWithEpilogue) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule m
@@ -3483,8 +3587,7 @@ TEST_P(RegisterFitConsistencyTest, PreFilterMatchesExactFitCheck) {
   EXPECT_FALSE(passes_check(too_large_tile_sizes));
 
   for (const llvm::SmallVector<int64_t, 4>& tiling : tilings) {
-    llvm::SmallVector<int64_t, 4> tile_sizes =
-        xla::xtile::GetPaddedTileSizes(tiling);
+    llvm::SmallVector<int64_t, 4> tile_sizes = GetPaddedTileSizes(tiling);
     if (!tile(tile_sizes).ok()) {
       // Not all tilings from `GetCandidateTilings` can be tiled.
       continue;

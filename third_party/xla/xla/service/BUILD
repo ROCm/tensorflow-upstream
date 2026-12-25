@@ -657,13 +657,13 @@ xla_cc_test(
         "//xla:util",
         "//xla:window_util",
         "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/hlo/ir:dfs_hlo_visitor_with_default",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:pattern_matcher_gmock",
         "//xla/hlo/testlib:test",
         "//xla/hlo/testlib:test_helpers",
-        "//xla/service/gpu:backend_configs_cc",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/algorithm:container",
@@ -1050,8 +1050,8 @@ cc_library(
     name = "cpu_plugin",
     deps = [
         ":service",
+        "//xla/backends/cpu/runtime/transfer_manager:cpu_transfer_manager",
         "//xla/service/cpu:cpu_compiler",
-        "//xla/service/cpu:cpu_transfer_manager",
         "//xla/stream_executor/host:host_platform",
     ],
 )
@@ -1287,6 +1287,7 @@ cc_library(
         "//xla/backends/gpu:__pkg__",
         "//xla/backends/gpu/ffi:__pkg__",
         "//xla:native_custom_call_handler_allowlist",
+        "//xla/backends/cpu/runtime:__subpackages__",
         "//xla/backends/gpu/runtime:__subpackages__",
         "//xla/backends/gpu/tests:__pkg__",
         "//xla/backends/gpu/hlo/transforms:__subpackages__",
@@ -1389,7 +1390,9 @@ xla_test(
         "//xla:autotune_results_proto_cc",
         "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor:target_gpu_compute_capability",
         "//xla/stream_executor/gpu:gpu_init",
+        "//xla/stream_executor/rocm:rocm_compute_capability_proto_cc",
         "//xla/tests:xla_internal_test_main",  # fixdeps: keep
         "//xla/tests:xla_test_backend_predicates",
         "@com_google_googletest//:gtest",
@@ -2779,10 +2782,11 @@ cc_library(
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_proto_cc",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
+        "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
+        "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/ir:hlo_module_metadata",
-        "//xla/service/gpu:backend_configs_cc",
-        "//xla/service/gpu:cublas_cudnn",
         "//xla/stream_executor:dnn",
         "//xla/tools/fusion_explorer:fusion_explorer_embed",
         "//xla/tsl/lib/gtl:map_util",
@@ -2949,6 +2953,7 @@ cc_library(
     deps = [
         ":computation_layout",
         ":device_assignment",
+        ":hlo_module_config",
         ":hlo_runner_interface",
         "//xla:executable_run_options",
         "//xla:future",
@@ -2959,8 +2964,10 @@ cc_library(
         "//xla:status_macros",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/ir:hlo_sharding",
         "//xla/pjrt:host_memory_spaces",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",
@@ -2971,6 +2978,7 @@ cc_library(
         "//xla/tsl/lib/io:zlib_compression_options",
         "//xla/tsl/lib/io:zlib_inputstream",
         "//xla/tsl/lib/io:zlib_outputbuffer",
+        "//xla/tsl/lib/strings:proto_serialization",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "@com_google_absl//absl/algorithm:container",
@@ -3039,6 +3047,7 @@ xla_cc_test(
     name = "hlo_runner_test",
     srcs = ["hlo_runner_test.cc"],
     deps = [
+        ":compilation_environments",
         ":device_assignment",
         ":fake_multi_host_pjrt_client",
         ":hlo_runner",
@@ -3052,6 +3061,7 @@ xla_cc_test(
         "//xla:xla_data_proto_cc",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/ir:hlo_sharding",
         "//xla/hlo/parser:hlo_parser",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_common",
@@ -3063,6 +3073,7 @@ xla_cc_test(
         "//xla/tsl/concurrency:ref_count",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
@@ -3111,6 +3122,7 @@ xla_cc_test(
         ":tuple_util",
         "//xla:shape_tree",
         "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -3470,6 +3482,7 @@ cc_library(
         ":device_assignment",
         ":hlo_module_config",
         ":source_target_pairs",
+        "//xla:debug_options_flags",
         "//xla:shape_util",
         "//xla:side_effect_util",
         "//xla:status_macros",
@@ -3483,6 +3496,7 @@ cc_library(
         "//xla/runtime:device_id",
         "//xla/runtime:logical_device_id",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -3505,6 +3519,7 @@ xla_cc_test(
         ":hlo_module_config",
         ":source_target_pairs",
         "//xla:array2d",
+        "//xla:debug_options_flags",
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:side_effect_util",
@@ -3846,6 +3861,21 @@ xla_aot_compile_cpu(
     module = "xla_aot_compile_test.mlir",
 )
 
+xla_aot_compile_cpu(
+    name = "xla_aot_compile_test_cpu_executable_so",
+    module = "xla_aot_compile_test.mlir",
+    tags = [
+        "no_mac",
+        "no_windows",
+    ],
+    target_compatible_with = select({
+        "//xla/tsl:linux_aarch64": [],
+        "//xla/tsl:linux_x86_64": [],
+        "//conditions:default": ["@platforms//os:none"],
+    }),
+    xla_flags = "--xla_cpu_aot_emit_shared_object=true",
+)
+
 # This model won't run. It is just used to test that the target features are propagated correctly.
 xla_aot_compile_cpu(
     name = "xla_aot_compile_test_cpu_executable_with_target_config",
@@ -3854,8 +3884,39 @@ xla_aot_compile_cpu(
 )
 
 xla_aot_compile_cpu(
+    name = "xla_aot_compile_test_cpu_executable_with_target_config_so",
+    module = "xla_aot_compile_test.mlir",
+    tags = [
+        "no_mac",
+        "no_windows",
+    ],
+    target_compatible_with = select({
+        "//xla/tsl:linux_aarch64": [],
+        "//xla/tsl:linux_x86_64": [],
+        "//conditions:default": ["@platforms//os:none"],
+    }),
+    target_features = "+avx2,+fma",
+    xla_flags = "--xla_cpu_aot_emit_shared_object=true",
+)
+
+xla_aot_compile_cpu(
     name = "xla_aot_compile_stablehlo_test_cpu_executable",
     module = "xla_aot_compile_stablehlo_test.mlir",
+)
+
+xla_aot_compile_cpu(
+    name = "xla_aot_compile_stablehlo_test_cpu_executable_so",
+    module = "xla_aot_compile_stablehlo_test.mlir",
+    tags = [
+        "no_mac",
+        "no_windows",
+    ],
+    target_compatible_with = select({
+        "//xla/tsl:linux_aarch64": [],
+        "//xla/tsl:linux_x86_64": [],
+        "//conditions:default": ["@platforms//os:none"],
+    }),
+    xla_flags = "--xla_cpu_aot_emit_shared_object=true",
 )
 
 xla_aot_compile_gpu(
@@ -3983,7 +4044,17 @@ xla_cc_test(
         ":xla_aot_compile_test_cpu_executable",
         ":xla_aot_compile_test_cpu_executable_with_target_config",
         ":xla_aot_compile_test_gpu_executable_convolution_runtime_autotuning",
-    ],
+    ] + select({
+        "//xla/tsl:linux_aarch64": [
+            ":xla_aot_compile_test_cpu_executable_so",
+            ":xla_aot_compile_test_cpu_executable_with_target_config_so",
+        ],
+        "//xla/tsl:linux_x86_64": [
+            ":xla_aot_compile_test_cpu_executable_so",
+            ":xla_aot_compile_test_cpu_executable_with_target_config_so",
+        ],
+        "//conditions:default": [],
+    }),
     tags = [
         "no_oss",
     ],
@@ -3995,6 +4066,7 @@ xla_cc_test(
         "//xla:literal",
         "//xla:literal_util",
         "//xla/backends/cpu/codegen:ir_compiler",
+        "//xla/backends/cpu/runtime:shared_object_function_library",
         "//xla/client:client_library",
         "//xla/client:executable_build_options",
         "//xla/client:local_client",
@@ -4002,7 +4074,9 @@ xla_cc_test(
         "//xla/service/cpu:cpu_aot_loader",
         "//xla/service/cpu:cpu_compiler",
         "//xla/service/cpu:executable_proto_cc",
+        "//xla/service/cpu:function_library_loader",
         "//xla/service/cpu:orc_function_library_loader",
+        "//xla/service/cpu:shared_object_function_library_loader",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:test",
         "@com_google_absl//absl/base:log_severity",
@@ -4010,6 +4084,8 @@ xla_cc_test(
         "@com_google_absl//absl/log:log_entry",
         "@com_google_absl//absl/log:log_sink",
         "@com_google_absl//absl/log:log_sink_registry",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
@@ -4020,9 +4096,18 @@ xla_cc_test(
 xla_cc_test(
     name = "xla_aot_compile_stablehlo_cpu_test",
     srcs = ["xla_aot_compile_stablehlo_cpu_test.cc"],
-    data = [":xla_aot_compile_stablehlo_test_cpu_executable"],
+    data = [":xla_aot_compile_stablehlo_test_cpu_executable"] + select({
+        "//xla/tsl:linux_aarch64": [
+            ":xla_aot_compile_stablehlo_test_cpu_executable_so",
+        ],
+        "//xla/tsl:linux_x86_64": [
+            ":xla_aot_compile_stablehlo_test_cpu_executable_so",
+        ],
+        "//conditions:default": [],
+    }),
     tags = ["not_run:arm"],  # b/341355246
     deps = [
+        ":compiled_module",
         ":cpu_plugin",
         ":platform_util",
         ":shaped_buffer",
@@ -4030,16 +4115,20 @@ xla_cc_test(
         "//xla:executable_run_options",
         "//xla:literal",
         "//xla:literal_util",
+        "//xla/backends/cpu/runtime:shared_object_function_library",
         "//xla/client:client_library",
         "//xla/client:executable_build_options",
         "//xla/client:local_client",
+        "//xla/service/cpu:cpu_aot_loader",
         "//xla/service/cpu:cpu_compiler",
+        "//xla/service/cpu:shared_object_function_library_loader",
         "//xla/tests:literal_test_util",
+        "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/platform:env",
         "@tsl//tsl/platform:path",
-        "@tsl//tsl/platform:test",
     ],
 )
 

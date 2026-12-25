@@ -29,17 +29,18 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/codegen/triton/triton_version.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform.h"
@@ -429,7 +430,25 @@ ENTRY main {
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest, Version) {
-  EXPECT_NE(backend_.version(), "");
+  DebugOptions disabled_options = debug_options_;
+  disabled_options
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
+  BlockLevelEmitterBackend disabled_backend(&disabled_options, &compiler_,
+                                            compiler_.ShapeSizeBytesFunction(),
+                                            &target_config_);
+
+  DebugOptions enabled_options = debug_options_;
+  enabled_options
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  BlockLevelEmitterBackend enabled_backend(&enabled_options, &compiler_,
+                                           compiler_.ShapeSizeBytesFunction(),
+                                           &target_config_);
+
+  EXPECT_NE(disabled_backend.version(), "");
+  EXPECT_NE(enabled_backend.version(), "");
+  EXPECT_NE(disabled_backend.version(), enabled_backend.version());
+  EXPECT_NE(disabled_backend.version(), GetTritonVersion());
+  EXPECT_NE(enabled_backend.version(), GetTritonVersion());
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest, IsSupportedConcatenate) {

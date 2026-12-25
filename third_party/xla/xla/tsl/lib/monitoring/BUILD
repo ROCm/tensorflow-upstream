@@ -42,6 +42,7 @@ package(
         "//tensorflow/core/platform:__subpackages__",
         "//tensorflow/core/tfrt:__subpackages__",
         # tensorflow/compiler/xla/pjrt:metrics depends on this package
+        "//xla/backends/cpu/core:__subpackages__",
         "//xla/backends/gpu/core:__subpackages__",
         "//xla/pjrt:__subpackages__",
         "//xla/service/gpu:__subpackages__",
@@ -255,6 +256,7 @@ tsl_cc_test(
         ":sampler",
         ":test_utils",
         ":types",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )

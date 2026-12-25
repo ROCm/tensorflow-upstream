@@ -33,7 +33,10 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
+#include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
@@ -45,8 +48,6 @@ limitations under the License.
 #include "xla/service/buffer_value.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_buffer.h"
 #include "xla/service/hlo_value.h"
 #include "xla/shape_util.h"
@@ -232,12 +233,15 @@ bool RequiresCollectiveInput(const HloUse& use, const DebugOptions& option) {
     return true;
   }
 
-  // Handle one-shot RaggedAllToAll with NCCL enabled: operand 1 (the output
-  // buffer) requires collective memory.
-  if (IsOneShotRaggedAllToAllWithNcclEnabled(option) &&
-      IsRaggedAllToAllOrAsyncStartRaggedAllToAll(user) &&
-      use.operand_number == 1) {
-    return true;
+  if (IsRaggedAllToAllOrAsyncStartRaggedAllToAll(user) &&
+      (use.operand_number == 0 || use.operand_number == 1)) {
+    const RaggedAllToAllImplSelection selection =
+        ResolveRaggedAllToAllImpl(option);
+    if (selection.force_symmetric_buffer ||
+        (use.operand_number == 1 && selection.one_shot_kernel &&
+         selection.barrier_with_nccl)) {
+      return true;
+    }
   }
 
   // Check custom calls and dynamic-slice fusions with memory-space annotations.
@@ -263,10 +267,13 @@ bool RequiresCollectiveOutput(const HloValue& value,
     return true;
   }
 
-  // Handle one-shot RaggedAllToAll with NCCL enabled.
-  if (IsOneShotRaggedAllToAllWithNcclEnabled(option) &&
-      IsRaggedAllToAllOrAsyncDoneRaggedAllToAll(def)) {
-    return true;
+  if (IsRaggedAllToAllOrAsyncDoneRaggedAllToAll(def)) {
+    const RaggedAllToAllImplSelection selection =
+        ResolveRaggedAllToAllImpl(option);
+    if (selection.force_symmetric_buffer ||
+        (selection.one_shot_kernel && selection.barrier_with_nccl)) {
+      return true;
+    }
   }
 
   // Check custom calls and dynamic-slice fusions with memory-space annotations.

@@ -35,8 +35,11 @@ limitations under the License.
 #include "riegeli/base/maker.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
+#include "xla/backends/gpu/codegen/gpu_kernel_spec.pb.h"
+#include "xla/backends/gpu/core/launch_dimensions.pb.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/debug_options_runtime_fields.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout.h"
@@ -285,11 +288,14 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("binary"),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("asm_text"),
           // The XLA:CPU executable embedded in HostExecuteStartThunk holds the
-          // compile host's machine code and CPU name and features.
+          // compile host's machine code, CPU name/features, and sanitizer
+          // options.
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "object_files"),
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "target_machine_options"),
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "sanitizer_options"),
           // Module ids come from a process-wide counter. IgnoreField applies
           // per message type, so this ignores HloModuleProto.id everywhere.
           FieldByPath(gpu::GpuExecutableProto::descriptor(),
@@ -311,19 +317,28 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
               "ptx"),
           stream_executor::KernelLoaderSpecProto::descriptor()->FindFieldByName(
               "cubin"),
-          // Opaque collective-kernel binary and its compiler-computed dynamic
-          // shared-memory size, same as the KernelLoaderSpecProto payloads
-          // above.
+          // Opaque collective-kernel binary and compiler-chosen dynamic
+          // shared-memory sizes across kernel, custom-kernel, and collective
+          // kernel thunks.
           gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
               "cubin"),
           gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
               "shmem_bytes"),
-          // Per-kernel launch and scratch-buffer settings chosen by the
+          gpu::KernelThunkProto::descriptor()->FindFieldByName("shmem_bytes"),
+          gpu::GpuKernelSpecProto::descriptor()->FindFieldByName(
+              "scratch_bytes"),
+          // Compiler-chosen grid/block launch dimensions across kernel,
+          // custom-kernel, and collective kernel thunks. Ignoring only these
+          // leaf fields keeps `cluster_dims` (which switches to cluster launch
+          // attributes) and any future LaunchDimensionsProto fields compared.
+          gpu::LaunchDimensionsProto::descriptor()->FindFieldByName(
+              "block_counts"),
+          gpu::LaunchDimensionsProto::descriptor()->FindFieldByName(
+              "thread_counts_per_block"),
+          // Per-kernel scratch-buffer and barrier settings chosen by the
           // compiler. Older runtimes already handle any value for these fields,
           // while mode switches and any newly added kernel_spec fields stay
           // compared.
-          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
-              "launch_dimensions"),
           gpu::ScratchBufferSpecProto::descriptor()->FindFieldByName(
               "size_bytes"),
           gpu::CollectiveKernelSpecProto::descriptor()->FindFieldByName(
@@ -361,6 +376,8 @@ absl::Status AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(
               "target_machine_options"),
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "data_layout"),
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "sanitizer_options"),
           // TODO(b/567825028): Debug options are still ignored entirely on CPU,
           // and the CPU golden predates current DebugOptions defaults. Compare
           // the runtime fields here too once the runtime field list is audited
@@ -561,9 +578,11 @@ absl::StatusOr<PjRtExecutableRef> AOTInterceptionPjrtClient::Compile(
       ABSL_ASSIGN_OR_RETURN(PjRtExecutableRef exec,
                        inner_client_->Compile(computation, std::move(options)));
       TF_RET_CHECK(exec != nullptr) << "Compile() returned nullptr";
+      const PjRtExecutable* cpp_exec = exec->down_cast<PjRtExecutable>();
+      TF_RET_CHECK(cpp_exec != nullptr) << "Expected PjRtExecutable";
       ABSL_RETURN_IF_ERROR(mode_ == AOTTestMode::kUpdateGolden
-                          ? DumpGolden(*exec)
-                          : VerifyAgainstGolden(*exec));
+                          ? DumpGolden(*cpp_exec)
+                          : VerifyAgainstGolden(*cpp_exec));
       return exec;
     }
   }
@@ -666,7 +685,8 @@ AOTInterceptionPjrtClient::GetDefaultDeviceAssignment(
 absl::StatusOr<DeviceAssignment>
 AOTInterceptionPjrtClient::GetDefaultDeviceAssignment(
     int num_replicas, std::optional<int> num_replicas_per_slice,
-    int num_partitions, const MultiSliceConfig* multi_slice_config) const {
+    int num_partitions,
+    const MultiSliceConfigInterface* multi_slice_config) const {
   return inner_client_->GetDefaultDeviceAssignment(
       num_replicas, num_replicas_per_slice, num_partitions, multi_slice_config);
 }

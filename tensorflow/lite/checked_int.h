@@ -57,6 +57,15 @@ namespace tflite {
   (static_cast<bool>(TFLITE_EXPECT_FALSE((OPERAND_OVERFLOW) || (OP_OVERFLOW))))
 #endif
 
+// Disables the reports of unsigned wrapping by Clang's
+// `-fsanitize=unsigned-integer-overflow`.
+#if defined(__clang__)
+#define TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP \
+  __attribute__((no_sanitize("unsigned-integer-overflow")))
+#else
+#define TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP
+#endif
+
 namespace checked_int_internal {
 
 template <class R>
@@ -66,6 +75,35 @@ using Widen = std::conditional_t<std::is_signed_v<R>, int64_t, uint64_t>;
 constexpr uint64_t hi(const uint64_t x) { return x >> 32; }
 // Extracts the 32 low bits of `x`.
 constexpr uint64_t lo(const uint64_t x) { return x & 0xffffffff; }
+
+// Modular arithmetic on unsigned operands, for the expressions that wrap on
+// purpose.
+template <class U>
+TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP constexpr U WrappingNeg(
+    U x) noexcept {
+  return static_cast<U>(U{0} - x);
+}
+
+template <class U>
+TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP constexpr U WrappingAdd(
+    U a, U b) noexcept {
+  return static_cast<U>(a + b);
+}
+
+template <class U>
+TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP constexpr U WrappingSub(
+    U a, U b) noexcept {
+  return static_cast<U>(a - b);
+}
+
+// Multiplies in at least `unsigned int`: types narrower than `int` would
+// otherwise be promoted to `int`, where the product can overflow.
+template <class U>
+TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP constexpr U WrappingMul(
+    U a, U b) noexcept {
+  using P = std::common_type_t<U, unsigned int>;
+  return static_cast<U>(static_cast<P>(a) * static_cast<P>(b));
+}
 
 // Upper and lower halves of the 128-bit product of `a` and `b`.
 inline uint64_t MulWide(uint64_t a, uint64_t b, uint64_t* high) noexcept {
@@ -85,7 +123,7 @@ inline uint64_t MulWide(uint64_t a, uint64_t b, uint64_t* high) noexcept {
   const uint64_t hi_hi = hia * hib;
   const uint64_t cross = hi(lo_lo) + lo(hi_lo) + lo_hi;
   *high = hi_hi + hi(hi_lo) + hi(cross);
-  return a * b;
+  return WrappingMul(a, b);
 #endif
 }
 
@@ -102,7 +140,7 @@ template <class T>
 SignMagnitude ToSignMagnitude(T value) noexcept {
   if constexpr (std::is_signed_v<T>) {
     if (value < 0) {
-      return {true, uint64_t{0} - static_cast<uint64_t>(value)};
+      return {true, WrappingNeg(static_cast<uint64_t>(value))};
     }
   }
   return {false, static_cast<uint64_t>(value)};
@@ -114,7 +152,7 @@ SignMagnitude ToSignMagnitude(T value) noexcept {
 template <class R>
 bool FromSignMagnitude(bool negative, uint64_t magnitude, bool wide,
                        R* res) noexcept {
-  *res = static_cast<R>(negative ? uint64_t{0} - magnitude : magnitude);
+  *res = static_cast<R>(negative ? WrappingNeg(magnitude) : magnitude);
   if (wide) {
     return true;
   }
@@ -132,7 +170,7 @@ bool FromSignMagnitude(bool negative, uint64_t magnitude, bool wide,
 template <class R>
 bool AddSignMagnitude(SignMagnitude x, SignMagnitude y, R* res) noexcept {
   if (x.negative == y.negative) {
-    const uint64_t magnitude = x.magnitude + y.magnitude;
+    const uint64_t magnitude = WrappingAdd(x.magnitude, y.magnitude);
     return FromSignMagnitude(x.negative, magnitude, magnitude < x.magnitude,
                              res);
   }
@@ -169,7 +207,7 @@ bool AddOverflow(R a, R b, R* res) noexcept {
     return wide < static_cast<W>(std::numeric_limits<R>::lowest()) ||
            wide > static_cast<W>(std::numeric_limits<R>::max());
   } else if constexpr (std::is_unsigned_v<R>) {
-    *res = a + b;
+    *res = WrappingAdd(a, b);
     return *res < a;
   } else {
     // Signed overflow is undefined behaviour: compute in unsigned and check
@@ -177,7 +215,7 @@ bool AddOverflow(R a, R b, R* res) noexcept {
     using UR = std::make_unsigned_t<R>;
     const UR ua = static_cast<UR>(a);
     const UR ub = static_cast<UR>(b);
-    const UR ures = ua + ub;
+    const UR ures = WrappingAdd(ua, ub);
     *res = static_cast<R>(ures);
     return static_cast<R>((ua ^ ures) & (ub ^ ures)) < 0;
   }
@@ -237,7 +275,8 @@ bool AddOverflow(A a, B b, R* res) noexcept {
     return AddOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
   } else if constexpr (kFitsIn<A, R> && kWrapsInto<B, R>) {
     if (b < 0) {
-      return SubOverflow<R>(static_cast<R>(a), R{0} - static_cast<R>(b), res);
+      return SubOverflow<R>(static_cast<R>(a), WrappingNeg(static_cast<R>(b)),
+                            res);
     }
     return AddOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
   } else if constexpr (kWrapsInto<A, R> && kFitsIn<B, R>) {
@@ -257,7 +296,7 @@ bool SubOverflow(R a, R b, R* res) noexcept {
   return __builtin_sub_overflow(a, b, res);
 #else
   if constexpr (std::is_unsigned_v<R>) {
-    *res = static_cast<R>(a - b);
+    *res = WrappingSub(a, b);
     return a < b;
   } else if constexpr (sizeof(R) < sizeof(int64_t)) {
     using W = Widen<R>;
@@ -271,7 +310,7 @@ bool SubOverflow(R a, R b, R* res) noexcept {
     using UR = std::make_unsigned_t<R>;
     const UR ua = static_cast<UR>(a);
     const UR ub = static_cast<UR>(b);
-    const UR ures = ua - ub;
+    const UR ures = WrappingSub(ua, ub);
     *res = static_cast<R>(ures);
     return static_cast<R>((ua ^ ub) & (ua ^ ures)) < 0;
   }
@@ -327,13 +366,14 @@ bool SubOverflow(A a, B b, R* res) noexcept {
     return SubOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
   } else if constexpr (kFitsIn<A, R> && kWrapsInto<B, R>) {
     if (b < 0) {
-      return AddOverflow<R>(static_cast<R>(a), R{0} - static_cast<R>(b), res);
+      return AddOverflow<R>(static_cast<R>(a), WrappingNeg(static_cast<R>(b)),
+                            res);
     }
     return SubOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
   } else if constexpr (kWrapsInto<A, R> && kFitsIn<B, R>) {
     if (a < 0) {
       // A negative `a` minus a non-negative `b` is negative.
-      *res = static_cast<R>(a) - static_cast<R>(b);
+      *res = WrappingSub(static_cast<R>(a), static_cast<R>(b));
       return true;
     }
     return SubOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
@@ -378,10 +418,10 @@ bool MulOverflow(R a, R b, R* res) noexcept {
       //
       // The same applies for b.
       if (a < 0) {
-        upper_64 -= ub;
+        upper_64 = WrappingSub(upper_64, ub);
       }
       if (b < 0) {
-        upper_64 -= ua;
+        upper_64 = WrappingSub(upper_64, ua);
       }
       return upper_64 !=
              static_cast<uint64_t>(static_cast<int64_t>(lower_64) >> 63);
@@ -440,7 +480,7 @@ bool MulOverflow(A a, B b, R* res) noexcept {
   } else if constexpr (kFitsIn<A, R> && kWrapsInto<B, R>) {
     if (b < 0) {
       // The product is negative unless `a` is 0.
-      *res = static_cast<R>(a) * static_cast<R>(b);
+      *res = WrappingMul(static_cast<R>(a), static_cast<R>(b));
       return a != 0;
     }
     return MulOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
@@ -480,16 +520,16 @@ bool DivOverflow(A a, B b, R* res) noexcept {
     return DivOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
   } else if constexpr (kFitsIn<A, R> && kWrapsInto<B, R>) {
     if (b < 0) {
-      const R q = static_cast<R>(a) / (R{0} - static_cast<R>(b));
-      *res = R{0} - q;
+      const R q = static_cast<R>(a) / WrappingNeg(static_cast<R>(b));
+      *res = WrappingNeg(q);
       return q != 0;
     }
     return DivOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
   } else if constexpr (kWrapsInto<A, R> && kFitsIn<B, R>) {
     // Division by zero is left to the same-type primitive.
     if (a < 0 && b != 0) {
-      const R q = (R{0} - static_cast<R>(a)) / static_cast<R>(b);
-      *res = R{0} - q;
+      const R q = WrappingNeg(static_cast<R>(a)) / static_cast<R>(b);
+      *res = WrappingNeg(q);
       return q != 0;
     }
     return DivOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
@@ -502,6 +542,53 @@ bool DivOverflow(A a, B b, R* res) noexcept {
     }
     return FromSignMagnitude(x.negative != y.negative,
                              x.magnitude / y.magnitude,
+                             /*wide=*/false, res);
+  }
+}
+
+template <class R>
+bool ModOverflow(R a, R b, R* res) noexcept {
+  bool special = b == 0;
+  if constexpr (std::is_signed_v<R>) {
+    // `a % -1` is 0 for a signed `R`.
+    special = special || b == -1;
+  }
+  if (TFLITE_EXPECT_FALSE(special)) {
+    if (b != 0) {
+      *res = 0;
+    }
+    return b == 0;
+  }
+  *res = static_cast<R>(a % b);
+  return false;
+}
+
+// The remainder has the sign of `a`.
+template <class A, class B, class R>
+bool ModOverflow(A a, B b, R* res) noexcept {
+  if constexpr (kFitsIn<A, R> && kFitsIn<B, R>) {
+    return ModOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
+  } else if constexpr (kFitsIn<A, R> && kWrapsInto<B, R>) {
+    if (b < 0) {
+      *res = static_cast<R>(a) % WrappingNeg(static_cast<R>(b));
+      return false;
+    }
+    return ModOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
+  } else if constexpr (kWrapsInto<A, R> && kFitsIn<B, R>) {
+    // Modulo by zero is left to the same-type primitive.
+    if (a < 0 && b != 0) {
+      const R r = WrappingNeg(static_cast<R>(a)) % static_cast<R>(b);
+      *res = WrappingNeg(r);
+      return r != 0;
+    }
+    return ModOverflow<R>(static_cast<R>(a), static_cast<R>(b), res);
+  } else {
+    const SignMagnitude x = ToSignMagnitude(a);
+    const SignMagnitude y = ToSignMagnitude(b);
+    if (y.magnitude == 0) {
+      return true;
+    }
+    return FromSignMagnitude(x.negative, x.magnitude % y.magnitude,
                              /*wide=*/false, res);
   }
 }
@@ -583,6 +670,11 @@ class CheckedInt {
     return *this = *this / b;
   }
 
+  template <class U>
+  CheckedInt& operator%=(const CheckedInt<U>& b) noexcept {
+    return *this = *this % b;
+  }
+
   template <class U, typename = std::enable_if_t<std::is_integral_v<U>>>
   CheckedInt& operator+=(U b) noexcept {
     return *this += CheckedInt<U>(b);
@@ -603,6 +695,11 @@ class CheckedInt {
     return *this /= CheckedInt<U>(b);
   }
 
+  template <class U, typename = std::enable_if_t<std::is_integral_v<U>>>
+  CheckedInt& operator%=(U b) noexcept {
+    return *this %= CheckedInt<U>(b);
+  }
+
  private:
   // Helper constructor for operators.
   CheckedInt(T val, bool overflow) : value_(val), overflow_(overflow) {}
@@ -621,6 +718,10 @@ class CheckedInt {
 
   template <class V, class U>
   friend CheckedInt<std::common_type_t<V, U>> operator/(
+      const CheckedInt<V>& a, const CheckedInt<U>& b) noexcept;
+
+  template <class V, class U>
+  friend CheckedInt<std::common_type_t<V, U>> operator%(
       const CheckedInt<V>& a, const CheckedInt<U>& b) noexcept;
 
   template <class U>
@@ -705,6 +806,7 @@ class CheckedInt {
   TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(-)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(*)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(/)
+  TFLITE_OVERFLOW_AWARE_INT_MIXED_OP(%)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_CMP_OP(==)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_CMP_OP(!=)
   TFLITE_OVERFLOW_AWARE_INT_MIXED_CMP_OP(<)
@@ -771,8 +873,22 @@ CheckedInt<std::common_type_t<T, U>> operator/(
   return res;
 }
 
+template <class T, class U>
+CheckedInt<std::common_type_t<T, U>> operator%(
+    const CheckedInt<T>& a, const CheckedInt<U>& b) noexcept {
+  CheckedInt<std::common_type_t<T, U>> res;
+  if (TFLITE_EXPECT_FALSE(
+          checked_int_internal::ModOverflow(a.value_, b.value_, &res.value_))) {
+    res.overflow_ = true;
+  } else {
+    res.overflow_ = TFLITE_CHECKED_INT_MERGE_OVERFLOW(a.overflow_, b.overflow_);
+  }
+  return res;
+}
+
 #undef TFLITE_CHECKED_INT_MERGE_OVERFLOW
 #undef TFLITE_CHECKED_INT_MSVC_INTRINSICS
+#undef TFLITE_CHECKED_INT_NO_SANITIZE_UNSIGNED_WRAP
 
 }  // namespace tflite
 
