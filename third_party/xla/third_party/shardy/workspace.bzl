@@ -18,8 +18,8 @@
 load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 
 def repo():
-    SHARDY_COMMIT = "24de505101189e61e0d30ece8d6d0d7d2f66b1dc"
-    SHARDY_SHA256 = "81df3c343f67f6d4548e360455f673ca606bea824b433bbb796ba812b73d10dd"
+    SHARDY_COMMIT = "b5c10910718c6b9f3d908a4b0affaac0745d483c"
+    SHARDY_SHA256 = "fbcadddbb0b56a39caa183d315584367a1ac77cd3bfa9ec14249bf5aa631029c"
 
     tf_http_archive(
         name = "shardy",

@@ -27,7 +27,6 @@ limitations under the License.
 
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/blocking_counter.h"
 #include "absl/time/time.h"
 #include "xla/tsl/platform/criticality.h"
 #include "tensorflow/core/common_runtime/cost_measurement_registry.h"
@@ -295,7 +294,7 @@ class BatchResourceBase : public ResourceBase {
       int32_t low_priority_max_enqueued_batches,
       const std::vector<int32>& low_priority_allowed_batch_sizes,
       MixedPriorityBatchingPolicy mixed_priority_batching_policy,
-      bool enable_priority_aware_batch_scheduler,
+      bool enable_priority_task_queue,
       bool enable_priority_aware_batch_scheduler_resplit,
       bool enable_batching_task_lazy_cancellation,
       const std::vector<int64_t>& per_criticality_batch_timeout_micros);
@@ -446,9 +445,6 @@ class BatchResourceBase : public ResourceBase {
   std::optional<absl::Duration> GetBatchTimeout() const;
 
   SessionMetadata session_metadata_;
-
-  absl::Mutex outstanding_batch_mu_;
-  int num_outstanding_batched_items_ TF_GUARDED_BY(outstanding_batch_mu_) = 0;
 
   // True if user specified a batch processing function for this resource.
   const bool has_process_batch_function_;

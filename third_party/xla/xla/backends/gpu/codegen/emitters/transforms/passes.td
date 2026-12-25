@@ -124,6 +124,21 @@ def LowerXlaSharedPass :
   ];
 }
 
+def FlattenTensorsPass : Pass<"xla-gpu-flatten-tensors", "mlir::ModuleOp"> {
+  let summary = "Flatten tensors for GPU.";
+
+  let description = [{
+    Linearizes all tensor and vector loads and stores for XLA:GPU.
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::func::FuncDialect",
+    "mlir::tensor::TensorDialect",
+    "xla::XlaDialect",
+  ];
+}
+
 def LowerTensorsPass : Pass<"xla-gpu-lower-tensors", "mlir::ModuleOp"> {
   let summary = "Lowers tensors to LLVM pointers and loads/stores for GPU.";
 
@@ -177,6 +192,24 @@ def LowerPdlWaitPass : Pass<"xla-gpu-lower-pdl-wait", "mlir::ModuleOp"> {
   ];
 }
 
+def LowerShuffleReducePass
+    : Pass<"xla-gpu-lower-shuffle-reduce", "mlir::func::FuncOp"> {
+  let summary = "Lowers xla_gpu.shuffle_reduce to gpu.shuffle ops.";
+
+  let dependentDialects = [
+    "mlir::LLVM::LLVMDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::complex::ComplexDialect",
+    "mlir::gpu::GPUDialect",
+    "xla::XlaDialect",
+  ];
+
+  let options = [
+    Option<"warp_size_", "warp_size", "int64_t", /*default=*/"32",
+           "Warp size.">,
+  ];
+}
+
 def PromoteShuffleToDPPPass
     : Pass<"xla-gpu-promote-shuffle-to-dpp", "mlir::ModuleOp"> {
   let summary = "Promotes gpu.shuffle down to DPP/swizzle on AMD GPUs.";
@@ -205,6 +238,27 @@ def PromoteShuffleToDPPPass
     "mlir::gpu::GPUDialect",
     "mlir::arith::ArithDialect",
     "mlir::amdgpu::AMDGPUDialect",
+  ];
+}
+
+def SimplifyArithPass : Pass<"xla-gpu-simplify-arith", "mlir::func::FuncOp"> {
+  let summary = "Simplifies arith for GPU using XLA's range-aware simplifier.";
+
+  let description = [{
+    Runs the shared XLA arithmetic simplification patterns together with
+    GPU-specific patterns such as pushing trunc/ext pairs past `gpu.shuffle`.
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::func::FuncDialect",
+    "mlir::math::MathDialect",
+  ];
+
+  let options = [
+    Option<"explicit_nan_propagation_", "explicit_nan_propagation", "bool",
+           /*default=*/"false",
+           "Use explicit NaN propagation for min/max (OneAPI).">,
   ];
 }
 

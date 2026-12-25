@@ -402,6 +402,78 @@ TEST(TestLibTest, CompareGPUExecutables_IgnoresCollectiveKernelCodegenParams) {
               fails_on("symmetric_memory_type"));
 }
 
+TEST(TestLibTest, CompareGPUExecutables_IgnoresKernelLaunchDimsAndShmem) {
+  const auto golden = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+    gpu_executable {
+      thunks {
+        kernel_thunk {
+          launch_dimensions {
+            block_counts { coordinates { x: 1 } }
+            thread_counts_per_block { coordinates { x: 1 } }
+            cluster_dims { coordinates { x: 2 } }
+          }
+          shmem_bytes: 0
+        }
+      }
+      thunks {
+        custom_kernel_thunk {
+          custom_kernel {
+            spec {
+              launch_dimensions {
+                block_counts { coordinates { x: 1 } }
+                thread_counts_per_block { coordinates { x: 1 } }
+              }
+              scratch_bytes: 0
+            }
+          }
+        }
+      }
+    }
+  )pb");
+  const auto fresh = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+    gpu_executable {
+      thunks {
+        kernel_thunk {
+          launch_dimensions {
+            block_counts { coordinates { x: 8 } }
+            thread_counts_per_block { coordinates { x: 32 } }
+            cluster_dims { coordinates { x: 2 } }
+          }
+          shmem_bytes: 4096
+        }
+      }
+      thunks {
+        custom_kernel_thunk {
+          custom_kernel {
+            spec {
+              launch_dimensions {
+                block_counts { coordinates { x: 16 } }
+                thread_counts_per_block { coordinates { x: 64 } }
+              }
+              scratch_bytes: 8192
+            }
+          }
+        }
+      }
+    }
+  )pb");
+  EXPECT_OK(AOTInterceptionPjrtClient::CompareGPUExecutables(fresh, golden));
+
+  const auto bad_cluster = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+    gpu_executable {
+      thunks {
+        kernel_thunk {
+          launch_dimensions { cluster_dims { coordinates { x: 4 } } }
+        }
+      }
+      thunks { custom_kernel_thunk { custom_kernel { spec {} } } }
+    }
+  )pb");
+  EXPECT_THAT(
+      AOTInterceptionPjrtClient::CompareGPUExecutables(bad_cluster, golden),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("cluster_dims")));
+}
+
 TEST(TestLibTest, CompareGPUExecutables_IgnoresHostSpecificHostExecuteFields) {
   constexpr absl::string_view kGolden = R"pb(
     gpu_executable {
@@ -901,8 +973,8 @@ TEST(TestLibTest, CompareGPUExecutables_DetectsDifferencesInNonGpuPayload) {
 }
 
 // The CPU comparator must ignore both copies of debug_options as well as the
-// compiled machine-code fields (object_files, target_machine_options,
-// data_layout). See b/567825028.
+// compiled machine-code and host-build fields (object_files,
+// target_machine_options, data_layout, sanitizer_options). See b/567825028.
 TEST(TestLibTest, CompareGoldenCPUExecutable_IgnoresDebugOptionsAndReturnsOk) {
   HumanReadableAotExecutable golden;
   golden.mutable_cpu_executable()->set_entry_function_name("main");
@@ -921,6 +993,8 @@ TEST(TestLibTest, CompareGoldenCPUExecutable_IgnoresDebugOptionsAndReturnsOk) {
       ->mutable_debug_options()
       ->set_xla_dump_to("/tmp/fresh_dir");
   fresh.mutable_cpu_executable()->set_data_layout("fresh_layout_ignored");
+  fresh.mutable_cpu_executable()->mutable_sanitizer_options()->set_msan_enabled(
+      true);
 
   EXPECT_OK(
       AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(fresh, golden));

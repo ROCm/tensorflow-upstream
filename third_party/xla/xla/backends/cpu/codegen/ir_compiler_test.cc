@@ -51,10 +51,10 @@ limitations under the License.
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/object_buffer_identifier.h"
+#include "xla/backends/cpu/core/cpu_options.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 #include "xla/debug_options_flags.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
@@ -579,8 +579,8 @@ TEST(IrCompilerTest, MarksOnlyFpAddSubMulAsContractable) {
 }
 
 TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
-  if (!codegen::AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kIr = R"(
     declare <4 x float> @xla.erf.v4f32(<4 x float>)
@@ -763,8 +763,8 @@ static absl::StatusOr<std::unique_ptr<llvm::Module>> CompileIr(
 }
 
 TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
-  if (!codegen::AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kExpIr = R"(
   declare float @xla.exp.f32(float)

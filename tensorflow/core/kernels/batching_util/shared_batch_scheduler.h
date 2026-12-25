@@ -218,7 +218,7 @@ class SharedBatchScheduler
     // Must be positive, or else invalid argument error will be returned at
     // queue creation time.
     //
-    // If `enable_priority_aware_batch_scheduler` is true, this field is not
+    // If `enable_priority_task_queue` is true, this field is not
     // enforced, since batches are only constructed by batch threads; queue size
     // is controlled by `PriorityAwareSchedulerOptions` instead.
     size_t max_enqueued_batches = 10;
@@ -245,7 +245,7 @@ class SharedBatchScheduler
     // on when the queue splits the task:
     // - When the task is scheduled: Schedule() returns the error, and the
     //   caller keeps the task.
-    // - When a batch is formed (if `enable_priority_aware_batch_scheduler` is
+    // - When a batch is formed (if `enable_priority_task_queue` is
     //   true, or when a low priority task is merged into the open batch with
     //   the kPriorityMerge policy): the queue fails the task, i.e. finishes it
     //   with the error. If the function took the task nevertheless, the queue
@@ -276,7 +276,7 @@ class SharedBatchScheduler
     // If true, the padding will not be appended.
     //
     // Setting `disable_padding` to true is not supported when
-    // `enable_priority_aware_batch_scheduler` is true; `AddQueue` logs a
+    // `enable_priority_task_queue` is true; `AddQueue` logs a
     // warning and overrides it to false.
     bool disable_padding = false;
 
@@ -319,7 +319,7 @@ class SharedBatchScheduler
 
     // A policy that determines the mixed priority batching behavior. It is
     // effective only when enable_priority_queue is true.
-    // When `enable_priority_aware_batch_scheduler` is true, this option is
+    // When `enable_priority_task_queue` is true, this option is
     // ignored
     // -- batches are formed with as many requests as possible up to
     // `max_execution_batch_size`, with tasks of any priority, based on
@@ -327,18 +327,18 @@ class SharedBatchScheduler
     MixedPriorityBatchingPolicy mixed_priority_batching_policy =
         MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize;
 
-    // If true, use priority aware scheduler.
-    // This enables the scheduler to support multiple priority levels based on
+    // If true, use `PriorityTaskQueue` for this queue.
+    // This enables the queue to support multiple priority levels based on
     // request criticality, with higher-criticality tasks prioritized over
     // lower-criticality ones when forming batches. This differs from
     // `enable_priority_queue`, which only supports two levels of priority (high
     // and low) and defines policies for mixing tasks of different priorities in
     // batches.
-    bool enable_priority_aware_batch_scheduler = false;
+    bool enable_priority_task_queue = false;
 
     // Options for priority aware scheduler.
-    // Used iff `enable_priority_aware_batch_scheduler` is true.
-    // If `enable_priority_aware_batch_scheduler` is true, this struct controls
+    // Used iff `enable_priority_task_queue` is true.
+    // If `enable_priority_task_queue` is true, this struct controls
     // the size of the queue.
     struct PriorityAwareSchedulerOptions {
       // The maximum sum of task sizes to enqueue.
@@ -367,7 +367,8 @@ class SharedBatchScheduler
 
  private:
   void GetNextWorkItem_Locked(internal::Queue<TaskType>** queue_for_batch_out,
-                              BatchTaskUniquePtr* batch_to_process_out)
+                              BatchTaskUniquePtr* batch_to_process_out,
+                              bool* is_warmup_batch_out)
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // The code executed in 'batch_threads_'. Obtains a batch to process from the
@@ -455,7 +456,7 @@ void FinishTaskOfFailedSplit(
 }
 
 // A priority queue of tasks, designed to be used with
-// SharedBatchScheduler when `enable_priority_aware_batch_scheduler` is true.
+// SharedBatchScheduler when `enable_priority_task_queue` is true.
 // Tasks are stored in a priority queue ordered by criticality, latency
 // priority, admission order, and arrival time. When forming a batch, tasks are
 // drawn based on their priority: higher criticality tasks first, then higher
@@ -972,7 +973,7 @@ class Queue {
   size_t SchedulingCapacity() const;
 
   // Returns a snapshot of the per-criticality priority queue state, or nullopt
-  // when `enable_priority_aware_batch_scheduler` is false (in which case there
+  // when `enable_priority_task_queue` is false (in which case there
   // is no priority-aware queue to report on). See PriorityQueueState in
   // batch_scheduler.h.
   std::optional<PriorityQueueState> GetPriorityQueueState() const;
@@ -988,11 +989,14 @@ class Queue {
   // Called by a thread that is ready to process a batch, to request one from
   // this queue. Either returns a batch that is ready to be processed, or
   // nullptr if the queue declines to schedule a batch at this time. If it
-  // returns a batch, the batch is guaranteed to be closed.
-  typename SharedBatchScheduler<TaskType>::BatchTaskUniquePtr ScheduleBatch();
+  // returns a batch, the batch is guaranteed to be closed. If
+  // `is_warmup_batch` is non-null, sets it to true iff the returned batch was
+  // dequeued from `warmup_tasks_`.
+  typename SharedBatchScheduler<TaskType>::BatchTaskUniquePtr ScheduleBatch(
+      bool* is_warmup_batch = nullptr);
 
   // Called by a warmup thread to request a batch from this queue.
-  // Returns a batch of warmup tasks if available, or nullptr.
+  // Returns a single-task warmup batch if available, or nullptr.
   std::unique_ptr<Batch<TaskType>> ScheduleWarmupBatch();
 
   // Without mutating the queue, checks if ScheduleBatch() will return a valid
@@ -1051,8 +1055,11 @@ class Queue {
   // Returns true iff the task is a low priority task based on the queue option.
   bool IsLowPriorityTask(std::unique_ptr<TaskType>* task);
 
-  // Returns true iff the task is a warmup task based on the queue option.
-  bool IsWarmupTask(std::unique_ptr<TaskType>* task)
+  // Returns true iff the task is a warmup task.
+  bool IsWarmupTask(std::unique_ptr<TaskType>* task) const;
+
+  // Same as ScheduleWarmupBatch(), assuming the caller holds 'mu_'.
+  std::unique_ptr<Batch<TaskType>> ScheduleWarmupBatchInternal()
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // Implementation of Schedule above. Enqueues `task` as it
@@ -1074,9 +1081,11 @@ class Queue {
       std::vector<std::unique_ptr<TaskType>>* output_tasks)
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  // Determines whether the open batch residing at the back of
-  // 'high_priority_batches_' is currently schedulable.
-  bool IsOpenBatchSchedulable() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Returns whether the queue has a schedulable batch: a queued warmup task
+  // (when !enable_warmup_queue_), a schedulable priority-aware queue, or a
+  // schedulable non-priority-aware closed/open batch. Does not cover standalone
+  // low-priority batches from ScheduleLowPriorityBatch().
+  bool HasSchedulableBatch() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   std::optional<BatchPriorityKey> PeekBatchPriorityImpl() const
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
@@ -1134,9 +1143,10 @@ class Queue {
   // The environment to use.
   Env* env_;
 
-  // If true, queue implementation splits warmup inputs from regular inputs,
-  // which will be processed by a separate pool of warmup threads.
-  // Requires: `num_warmup_batch_threads` > 0 in the scheduler's options.
+  // If true, warmup tasks in `warmup_tasks_` are processed by a separate pool
+  // of dedicated warmup threads (`num_warmup_batch_threads` > 0). If false,
+  // warmup tasks are still buffered in `warmup_tasks_` and drained as isolated
+  // single-task batches by regular batch threads via `ScheduleBatch()`.
   bool enable_warmup_queue_ TF_GUARDED_BY(mu_) = false;
 
   // The maximum batch size to be executed by `Queue::ProcessBatch`.
@@ -1163,9 +1173,15 @@ class Queue {
   // for the duration of this object's life.
   std::atomic<bool> closed_ TF_GUARDED_BY(mu_){false};
 
-  // The enqueued tasks for warmup inputs.
-  // There should be at most one warmup task in the queue at any given time.
-  TaskQueue<TaskType> warmup_tasks_ TF_GUARDED_BY(mu_);
+  struct WarmupTask {
+    std::unique_ptr<TaskType> task;
+    uint64_t start_time_micros;
+  };
+
+  // The enqueued tasks for warmup inputs. Each task (or split subtask) is
+  // popped into its own immediately-closed 1-task batch so warmup tasks never
+  // merge with each other or with regular tasks.
+  std::deque<WarmupTask> warmup_tasks_ TF_GUARDED_BY(mu_);
 
   // The enqueued tasks for low priority inputs.
   // Each element corresponds to a task to be dequeued. These tasks to be
@@ -1195,7 +1211,8 @@ class Queue {
   bool schedulable_batch_ TF_GUARDED_BY(mu_) = false;
 
   // The number of batches currently being processed by batch threads.
-  // Incremented in ScheduleBatch() and decremented in ProcessBatch().
+  // Incremented in ScheduleBatch() and ScheduleWarmupBatch(), and decremented
+  // in ProcessBatch().
   int num_batches_being_processed_ TF_GUARDED_BY(mu_) = 0;
 
   // Used by CloseAndWaitUntilEmpty() to wait until the queue is empty, for
@@ -1309,10 +1326,10 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueue(
     // that may break such models.
     rewrite_options.max_enqueued_batches = 1;
   }
-  if (rewrite_options.enable_priority_aware_batch_scheduler &&
+  if (rewrite_options.enable_priority_task_queue &&
       rewrite_options.disable_padding) {
     LOG(WARNING) << "disable_padding is not supported when "
-                    "enable_priority_aware_batch_scheduler is true; overriding "
+                    "enable_priority_task_queue is true; overriding "
                     "disable_padding to false.";
     rewrite_options.disable_padding = false;
   }
@@ -1358,7 +1375,7 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
         options.max_execution_batch_size);
   }
 
-  if (options.enable_priority_aware_batch_scheduler) {
+  if (options.enable_priority_task_queue) {
     const auto& criticality_timeouts = options.priority_aware_scheduler_options
                                            .criticality_batch_timeout_micros;
     for (const auto& [criticality, timeout] : criticality_timeouts) {
@@ -1385,16 +1402,16 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
         MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize) {
       LOG(WARNING)
           << "Mixed priority batching policy is not supported when "
-             "enable_priority_aware_batch_scheduler is true. Priority aware "
-             "batch scheduler's default behavior of padding with low priority "
-             "tasks up to the max batch size will be used. User set policy: "
+             "enable_priority_task_queue is true. PriorityTaskQueue's default "
+             "behavior of padding with low priority tasks up to the max batch "
+             "size will be used. User set policy: "
           << GetMixedPriorityBatchingPolicyString(
                  options.mixed_priority_batching_policy)
                  .value_or("unknown");
     }
     if (options.priority_aware_scheduler_options.max_queue_depth == 0) {
       return absl::InvalidArgumentError(
-          "If enable_priority_aware_batch_scheduler is true, "
+          "If enable_priority_task_queue is true, "
           "max_queue_depth must be positive.");
     }
   }
@@ -1478,9 +1495,10 @@ bool SharedBatchScheduler<TaskType>::BatchExists(
 template <typename TaskType>
 void SharedBatchScheduler<TaskType>::GetNextWorkItem_Locked(
     internal::Queue<TaskType>** queue_for_batch_out,
-    BatchTaskUniquePtr* batch_to_process_out) {
+    BatchTaskUniquePtr* batch_to_process_out, bool* is_warmup_batch_out) {
   BatchTaskUniquePtr batch_to_process;
   internal::Queue<TaskType>* queue_for_batch = nullptr;
+  bool is_warmup_batch = false;
   std::optional<typename internal::Queue<TaskType>::BatchPriorityKey>
       batch_priority_key;
   const int num_queues = queues_.size();
@@ -1507,7 +1525,8 @@ void SharedBatchScheduler<TaskType>::GetNextWorkItem_Locked(
       }
     } else {
       // Ask '*next_queue_to_schedule_' if it wants us to process a batch.
-      batch_to_process = (*next_queue_to_schedule_)->ScheduleBatch();
+      batch_to_process =
+          (*next_queue_to_schedule_)->ScheduleBatch(&is_warmup_batch);
       queue_has_work = BatchExists(batch_to_process);
 
       if (queue_has_work) {
@@ -1530,12 +1549,14 @@ void SharedBatchScheduler<TaskType>::GetNextWorkItem_Locked(
     }
   }
 
-  if (options_.rank_queues && batch_priority_key.has_value()) {
-    batch_to_process = queue_for_batch->ScheduleBatch();
+  if (options_.rank_queues && batch_priority_key.has_value() &&
+      queue_for_batch != nullptr) {
+    batch_to_process = queue_for_batch->ScheduleBatch(&is_warmup_batch);
   }
 
   *queue_for_batch_out = queue_for_batch;
   *batch_to_process_out = std::move(batch_to_process);
+  *is_warmup_batch_out = is_warmup_batch;
 }
 
 template <typename TaskType>
@@ -1544,10 +1565,12 @@ void SharedBatchScheduler<TaskType>::ThreadLogic() {
   BatchTaskUniquePtr batch_to_process;
   // The queue with which 'batch_to_process' is associated.
   internal::Queue<TaskType>* queue_for_batch = nullptr;
+  bool is_warmup_batch = false;
   {
     mutex_lock l(mu_);
     while (true) {
-      GetNextWorkItem_Locked(&queue_for_batch, &batch_to_process);
+      GetNextWorkItem_Locked(&queue_for_batch, &batch_to_process,
+                             &is_warmup_batch);
       if (BatchExists(batch_to_process)) break;
       // We couldn't find any work to do. Wait until a new batch becomes
       // schedulable, or some time has elapsed, before checking again.
@@ -1558,10 +1581,14 @@ void SharedBatchScheduler<TaskType>::ThreadLogic() {
     }
   }
 
-  size_t batch_size_to_schedule = batch_to_process->size();
-  queue_for_batch->ProcessBatch(
-      std::move(batch_to_process),
-      queue_for_batch->GetLowPriorityTasksForPadding(batch_size_to_schedule));
+  std::vector<std::unique_ptr<TaskType>> padding_tasks;
+  if (!is_warmup_batch) {
+    size_t batch_size_to_schedule = batch_to_process->size();
+    padding_tasks =
+        queue_for_batch->GetLowPriorityTasksForPadding(batch_size_to_schedule);
+  }
+  queue_for_batch->ProcessBatch(std::move(batch_to_process),
+                                std::move(padding_tasks));
 }
 
 template <typename TaskType>
@@ -1637,10 +1664,7 @@ Queue<TaskType>::~Queue() {
 }
 
 template <typename TaskType>
-bool Queue<TaskType>::IsWarmupTask(std::unique_ptr<TaskType>* task) {
-  if (!enable_warmup_queue_) {
-    return false;
-  }
+bool Queue<TaskType>::IsWarmupTask(std::unique_ptr<TaskType>* task) const {
   if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
     return (*task)->is_warmup();
   }
@@ -1800,34 +1824,54 @@ absl::Status Queue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
         {{"batching_input_task_size", (*task)->size()}});
   });
 
-  bool notify_of_schedulable_batch = false;
-  bool notify_of_schedulable_warmup_batch = false;
+  size_t num_batch_notifications = 0;
+  size_t num_warmup_batch_notifications = 0;
   {
     mutex_lock l(mu_);
 
     DCHECK(!closed_);
 
     if (IsWarmupTask(task)) {
-      if (!warmup_tasks_.empty()) {
-        return absl::InvalidArgumentError(
-            "Warmup queue only supports one task at a time.");
-      }
-      warmup_tasks_.AddTask(std::move(*task), env_->NowMicros());
-      notify_of_schedulable_warmup_batch = true;
-    } else if (options_.enable_priority_aware_batch_scheduler) {
+      // Warmup tasks intentionally bypass max_enqueued_batches and
+      // max_queue_depth so parallel warmup bursts buffer instead of failing
+      // with UNAVAILABLE; only trusted internal warmup paths should mark tasks
+      // as warmup.
       if ((*task)->size() > options_.input_batch_size_limit) {
         return absl::InvalidArgumentError(absl::StrFormat(
             "Task size %d is larger than maximum input batch size %d",
             (*task)->size(), options_.input_batch_size_limit));
       }
-      TF_RETURN_IF_ERROR(
-          tasks_priority_queue_.AddTask(task, env_->NowMicros()));
-      if (!schedulable_batch_ && IsOpenBatchSchedulable()) {
-        schedulable_batch_ = true;
-        notify_of_schedulable_batch = true;
+      std::vector<std::unique_ptr<TaskType>> output_tasks;
+      if (options_.enable_large_batch_splitting &&
+          (*task)->size() > max_execution_batch_size()) {
+        TF_RETURN_IF_ERROR(options_.split_input_task_func(
+            task, max_execution_batch_size(), max_execution_batch_size(),
+            &output_tasks));
+      } else {
+        output_tasks.push_back(std::move(*task));
+      }
+      const uint64_t now_micros = env_->NowMicros();
+      for (std::unique_ptr<TaskType>& output_task : output_tasks) {
+        warmup_tasks_.push_back({std::move(output_task), now_micros});
+      }
+      if (!output_tasks.empty()) {
+        if (enable_warmup_queue_) {
+          num_warmup_batch_notifications = output_tasks.size();
+        } else {
+          schedulable_batch_ = true;
+          num_batch_notifications = output_tasks.size();
+        }
       }
     } else {
-      if (IsLowPriorityTask(task)) {
+      if (options_.enable_priority_task_queue) {
+        if ((*task)->size() > options_.input_batch_size_limit) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Task size %d is larger than maximum input batch size %d",
+              (*task)->size(), options_.input_batch_size_limit));
+        }
+        TF_RETURN_IF_ERROR(
+            tasks_priority_queue_.AddTask(task, env_->NowMicros()));
+      } else if (IsLowPriorityTask(task)) {
         // Insert the task to the low priority task queue instead of the high
         // priority batch queue below.
         TF_RETURN_IF_ERROR(ValidateLowPriorityTaskQueueCapacity(**task));
@@ -1837,20 +1881,18 @@ absl::Status Queue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
       }
 
       // Check if the batch queue has a schedulable batch and mark it
-      // schedulable if it not already marked.
-      if (!schedulable_batch_) {
-        if (GetBatches().size() > 1 || IsOpenBatchSchedulable()) {
-          schedulable_batch_ = true;
-          notify_of_schedulable_batch = true;
-        }
+      // schedulable if it is not already marked.
+      if (!schedulable_batch_ && HasSchedulableBatch()) {
+        schedulable_batch_ = true;
+        num_batch_notifications = 1;
       }
     }
   }
 
-  if (notify_of_schedulable_batch) {
+  for (size_t i = 0; i < num_batch_notifications; ++i) {
     schedulable_batch_callback_();
   }
-  if (notify_of_schedulable_warmup_batch) {
+  for (size_t i = 0; i < num_warmup_batch_notifications; ++i) {
     schedulable_warmup_batch_callback_();
   }
 
@@ -1861,20 +1903,20 @@ template <typename TaskType>
 size_t Queue<TaskType>::NumEnqueuedTasks() const {
   size_t num_enqueued_tasks = 0;
   mutex_lock l(mu_);
-  if (options_.enable_priority_aware_batch_scheduler) {
-    return tasks_priority_queue_.num_tasks() + warmup_tasks_.num_tasks();
+  if (options_.enable_priority_task_queue) {
+    return tasks_priority_queue_.num_tasks() + warmup_tasks_.size();
   }
   for (const auto& batch : GetBatches()) {
     num_enqueued_tasks += batch->num_tasks();
   }
   return num_enqueued_tasks + low_priority_tasks_.num_tasks() +
-         warmup_tasks_.num_tasks();
+         warmup_tasks_.size();
 }
 
 template <typename TaskType>
 std::optional<PriorityQueueState> Queue<TaskType>::GetPriorityQueueState()
     const {
-  if (!options_.enable_priority_aware_batch_scheduler) {
+  if (!options_.enable_priority_task_queue) {
     return std::nullopt;
   }
   PriorityQueueState state;
@@ -1899,7 +1941,7 @@ size_t Queue<TaskType>::SchedulingCapacity() const {
 
 template <typename TaskType>
 size_t Queue<TaskType>::SchedulingCapacityInternal() const {
-  if (options_.enable_priority_aware_batch_scheduler) {
+  if (options_.enable_priority_task_queue) {
     size_t depth = tasks_priority_queue_.size();
     if (depth >= tasks_priority_queue_.max_queue_depth()) return 0;
     return tasks_priority_queue_.max_queue_depth() - depth;
@@ -1995,7 +2037,10 @@ absl::Status Queue<TaskType>::ValidateLowPriorityTaskQueueCapacity(
 
 template <typename TaskType>
 typename SharedBatchScheduler<TaskType>::BatchTaskUniquePtr
-Queue<TaskType>::ScheduleBatch() {
+Queue<TaskType>::ScheduleBatch(bool* is_warmup_batch) {
+  if (is_warmup_batch != nullptr) {
+    *is_warmup_batch = false;
+  }
   // The batch to schedule, which we may populate below. (If left as nullptr,
   // that means we are electing not to schedule a batch at this time.)
   std::unique_ptr<Batch<TaskType>> batch_to_schedule;
@@ -2003,13 +2048,28 @@ Queue<TaskType>::ScheduleBatch() {
   {
     mutex_lock l(mu_);
 
-    if (options_.enable_priority_aware_batch_scheduler) {
+    if (!enable_warmup_queue_ && !warmup_tasks_.empty()) {
+      batch_to_schedule = ScheduleWarmupBatchInternal();
+      if (batch_to_schedule != nullptr) {
+        if (warmup_tasks_.empty()) {
+          // Conservatively clear so the next Schedule() notifies; any
+          // already-ready regular batch runs on the next worker iteration.
+          schedulable_batch_ = false;
+        }
+        if (is_warmup_batch != nullptr) {
+          *is_warmup_batch = true;
+        }
+        return batch_to_schedule;
+      }
+    }
+
+    if (options_.enable_priority_task_queue) {
       batch_to_schedule = tasks_priority_queue_.ScheduleBatch();
     } else {
       std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
 
       // Consider closing the open batch at this time, to schedule it.
-      if (batches.size() == 1 && IsOpenBatchSchedulable()) {
+      if (batches.size() == 1 && HasSchedulableBatch()) {
         // Just in time merging of low priority tasks into the open batch.
         PadOpenBatchWithLowPriorityTasks();
         // Support BatchPaddingPolicy::kBatchDown and
@@ -2180,7 +2240,7 @@ void Queue<TaskType>::CloseAndWaitUntilEmpty() {
 
 template <typename TaskType>
 bool Queue<TaskType>::IsEmptyInternal() const {
-  if (options_.enable_priority_aware_batch_scheduler) {
+  if (options_.enable_priority_task_queue) {
     return num_batches_being_processed_ == 0 && tasks_priority_queue_.empty() &&
            warmup_tasks_.empty();
   }
@@ -2218,7 +2278,13 @@ absl::Status Queue<TaskType>::SplitInputBatchIntoSubtasks(
 }
 
 template <typename TaskType>
-bool Queue<TaskType>::IsOpenBatchSchedulable() const {
+bool Queue<TaskType>::HasSchedulableBatch() const {
+  // Short-circuit when a closed batch is present to avoid calling
+  // PeekBatchPriorityImpl(), which locks the front batch and calls
+  // EarliestTaskStartTime().value() only to discard the priority key.
+  if (!options_.enable_priority_task_queue && GetBatches().size() >= 2) {
+    return true;
+  }
   return PeekBatchPriorityImpl().has_value();
 }
 
@@ -2234,7 +2300,13 @@ Queue<TaskType>::PeekBatchPriority() const {
 template <typename TaskType>
 std::optional<typename Queue<TaskType>::BatchPriorityKey>
 Queue<TaskType>::PeekBatchPriorityImpl() const {
-  if (options_.enable_priority_aware_batch_scheduler) {
+  if (!enable_warmup_queue_ && !warmup_tasks_.empty()) {
+    return BatchPriorityKey::FromCriticality(
+        tsl::criticality::Criticality::kCritical,
+        warmup_tasks_.front().start_time_micros);
+  }
+
+  if (options_.enable_priority_task_queue) {
     if (!tasks_priority_queue_.IsSchedulable()) {
       return std::nullopt;
     }
@@ -2336,16 +2408,24 @@ std::unique_ptr<Batch<TaskType>> Queue<TaskType>::ScheduleLowPriorityBatch() {
 }
 
 template <typename TaskType>
+std::unique_ptr<Batch<TaskType>>
+Queue<TaskType>::ScheduleWarmupBatchInternal() {
+  if (warmup_tasks_.empty()) {
+    return nullptr;
+  }
+  std::unique_ptr<TaskType> task = std::move(warmup_tasks_.front().task);
+  warmup_tasks_.pop_front();
+  auto batch_to_schedule = std::make_unique<Batch<TaskType>>();
+  batch_to_schedule->AddTask(std::move(task), env_->NowMicros());
+  batch_to_schedule->Close();
+  ++num_batches_being_processed_;
+  return batch_to_schedule;
+}
+
+template <typename TaskType>
 std::unique_ptr<Batch<TaskType>> Queue<TaskType>::ScheduleWarmupBatch() {
   mutex_lock l(mu_);
-  std::unique_ptr<Batch<TaskType>> batch_to_schedule;
-  if (std::unique_ptr<TaskType> task = warmup_tasks_.RemoveTask()) {
-    batch_to_schedule = std::make_unique<Batch<TaskType>>();
-    batch_to_schedule->AddTask(std::move(task), env_->NowMicros());
-    batch_to_schedule->Close();
-    ++num_batches_being_processed_;
-  }
-  return batch_to_schedule;
+  return ScheduleWarmupBatchInternal();
 }
 
 template <typename TaskType>

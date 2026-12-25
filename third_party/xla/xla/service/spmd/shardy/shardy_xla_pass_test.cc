@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/hlo/ir/mesh_and_axis.h"
 #include "xla/hlo/ir/named_sharding.h"
 #include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
@@ -188,6 +189,62 @@ TEST_F(ShardyXLATestV2Only,
           "{devices=[2,2,1,2]<=[2,2,2]T(0,2,1) last_tile_dim_replicate}"));
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Sharding("{devices=[2,2,2]<=[8]}"));
+}
+
+TEST_F(ShardyXLATestV2Only, RejectsInvalidCrossProgramPrefetch) {
+  const char* const hloString = R"(
+    HloModule module
+    ENTRY %main {
+      %p0 = f32[8,256] parameter(0)
+      ROOT %neg = f32[8,256] negate(%p0)
+    })";
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(1337, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(-1, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(1, ShapeIndex{}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("out of bounds")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnUnverifiedModule(hloString));
+    module->AddCrossProgramPrefetch(0, ShapeIndex{0}, 0);
+    EXPECT_THAT(verifier().Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/true).Run(module.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("not a valid leaf shape index")));
+  }
 }
 
 namespace {
@@ -1669,6 +1726,59 @@ TEST_P(ShardyXLATest, ManualComputationInlineableXlaLateErasedAndRenamed) {
   EXPECT_EQ(root->opcode(), HloOpcode::kCall);
   EXPECT_FALSE(root->has_frontend_attributes());
   EXPECT_EQ(root->to_apply()->name(), "inlineable_callee");
+}
+
+TEST_F(ShardyXLATestBase,
+       ManualComputationSharedCalleeInlineableErasedAndRenamed) {
+  const char* const hloString = R"(
+    HloModule module
+
+    xla.sdy.manual_computation_body {
+      constant.0 = f32[1] constant({0})
+      ROOT tuple.1 = () tuple()
+    }
+
+    ENTRY entry {
+      call.1 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="false"}
+      call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
+      ROOT tuple.2 = ((), ()) tuple(call.1, call.2)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+              IsOkAndHolds(true));
+
+  HloInstruction* call1 = FindInstruction(module.get(), "call.1");
+  HloInstruction* call2 = FindInstruction(module.get(), "call.2");
+  ASSERT_NE(call1, nullptr);
+  ASSERT_NE(call2, nullptr);
+  EXPECT_FALSE(call1->has_frontend_attributes());
+  EXPECT_FALSE(call2->has_frontend_attributes());
+  EXPECT_EQ(call1->to_apply(), call2->to_apply());
+  EXPECT_EQ(call1->to_apply()->name(), "inlineable_callee");
+}
+
+TEST_F(ShardyXLATestBase,
+       ManualComputationSharedCalleeRejectsUnexpectedInlineable) {
+  const char* const hloString = R"(
+    HloModule module
+
+    xla.sdy.manual_computation_body {
+      constant.0 = f32[1] constant({0})
+      ROOT tuple.1 = () tuple()
+    }
+
+    ENTRY entry {
+      call.1 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="false"}
+      call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="true"}
+      ROOT tuple.2 = ((), ()) tuple(call.1, call.2)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Unexpected inlineable attribute value: true")));
 }
 
 TEST_P(ShardyXLATest, ManualComputationCallOpWithToken) {

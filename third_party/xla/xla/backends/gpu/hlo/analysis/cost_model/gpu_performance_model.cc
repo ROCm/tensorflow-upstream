@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
@@ -36,7 +37,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -156,13 +156,16 @@ absl::Duration GpuPerformanceModel::EstimateRunTimeForFusionImpl(
   CoalescingAnalysis coalescing_analysis = CoalescingAnalysis::Create(
       producer, consumer, fusion_operands, fusion_analysis);
 
+  const float producer_utilization_by_consumer =
+      GetOperandUtilization(cost_analysis, consumer, producer);
   absl::Duration read_time;
   int64_t bytes_read = 0;
   for (const auto* operand : fusion_operands) {
     int64_t operand_size = cost_analysis->GetShapeSize(operand->shape());
 
     int64_t n_bytes_total = GetSharedOperandBytesAccessed(
-        cost_analysis, producer, consumer, operand);
+        cost_analysis, producer, consumer, operand,
+        producer_utilization_by_consumer, operand_size);
     int64_t n_bytes_net = std::min(operand_size, n_bytes_total);
     bytes_read += n_bytes_total;
 

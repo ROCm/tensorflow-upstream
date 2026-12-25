@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_CORE_AUTOTUNER_AUTOTUNER_CACHE_INTERFACE_H_
 #define XLA_BACKENDS_CORE_AUTOTUNER_AUTOTUNER_CACHE_INTERFACE_H_
 
+<<<<<<< HEAD
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -206,5 +207,9 @@ class NoOpAutotunerCache : public AutotunerCacheInterface {
 };
 
 }  // namespace xla
+=======
+// IWYU pragma: private, include "xla/core/autotuner/autotuner_cache_interface.h"
+#include "xla/core/autotuner/autotuner_cache_interface.h"  // IWYU pragma: export // INLINER_FORWARD_TO
+>>>>>>> tf-upstream/master
 
 #endif  // XLA_BACKENDS_CORE_AUTOTUNER_AUTOTUNER_CACHE_INTERFACE_H_
