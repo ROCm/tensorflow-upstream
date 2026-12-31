@@ -26,10 +26,18 @@ package(default_visibility = ["//visibility:public"])
 
 cc_library(
     name = "mori_cco",
-    srcs = ["cco_init.cpp"],
+    srcs = [
+        "cco_init.cpp",
+        "cco_lsa_grouping.hpp",
+        "cco_proxy_engine.hpp",
+        "cco_proxy_engine_stub.cpp",
+    ],
     copts = [
         "-std=c++17",
-        "-Wno-error=unused-result"],
+        # TF's common:linux config compiles with -Werror=unused-result, which
+        # mori's host sources do not build cleanly under.
+        "-Wno-error=unused-result",
+    ],
     # PUBLIC BUILD_CCO_SDMA=1 mirrors src/cco/CMakeLists.txt: it must match the
     # value every dependent that includes mori/cco/cco.hpp compiles with.
     defines = ["BUILD_CCO_SDMA=1"],

@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
+#include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -287,7 +288,6 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
   HloInstructionSet custom_calls_to_insert_copies_before;
   HloInstructionSet x64_split_instructions;
   std::vector<InstructionAndShapeIndex> buffers_to_set_to_host_memory;
-  // std::vector<HloInstruction*> move_to_host_dynamic_update_slices;
   HloInstruction* starting_instruction =
       starting_instruction_and_index.instruction;
   const CallGraph& call_graph =
@@ -715,7 +715,6 @@ absl::StatusOr<bool> HostOffloader::HandleMoveToDeviceCustomCall(
       custom_call_instruction->mutable_operand(0)));
   ABSL_RETURN_IF_ERROR(custom_call_instruction->parent()->RemoveInstruction(
       custom_call_instruction));
-  move_to_device_custom_calls_to_remove_.insert(custom_call_instruction);
   return true;
 }
 
@@ -1047,9 +1046,13 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
                 "We do not yet support adjusting AllocateBuffer when it "
                 "appears in multiple operand indices unless in a tuple.");
           }
-          int operand_index = 0;
-          if (instruction->opcode() == HloOpcode::kTuple) {
+          int64_t operand_index = operand_indices[0];
+          if (previous_instruction_and_shape->instruction->opcode() ==
+              HloOpcode::kTuple) {
+            TF_RET_CHECK(!previous_instruction_and_shape->shape_index.empty());
             operand_index = previous_instruction_and_shape->shape_index.front();
+            TF_RET_CHECK(previous_instruction_and_shape->instruction->operand(
+                             operand_index) == instruction);
           }
           HloInstruction* new_allocate_buffer =
               instruction->parent()->AddInstruction(
@@ -1059,7 +1062,7 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
                          Layout::kHostMemorySpace);
           ABSL_RETURN_IF_ERROR(
               previous_instruction_and_shape->instruction->ReplaceOperandWith(
-                  operand_indices[operand_index], new_allocate_buffer));
+                  operand_index, new_allocate_buffer));
           break;
         }
       }
@@ -1641,8 +1644,16 @@ const CallGraph& HostOffloader::GetOrBuildCallGraph(const HloModule* module) {
 absl::StatusOr<bool> HostOffloader::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  // Dropped on every exit so that no run sees another run's graph.
-  absl::Cleanup drop_call_graph = [this] { call_graph_.reset(); };
+  // Dropped on every exit so that no run sees another run's state.
+  absl::Cleanup drop_per_run_state = [this] {
+    already_visited_move_to_host_custom_calls_.clear();
+    dynamic_update_slices_already_allocated_.clear();
+    copies_created_after_.clear();
+    already_inserted_copy_before_.clear();
+    call_graph_.reset();
+    dynamic_update_slices_seen_.clear();
+    dynamic_update_slices_seen_with_annotation_.clear();
+  };
 
   // Start by removing all host memory space from all shapes. Host memory space
   // might have been set by other passes, however, this pass is the one which is

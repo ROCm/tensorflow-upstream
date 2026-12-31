@@ -47,16 +47,18 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
+#include "xla/backends/cpu/codegen/device_spec.h"
 #include "xla/backends/cpu/codegen/emitters/cpu_fusion_emitter.h"
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
-#include "xla/codegen/device_spec.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
 #include "xla/codegen/emitters/ir/xla_attrs.h.inc"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -67,7 +69,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/runtime/work_group.h"
@@ -153,11 +155,11 @@ std::vector<emitters::EpilogueSpecification> CpuScatterFusion::GetEpilogues(
 CpuScatterFusion::CpuScatterFusion(const BufferAssignment& buffer_assignment,
                                    const HloFusionInstruction* fusion,
                                    MLIRContext* mlir_context,
-                                   const CpuDeviceSpec& cpu_device_spec)
+                                   const DeviceSpec& device_spec)
     : buffer_assignment_(buffer_assignment),
       fusion_(fusion),
       mlir_context_(mlir_context),
-      num_threads_(GetCpuScatterEffectiveWorkGroups(*fusion, cpu_device_spec)) {
+      num_threads_(GetCpuScatterEffectiveWorkGroups(*fusion, device_spec)) {
   if (VLOG_IS_ON(5)) {
     llvm::errs() << "\nnum_threads_: " << num_threads_ << "\n\n";
   }
@@ -175,13 +177,14 @@ IndexingMap GetScatterIndexingMap(
   CHECK_GE(vector_size, 1);
   CHECK_NE(context, nullptr);
 
-  SymbolicExpr thread_expr = CreateDimExpr(0, context);
+  SymbolicExprContext* symbolic_expr_context = GetSymbolicExprContext(context);
+  SymbolicExpr thread_expr = CreateDimExpr(0, symbolic_expr_context);
   SymbolicExpr index_id =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/1, context);
+      CreateSymbolExpr(/*symbol_id=*/0, symbolic_expr_context);
   SymbolicExpr slice_linear_index =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/1, context);
+      CreateSymbolExpr(/*symbol_id=*/1, symbolic_expr_context);
   SymbolicExpr vector_element_id =
-      CreateSymbolExpr(/*symbol_id=*/2, /*num_dims=*/1, context);
+      CreateSymbolExpr(/*symbol_id=*/2, symbolic_expr_context);
 
   int64_t num_updates = updates_operand_shape.front();
   int64_t num_updates_per_thread = CeilOfRatio(num_updates, num_threads);
@@ -203,8 +206,8 @@ IndexingMap GetScatterIndexingMap(
       {updates_id_expr, {0, num_updates - 1}},
       {slice_linear_index_expr, {0, num_slice_elements - 1}}};
 
-  SymbolicMap symbolic_map = SymbolicMap::Get(context, /*num_dimensions=*/1,
-                                              /*num_symbols=*/3, result);
+  SymbolicMap symbolic_map = SymbolicMap::Get(
+      symbolic_expr_context, /*num_dimensions=*/1, /*num_symbols=*/3, result);
   return IndexingMap(
       symbolic_map, {IndexingMap::Variable({0, num_threads - 1, "thread_id"})},
       {IndexingMap::Variable({0, num_updates_per_thread - 1, "index_id"}),
@@ -335,7 +338,7 @@ absl::Status CpuScatterFusion::EmitEntryFunction(
 
   const ScatterDimensionNumbers& scatter_dims =
       scatter->scatter_dimension_numbers();
-  TF_RET_CHECK(ScatterSimplifier::IsSimplifiedScatter(scatter) &&
+  TF_RET_CHECK(IsSimplifiedScatter(scatter) &&
                scatter_dims.input_batching_dims().empty())
       << "Non-simplified HLO Scatter is not supported.";
 

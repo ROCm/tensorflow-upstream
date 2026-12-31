@@ -27,23 +27,22 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/mlir_context_pool.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/fission_backend.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/cuda/cuda_dnn.h"
@@ -400,7 +399,7 @@ class CudnnBackendTest : public HloHardwareIndependentTestBase {
         &debug_options_, &compiler_, &target_config_,
         std::make_unique<CudnnBackend>(stream_executor_, &debug_options_,
                                        &compiler_, &target_config_),
-        std::move(pipeline), &alias_info_, &mlir_context_pool_,
+        std::move(pipeline), &alias_info_, &symbolic_expr_context_pool_,
         stream_executor_);
   }
 
@@ -410,7 +409,8 @@ class CudnnBackendTest : public HloHardwareIndependentTestBase {
   DebugOptions debug_options_;
   std::unique_ptr<CudnnBackend> backend_;
   GpuAliasInfo alias_info_{target_config_.device_description};
-  MlirContextPool mlir_context_pool_{CreateMlirContext};
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
 };
 
 TEST_F(CudnnBackendTest, CanCreateCublasBackend) {
@@ -546,6 +546,28 @@ TEST_F(CudnnBackendTest, DoesNotSupportRaggedDotTritonFusion) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kRaggedDotTritonFusionHlo));
   HloInstruction& fusion = *hlo_module->entry_computation()->root_instruction();
+  EXPECT_FALSE(backend_->IsSupported(fusion));
+  EXPECT_THAT(backend_->GetSupportedConfigs(fusion), IsOkAndHolds(IsEmpty()));
+}
+
+TEST_F(CudnnBackendTest, DoesNotSupportLoopConvolutionFusion) {
+  constexpr absl::string_view kHlo = R"hlo(
+  fusion1 {
+    p0 = f32[1,4,4,4,4,8] parameter(0)
+    p1 = f32[8,2,2,2,2,16] parameter(1)
+    ROOT conv = f32[16,3,3,3,3,1] convolution(p0, p1),
+      window={size=2x2x2x2}, dim_labels=b0123f_i0123o->f0123b
+  }
+
+  ENTRY e {
+    p0 = f32[1,4,4,4,4,8] parameter(0)
+    p1 = f32[8,2,2,2,2,16] parameter(1)
+    ROOT _ = f32[16,3,3,3,3,1] fusion(p0, p1), kind=kLoop, calls=fusion1
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction& fusion =
+      *hlo_module->entry_computation()->root_instruction();
   EXPECT_FALSE(backend_->IsSupported(fusion));
   EXPECT_THAT(backend_->GetSupportedConfigs(fusion), IsOkAndHolds(IsEmpty()));
 }

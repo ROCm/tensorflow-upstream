@@ -46,9 +46,8 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
@@ -61,11 +60,12 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_deduplication_cache.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_process_dump.pb.h"
 #include "xla/codegen/ir_emission_utils.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dfs_reachability.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -77,8 +77,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/map_util.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_graph_dumper.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -267,16 +265,9 @@ FusionDecision AwaitFusionDecision(tsl::Future<FusionDecision> future) {
 
 // Returns the executor to evaluate tiling candidates on, or nullptr to evaluate
 // them inline on the calling thread.
-//
-// Fanning out requires an `MlirContextPool` as well as a thread pool, because
-// each candidate clones the tiling space into its own context. Contexts handed
-// out by that pool are created with `mlir::MLIRContext::Threading::DISABLED`
-// and therefore have no internal locking, so sharing one across concurrent
-// candidates would be a data race rather than merely a bottleneck.
 tsl::Executor* absl_nullable TilingSearchExecutor(
-    tsl::thread::ThreadPool* absl_nullable thread_pool,
-    MlirContextPool* absl_nullable mlir_context_pool) {
-  if (thread_pool == nullptr || mlir_context_pool == nullptr) {
+    tsl::thread::ThreadPool* absl_nullable thread_pool) {
+  if (thread_pool == nullptr) {
     return nullptr;
   }
   // `PriorityFusion::Run` blocks on the results, so driving it from a thread of
@@ -301,11 +292,11 @@ class PriorityFusionQueue {
       const GpuHloCostAnalysis::Options& cost_analysis_options,
       const se::DeviceDescription* device_info,
       FusionProcessDumpProto* fusion_process_dump,
-      tsl::thread::ThreadPool* thread_pool, mlir::MLIRContext* mlir_context,
+      tsl::thread::ThreadPool* thread_pool,
       HloFusionAnalysisCache& fusion_analysis_cache,
       FusionDeduplicationCache& fusion_deduplication_cache,
       bool triton_heroless_fusion_enabled, const AliasInfo* alias_info,
-      MlirContextPool* mlir_context_pool) {
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
     auto cost_analysis = std::make_unique<GpuHloCostAnalysis>(
         cost_analysis_options, *device_info);
     VLOG(2) << "Running full HLO cost analysis for " << computation->name();
@@ -313,9 +304,9 @@ class PriorityFusionQueue {
 
     auto queue = std::make_unique<PriorityFusionQueue>(
         computation, std::move(cost_analysis), cost_analysis_options,
-        device_info, fusion_process_dump, thread_pool, mlir_context,
-        fusion_analysis_cache, fusion_deduplication_cache,
-        triton_heroless_fusion_enabled, alias_info, mlir_context_pool);
+        device_info, fusion_process_dump, thread_pool, fusion_analysis_cache,
+        fusion_deduplication_cache, triton_heroless_fusion_enabled, alias_info,
+        symbolic_expr_context_pool);
 
     std::vector<HloInstruction*> instructions;
     for (auto* instruction : computation->MakeInstructionPostOrder()) {
@@ -334,33 +325,31 @@ class PriorityFusionQueue {
     return queue;
   }
 
-  PriorityFusionQueue(HloComputation* computation,
-                      std::unique_ptr<GpuHloCostAnalysis>&& cost_analysis,
-                      const GpuHloCostAnalysis::Options& cost_analysis_options,
-                      const se::DeviceDescription* device_info,
-                      FusionProcessDumpProto* fusion_process_dump,
-                      tsl::thread::ThreadPool* thread_pool,
-                      mlir::MLIRContext* mlir_context,
-                      HloFusionAnalysisCache& fusion_analysis_cache,
-                      FusionDeduplicationCache& fusion_deduplication_cache,
-                      bool triton_heroless_fusion_enabled,
-                      const AliasInfo* alias_info,
-                      MlirContextPool* mlir_context_pool)
+  PriorityFusionQueue(
+      HloComputation* computation,
+      std::unique_ptr<GpuHloCostAnalysis>&& cost_analysis,
+      const GpuHloCostAnalysis::Options& cost_analysis_options,
+      const se::DeviceDescription* device_info,
+      FusionProcessDumpProto* fusion_process_dump,
+      tsl::thread::ThreadPool* thread_pool,
+      HloFusionAnalysisCache& fusion_analysis_cache,
+      FusionDeduplicationCache& fusion_deduplication_cache,
+      bool triton_heroless_fusion_enabled, const AliasInfo* alias_info,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
       : computation_(computation),
         device_info_(device_info),
         cost_analysis_(std::move(cost_analysis)),
         combined_gpu_performance_model_(
-            *device_info, fusion_analysis_cache, *mlir_context,
+            *device_info, fusion_analysis_cache,
             cost_analysis_options.shape_size,
             computation->parent()
                 ->config()
                 .debug_options()
                 .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-            mlir_context_pool),
+            symbolic_expr_context_pool),
         fusion_process_dump_(fusion_process_dump),
         thread_pool_(thread_pool),
-        tiling_search_executor_(
-            TilingSearchExecutor(thread_pool, mlir_context_pool)),
+        tiling_search_executor_(TilingSearchExecutor(thread_pool)),
         fusion_analysis_cache_(fusion_analysis_cache),
         fusion_deduplication_cache_(fusion_deduplication_cache),
         fusion_info_cache_(*device_info_),
@@ -871,32 +860,30 @@ class PriorityFusionQueue {
       return FusionDecision::Allow();
     }
 
-    auto is_supported = [&](const HloInstruction& instr) -> CodegenDecision {
+    auto is_unaligned_concat = [](const HloInstruction* instr) {
       // In PriorityFusion, concatenate operands must be aligned to a minimum
       // tile size (64) to avoid an expensive tiling search that cannot tile
       // across unaligned boundaries.
-      if (const auto* concat = DynCast<HloConcatenateInstruction>(&instr);
-          concat != nullptr &&
-          !IsConcatenateAligned(*concat, /*min_fragment_size=*/64)) {
-        return CodegenDecision::Forbid(
-            "Concatenate operand is not aligned for tiling in PriorityFusion.");
+      const auto* concat = DynCast<HloConcatenateInstruction>(instr);
+      return concat != nullptr &&
+             !IsConcatenateAligned(*concat, /*min_fragment_size=*/64);
+    };
+    constexpr absl::string_view kUnalignedConcatReason =
+        "Concatenate operand is not aligned for tiling in PriorityFusion.";
+    if (instruction.opcode() != HloOpcode::kFusion) {
+      if (is_unaligned_concat(&instruction)) {
+        return FusionDecision::Forbid(kUnalignedConcatReason);
       }
       return IsTritonSupportedInstructionForFusion(
-          instr, device_info_->gpu_compute_capability());
-    };
-
-    if (instruction.opcode() != HloOpcode::kFusion) {
-      return is_supported(instruction);
+          instruction, device_info_->gpu_compute_capability());
     }
-
-    for (const HloInstruction* instr :
-         instruction.fused_instructions_computation()->instructions()) {
-      if (CodegenDecision decision = is_supported(*instr); !decision) {
-        return decision;
-      }
+    const HloComputation& computation =
+        *instruction.fused_instructions_computation();
+    if (absl::c_any_of(computation.instructions(), is_unaligned_concat)) {
+      return FusionDecision::Forbid(kUnalignedConcatReason);
     }
-
-    return FusionDecision::Allow();
+    return IsTritonSupportedFusionComputation(
+        computation, device_info_->gpu_compute_capability());
   }
 
   [[nodiscard]] tsl::Future<TiledRunTimeDataOrError>
@@ -1128,19 +1115,20 @@ class PriorityFusionQueue {
           "both the producer and the consumer contain a reduce");
     }
 
-    // Avoid doing fusions into the output of an "input" fusion when it would
-    // switch it to the loop emitter. This often occurs during epilog fusion for
-    // reductions, which suffer from limited emitter support.
+    // Avoid doing fusions into the output of a reduction fusion when it would
+    // switch away from the reduction emitter (e.g. to the loop or concatenate
+    // emitter, which would emit the reduction as a sequential elemental loop).
     // TODO(b/312686229): Cost model should handle this.
     const auto& analysis = fusion_analysis_cache_.Get(*producer);
     if (analysis.emitter_fusion_kind() ==
         HloFusionAnalysis::EmitterFusionKind::kReduction) {
       const auto& analysis_fused =
           fusion_analysis_cache_.Get(*producer, *consumer);
-      if (analysis_fused.emitter_fusion_kind() ==
-          HloFusionAnalysis::EmitterFusionKind::kLoop) {
+      if (analysis_fused.emitter_fusion_kind() !=
+          HloFusionAnalysis::EmitterFusionKind::kReduction) {
         return FusionDecision::Forbid(
-            "fusion into output of a reduce fusion would create a loop fusion");
+            "fusion into output of a reduce fusion would drop the reduction "
+            "emitter");
       }
     }
 
@@ -1501,8 +1489,7 @@ class PriorityFusionQueue {
   tsl::thread::ThreadPool* thread_pool_;
 
   // Executor that the per-tiling-candidate cost model evaluations are fanned
-  // out onto, or null to evaluate them inline. See `TilingSearchExecutor` for
-  // why fanning out requires both a thread pool and an MLIRContext pool.
+  // out onto, or null to evaluate them inline.
   tsl::Executor* absl_nullable tiling_search_executor_;
 
   HloFusionAnalysisCache& fusion_analysis_cache_;
@@ -1630,9 +1617,9 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
         std::unique_ptr<PriorityFusionQueue> fusion_queue,
         PriorityFusionQueue::Create(
             computation, cost_analysis_options_, &device_info_,
-            fusion_process_dump_.get(), thread_pool_, mlir_context_,
-            fusion_analysis_cache_, fusion_deduplication_cache,
-            triton_heroless_fusion_enabled, alias_info_, mlir_context_pool_));
+            fusion_process_dump_.get(), thread_pool_, fusion_analysis_cache_,
+            fusion_deduplication_cache, triton_heroless_fusion_enabled,
+            alias_info_, symbolic_expr_context_pool_));
 
     while (fusion_queue->DequeueNextProducer()) {
       auto producer = fusion_queue->current_producer();

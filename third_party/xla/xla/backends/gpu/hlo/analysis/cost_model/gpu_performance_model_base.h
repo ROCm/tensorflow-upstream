@@ -28,11 +28,11 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/xla_data.pb.h"
 
@@ -233,6 +233,12 @@ class GpuPerformanceModelBase {
   static int64_t GetSharedOperandBytesAccessed(
       const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
       const HloInstruction* consumer, const HloInstruction* operand);
+  // Same as above, reusing precomputed `producer_utilization_by_consumer` and
+  // `operand_size` when iterating over all operands of a fused pair.
+  static int64_t GetSharedOperandBytesAccessed(
+      const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
+      const HloInstruction* consumer, const HloInstruction* operand,
+      float producer_utilization_by_consumer, int64_t operand_size);
 
   // Estimate read time of n_bytes_total bytes from global memory on a
   // given GPU.

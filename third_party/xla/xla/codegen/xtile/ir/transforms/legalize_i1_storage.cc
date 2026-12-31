@@ -167,6 +167,32 @@ mlir::LogicalResult RewriteExtractTileOp(ExtractTileOp op,
   return mlir::success();
 }
 
+mlir::LogicalResult RewriteGatherOp(GatherOp op,
+                                    mlir::PatternRewriter& rewriter) {
+  mlir::RankedTensorType result_type = op.getType();
+  if (!result_type.getElementType().isInteger(1)) {
+    return rewriter.notifyMatchFailure(op, "not an i1 gather");
+  }
+  auto cast_op =
+      op.getSource().getDefiningOp<mlir::UnrealizedConversionCastOp>();
+  if (!cast_op || cast_op.getInputs().size() != 1) {
+    return rewriter.notifyMatchFailure(op,
+                                       "source is not an i8 -> i1 memref cast");
+  }
+
+  mlir::Location loc = op.getLoc();
+  mlir::Value i8_source = cast_op.getInputs().front();
+  mlir::RankedTensorType i8_tensor_type =
+      result_type.clone(MemoryStorageType(result_type.getElementType()));
+  auto loaded_i8 = GatherOp::create(
+      rewriter, loc, i8_tensor_type, i8_source, op.getOffsets(),
+      op.getStridesAttr(), op.getBatchBoundsAttr(), op.getIndexBatchDimsAttr(),
+      op.getWindowDimsAttr(), op.getWindowStepsAttr());
+  rewriter.replaceOp(op, UnpackFromMemoryStorage(rewriter, loc, loaded_i8,
+                                                 result_type.getElementType()));
+  return mlir::success();
+}
+
 mlir::LogicalResult RewriteInsertTileOp(InsertTileOp op,
                                         mlir::PatternRewriter& rewriter) {
   mlir::RankedTensorType source_type = op.getSource().getType();
@@ -185,7 +211,58 @@ mlir::LogicalResult RewriteInsertTileOp(InsertTileOp op,
   mlir::Value ext_i8 = PackToMemoryStorage(rewriter, loc, op.getSource());
   rewriter.replaceOpWithNewOp<InsertTileOp>(
       op, ext_i8, i8_dest, op.getOffsets(), op.getFullTileShapeAttr(),
-      op.getStridesAttr());
+      op.getStridesAttr(), op.getUpperBounds());
+  return mlir::success();
+}
+
+bool IsI1Tensor(mlir::Value value) {
+  return mlir::cast<mlir::RankedTensorType>(value.getType())
+      .getElementType()
+      .isInteger(1);
+}
+
+mlir::LogicalResult RewriteScatterOp(ScatterOp op,
+                                     mlir::PatternRewriter& rewriter) {
+  if (!llvm::any_of(op.getSources(), IsI1Tensor)) {
+    return rewriter.notifyMatchFailure(op, "not an i1 scatter");
+  }
+  if (!op.getCombiner().empty()) {
+    return rewriter.notifyMatchFailure(
+        op, "i1 scatter with combiner is not supported");
+  }
+  llvm::SmallVector<mlir::UnrealizedConversionCastOp> casts(
+      op.getDestinations().size());
+  for (auto [i, src, dst] :
+       llvm::enumerate(op.getSources(), op.getDestinations())) {
+    if (!IsI1Tensor(src)) {
+      continue;
+    }
+    auto cast_op = dst.getDefiningOp<mlir::UnrealizedConversionCastOp>();
+    if (!cast_op || cast_op.getInputs().size() != 1) {
+      return rewriter.notifyMatchFailure(
+          op, "destination is not an i8 -> i1 memref cast");
+    }
+    casts[i] = cast_op;
+  }
+  mlir::Location loc = op.getLoc();
+  llvm::SmallVector<mlir::Value> new_sources;
+  llvm::SmallVector<mlir::Value> new_destinations;
+  new_sources.reserve(op.getSources().size());
+  new_destinations.reserve(op.getDestinations().size());
+  for (auto [i, src, dst] :
+       llvm::enumerate(op.getSources(), op.getDestinations())) {
+    if (!casts[i]) {
+      new_sources.push_back(src);
+      new_destinations.push_back(dst);
+      continue;
+    }
+    new_sources.push_back(
+        PackToMemoryStorage(rewriter, loc, mlir::cast<TensorValue>(src)));
+    new_destinations.push_back(casts[i].getInputs().front());
+  }
+  rewriter.replaceOpWithNewOp<ScatterOp>(op, new_sources, new_destinations,
+                                         op.getOffsets(), op.getMask(),
+                                         op.getUniqueAttr());
   return mlir::success();
 }
 
@@ -204,6 +281,12 @@ std::optional<llvm::StringRef> UnlegalizedI1Reason(mlir::Operation* op) {
   }
   if (mlir::isa<ExtractTileOp>(op)) {
     return "failed to legalize i1 tile extract";
+  }
+  if (mlir::isa<GatherOp>(op)) {
+    return "failed to legalize i1 gather";
+  }
+  if (mlir::isa<ScatterOp>(op)) {
+    return "failed to legalize i1 scatter";
   }
   return "failed to legalize i1 tile insert";
 }
@@ -226,7 +309,9 @@ struct LegalizeI1StoragePass
     patterns.add(RewriteSelectBufferOp);
     patterns.add(RewriteReinterpretCastOp);
     patterns.add(RewriteExtractTileOp);
+    patterns.add(RewriteGatherOp);
     patterns.add(RewriteInsertTileOp);
+    patterns.add(RewriteScatterOp);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();
@@ -240,10 +325,13 @@ struct LegalizeI1StoragePass
                 op->emitOpError(*reason);
                 return mlir::WalkResult::interrupt();
               }
-              if (auto cast =
-                      mlir::dyn_cast<mlir::UnrealizedConversionCastOp>(op);
-                  cast && (llvm::any_of(cast.getOperandTypes(), IsI1MemRef) ||
-                           llvm::any_of(cast.getResultTypes(), IsI1MemRef))) {
+              return mlir::WalkResult::advance();
+            })
+            .wasInterrupted() ||
+        getOperation()
+            .walk([](mlir::UnrealizedConversionCastOp cast) {
+              if (llvm::any_of(cast.getOperandTypes(), IsI1MemRef) ||
+                  llvm::any_of(cast.getResultTypes(), IsI1MemRef)) {
                 cast.emitOpError("unhandled i1 memref user");
                 return mlir::WalkResult::interrupt();
               }

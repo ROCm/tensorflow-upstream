@@ -22,14 +22,12 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -43,18 +41,15 @@ namespace {
 
 class ConvertTritonGemmConfigTest : public HloHardwareIndependentTestBase {
  protected:
-  ConvertTritonGemmConfigTest() { RegisterSymbolicExprStorage(&mlir_context_); }
   const se::DeviceDescription device_description_{
       TestGpuDeviceInfo::RTXA6000DeviceInfo(
           se::GpuComputeCapability{se::CudaComputeCapability::Ampere()})};
-  mlir::MLIRContext mlir_context_;
 
   std::unique_ptr<VerifiedHloModule> RunConvertTritonGemmConfig(
       absl::string_view hlo, const bool expect_change = true) {
     std::unique_ptr<VerifiedHloModule> module =
         ParseAndReturnVerifiedModule(hlo).value();
-    EXPECT_THAT(ConvertTritonGemmConfig(device_description_, &mlir_context_)
-                    .Run(module.get()),
+    EXPECT_THAT(ConvertTritonGemmConfig(device_description_).Run(module.get()),
                 IsOkAndHolds(expect_change));
     EXPECT_OK(verifier().Run(module.get()).status());
     return module;
@@ -140,8 +135,7 @@ ENTRY entry {
   module->mutable_config()
       .mutable_debug_options()
       .set_xla_gpu_experimental_scaled_dot_with_triton(true);
-  EXPECT_THAT(ConvertTritonGemmConfig(device_description_, &mlir_context_)
-                  .Run(module.get()),
+  EXPECT_THAT(ConvertTritonGemmConfig(device_description_).Run(module.get()),
               IsOkAndHolds(true));
   EXPECT_OK(verifier().Run(module.get()).status());
   EXPECT_TRUE(*RunFileCheck(module->ToString(), R"(

@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -4862,6 +4863,48 @@ ENTRY main {
   EXPECT_EQ(default_memory_space_count, 1);
 }
 
+TEST_F(HostOffloaderTest,
+       PreExistingAllocateBufferMultipleUsersDuplicatedNonZeroTupleIndex) {
+  const absl::string_view hlo_string = R"hlo(
+HloModule module, entry_computation_layout={(f32[1,10], s32[])->(f32[1,10], f32[2,10])}
+
+ENTRY main {
+  p0 = f32[1,10] parameter(0)
+  p1 = s32[] parameter(1)
+  c0 = s32[] constant(0)
+  alloc = f32[2,10] custom-call(), custom_call_target="AllocateBuffer"
+  mth = f32[1,10] custom-call(p0), custom_call_target="MoveToHost"
+  tuple = (s32[], f32[2,10], f32[2,10]) tuple(p1, alloc, alloc)
+  gte1 = f32[2,10] get-tuple-element(tuple), index=1
+  add = f32[2,10] add(gte1, gte1)
+  gte2 = f32[2,10] get-tuple-element(tuple), index=2
+  dus = f32[2,10] dynamic-update-slice(gte2, mth, p1, c0)
+  ds = f32[1,10] dynamic-slice(dus, p1, c0), dynamic_slice_sizes={1,10}
+  mtd = f32[1,10] custom-call(ds), custom_call_target="MoveToDevice"
+  ROOT root_tuple = (f32[1,10], f32[2,10]) tuple(mtd, add)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(RunHostOffloader(module.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* tuple = FindInstruction(module.get(), "tuple");
+  ASSERT_NE(tuple, nullptr);
+  const HloInstruction* device_alloc = tuple->operand(1);
+  const HloInstruction* host_alloc = tuple->operand(2);
+  EXPECT_NE(device_alloc, host_alloc);
+  EXPECT_TRUE(device_alloc->IsCustomCall("AllocateBuffer"));
+  EXPECT_TRUE(host_alloc->IsCustomCall("AllocateBuffer"));
+  ASSERT_TRUE(device_alloc->shape().has_layout());
+  EXPECT_EQ(device_alloc->shape().layout().memory_space(),
+            Layout::kDefaultMemorySpace);
+  ASSERT_TRUE(host_alloc->shape().has_layout());
+  EXPECT_EQ(host_alloc->shape().layout().memory_space(),
+            Layout::kHostMemorySpace);
+  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
+}
+
 TEST_F(HostOffloaderTest, AutomaticHostComputeOffloadDisabled) {
   const absl::string_view hlo_string = R"(
     HloModule module, entry_computation_layout={(f32[1024]{0})->f32[1024]{0}}
@@ -5339,10 +5382,7 @@ TEST_F(HostOffloaderTest, SecondRunUsesItsOwnCallGraph) {
   // Both modules cross a computation boundary, so each run queries the call
   // graph the pass keeps for a run; module_a offloads through an annotation,
   // module_b through a host memory entry parameter. The second run must see
-  // its own module's graph, not the graph of the first module. The call graph
-  // is the only per run state the pass drops between runs, so module_b is
-  // shaped to read none of the rest: no annotation, no DynamicUpdateSlice, no
-  // copy insertion.
+  // its own module's graph, not the graph of the first module.
   const std::string& hlo_string_a = R"(
 HloModule module_a
 
@@ -5417,6 +5457,53 @@ ENTRY main {
   TestShapeHasMemorySpace(
       loop->while_body()->parameter_instruction(0)->shape().tuple_shapes(1),
       Layout::kHostMemorySpace);
+}
+
+TEST_F(HostOffloaderTest, RunsDoNotShareState) {
+  // Each module is destroyed before the next one is parsed, so its instructions
+  // can take the addresses of instructions that an earlier run has seen. The
+  // pass must not mistake them for those. Which addresses are reused is up to
+  // the allocator, hence the many runs.
+  //
+  // `dus` is annotated and moves to host memory. `d1` to `d3` are not annotated
+  // and must stay in device memory, even at the address of an earlier `dus`.
+  // There are three of them to make such an address likely.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m, entry_computation_layout={(f32[1,256]{1,0}, f32[256]{0}, f32[1,256]{1,0:S(5)}, f32[4,256]{1,0})->(f32[4,256]{1,0:S(5)}, f32[256]{0:S(5)}, f32[4,256]{1,0})}
+
+ENTRY main {
+  p0 = f32[1,256] parameter(0)
+  p1 = f32[256] parameter(1)
+  p2 = f32[1,256] parameter(2)
+  p3 = f32[4,256] parameter(3)
+  zero = s32[] constant(0)
+  zero_f32 = f32[] constant(0)
+  buffer = f32[4,256] broadcast(zero_f32), dimensions={}
+  d0 = f32[4,256] dynamic-update-slice(p3, p2, zero, zero)
+  d1 = f32[4,256] dynamic-update-slice(d0, p0, zero, zero)
+  d2 = f32[4,256] dynamic-update-slice(d1, p0, zero, zero)
+  d3 = f32[4,256] dynamic-update-slice(d2, p0, zero, zero)
+  on_device = f32[4,256] custom-call(d3), custom_call_target="MoveToDevice"
+  update = f32[1,256] custom-call(p0), custom_call_target="MoveToHost"
+  dus = f32[4,256] dynamic-update-slice(buffer, update, zero, zero)
+  offloaded = f32[256] custom-call(p1), custom_call_target="MoveToHost"
+  ROOT result = (f32[4,256], f32[256], f32[4,256]) tuple(dus, offloaded, on_device)
+}
+)hlo";
+  std::string expected;
+  HostOffloader host_offloader(&alias_info_);
+  for (int i = 0; i < 32; ++i) {
+    SCOPED_TRACE(::testing::Message() << "run " << i);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    ASSERT_OK_AND_ASSIGN(bool changed, host_offloader.Run(module.get()));
+    ASSERT_TRUE(changed);
+    if (i == 0) {
+      expected = module->ToString();
+    } else {
+      ASSERT_EQ(module->ToString(), expected);
+    }
+  }
 }
 
 TEST_F(HostOffloaderTest, StreamedHostComputeIntoDeviceLoopStateIsRejected) {

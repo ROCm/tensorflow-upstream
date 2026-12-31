@@ -18,8 +18,7 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
+#include "absl/base/nullability.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/config_aware_cse.h"
@@ -30,12 +29,14 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
+#include "xla/backends/gpu/hlo/transforms/layout_normalization.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_fusion_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/sort_iota_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/variadic_op_splitter.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
-#include "xla/hlo/transforms/layout_assignment.h"
+#include "xla/hlo/transforms/collectives/collective_permute_combiner.h"
 #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
@@ -57,14 +58,12 @@ HloPassPipeline FusionPipeline(
     HloCostAnalysis::ShapeSizeFunction shape_size_bytes_function,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
     const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context, MlirContextPool* mlir_context_pool) {
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   HloPassPipeline fusion("fusion");
   // We try to split variadic ops with many parameters into several such ops
   // to avoid exceeding the parameter space.
   fusion.AddPass<VariadicOpSplitter>();
-  HloVerifierOpts opts =
-      HloVerifierOpts().MakeLayoutSensitive().WithInstructionCanChangeLayout(
-          LayoutAssignment::InstructionCanChangeLayout);
+  HloVerifierOpts opts = EnableGPULayoutChecks(HloVerifierOpts{});
   fusion.AddInvariantCheckerDebug<HloVerifier>(
       std::make_unique<CpuGpuVerifierMetadata>(std::move(opts)),
       "hlo verifier (debug)");
@@ -101,8 +100,8 @@ HloPassPipeline FusionPipeline(
       /*min_latencies_seconds=*/{},
       /*count_multiple_input_accesses=*/true};
   fusion.AddPass<PriorityFusion>(thread_pool, gpu_device_info, alias_info,
-                                 std::move(cost_analysis_options), mlir_context,
-                                 mlir_context_pool);
+                                 std::move(cost_analysis_options),
+                                 symbolic_expr_context_pool);
 
   // Running CSE affects how many users an op has. This plays a role in what
   // we detect as a tiled transpose fusion.
@@ -110,16 +109,24 @@ HloPassPipeline FusionPipeline(
   // `sequential_tile_sizes` of Triton fusions consistent across CSE. Once the
   // new generic config is available, remove it and call HloCSE directly again
   // (here and below).
-  fusion.AddPass<ConfigAwareCSE>(mlir_context);
+  fusion.AddPass<ConfigAwareCSE>(symbolic_expr_context_pool);
   fusion.AddPass<HloDCE>();
+  if (debug_options.xla_enable_enzyme_comms_opt()) {
+    // Combine independent collective-permutes before multi-output and
+    // multi-phase fusion so merging unrelated computations into one fusion node
+    // cannot introduce false dependencies that prevent combining.
+    fusion.AddPass<CollectivePermuteCombiner>(
+        debug_options.xla_gpu_collective_permute_combine_threshold_bytes(),
+        debug_options.xla_gpu_collective_combine_threshold_count());
+  }
   fusion.AddPass<MultiOutputFusion>(gpu_device_info, alias_info,
                                     shape_size_bytes_function);
   fusion.AddPass<HoistFusionBoundaryBitcasts>(
-      gpu_device_info, shape_size_bytes_function, mlir_context, thread_pool,
-      mlir_context_pool);
+      gpu_device_info, shape_size_bytes_function, symbolic_expr_context_pool,
+      thread_pool);
   // TODO(b/538986250): Replace with HloCSE once the new generic config is
   // available (see above).
-  fusion.AddPass<ConfigAwareCSE>(mlir_context);
+  fusion.AddPass<ConfigAwareCSE>(symbolic_expr_context_pool);
   fusion.AddPass<HloDCE>();
 
   // Wrap remaining unfused ops into single-op fusions. All graph-level

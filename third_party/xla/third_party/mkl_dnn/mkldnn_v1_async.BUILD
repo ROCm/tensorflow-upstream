@@ -18,7 +18,7 @@ load("@local_config_sycl//sycl:build_defs.bzl", "if_sycl", "if_sycl_build_is_con
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@xla//xla/tsl:tsl.bzl", "tf_openmp_copts")
 load("@xla//xla/tsl/mkl:build_defs.bzl", "if_mkl", "if_mkl_ml", "if_mkldnn_openmp")
-load("@xla//xla/tsl/mkl:build_defs_gpu.bzl", "convert_cl_to_cpp", "convert_header_to_cpp")
+load("@xla//xla/tsl/mkl:build_defs_gpu.bzl", "convert_cl_to_cpp")
 
 exports_files(["LICENSE"])
 
@@ -111,16 +111,23 @@ expand_template(
     template = "include/oneapi/dnnl/dnnl_config.h.in",
 )
 
+# The headers oneDNN embeds for OpenCL, as selected in src/gpu/intel/CMakeLists.txt.
+# These globs and the one for .cl files must match what CMake selects. They are
+# the only selection: the generator embeds exactly the files passed to it.
+_OCL_HEADERS = glob(
+    [
+        "src/gpu/intel/**/*.h",
+        "src/gpu/intel/**/*.hxx",
+    ],
+    # gemm/jit headers are C++, not OpenCL.
+    exclude = ["src/gpu/intel/gemm/jit/**"],
+)
+
 convert_cl_to_cpp(
     name = "kernel_list_generator",
     src = "src/gpu/intel/ocl_kernel_list.cpp.in",
     cl_list = glob(["src/gpu/intel/**/*.cl"]),
-)
-
-convert_header_to_cpp(
-    name = "header_generator",
-    src = "src/gpu/intel/ocl_kernel_list.cpp.in",
-    header_list = glob(["src/gpu/intel/**/*.h"]),
+    header_list = _OCL_HEADERS,
 )
 
 # Create the file dnnl_version.h with DNNL version numbers.
@@ -136,8 +143,8 @@ expand_template(
     substitutions = {
         "@DNNL_VERSION_MAJOR@": "3",
         "@DNNL_VERSION_MINOR@": "14",
-        "@DNNL_VERSION_PATCH@": "1",
-        "@DNNL_VERSION_HASH@": "a190d4ab9b001e930d91a9c323089602b6c3d730",
+        "@DNNL_VERSION_PATCH@": "2",
+        "@DNNL_VERSION_HASH@": "4db284662a37cf46401655b5ee99391d9de52c00",
     },
     template = "include/oneapi/dnnl/dnnl_version.h.in",
 )
@@ -146,7 +153,7 @@ expand_template(
     name = "dnnl_version_hash_h",
     out = "include/oneapi/dnnl/dnnl_version_hash.h",
     substitutions = {
-        "@DNNL_VERSION_HASH@": "a190d4ab9b001e930d91a9c323089602b6c3d730",
+        "@DNNL_VERSION_HASH@": "4db284662a37cf46401655b5ee99391d9de52c00",
     },
     template = "include/oneapi/dnnl/dnnl_version_hash.h.in",
 )
@@ -360,7 +367,6 @@ sycl_library(
             "src/gpu/nvidia/**",
         ],
     ) + [
-        ":header_generator",
         ":kernel_list_generator",
     ],
     copts = _COPTS_LIST + [

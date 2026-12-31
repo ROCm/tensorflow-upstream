@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_memory_cache.h"
@@ -49,20 +50,18 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_executable.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/service/stream_pool.h"
-#include "xla/service/xla_debug_info_manager.h"
 #include "xla/shape.h"
-#include "xla/shape_util.h"
 #include "xla/stream_executor/abi/executable_abi_version.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_description.h"
@@ -70,6 +69,8 @@ limitations under the License.
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
+#include "xla/tuple_tree.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -118,7 +119,7 @@ class GpuExecutable : public HloModuleExecutable {
     BinaryMap dnn_compiled_graphs;
     std::unique_ptr<ThunkExecutor> executable;
     std::vector<ConstantInfo> constants;
-    absl::flat_hash_map<ShapeIndex, OutputInfo> output_info;
+    TupleTree<std::optional<OutputInfo>> output_info;
     std::string module_name;
     ProgramShape program_shape;
     std::vector<BufferAllocation> allocations;
@@ -147,6 +148,12 @@ class GpuExecutable : public HloModuleExecutable {
     // that build it lazily. This matches when the buffer assignment used to be
     // available through `Executable::hlo_proto()`.
     bool expose_buffer_assignment_proto = false;
+    // Target compute capability used to compile the executable. When unset,
+    // derived from `gpu_topology` (if it carries a `GpuTargetConfig`) or
+    // `device_description`.
+    // TODO(b/567074116): Remove once `gpu_topology` (with a `GpuTargetConfig`)
+    // is mandatory in `FromProto` and callers populate it instead.
+    std::optional<se::TargetGpuComputeCapability> target_compute_capability;
   };
 
   static absl::StatusOr<std::unique_ptr<GpuExecutable>> Create(Params params);
@@ -158,7 +165,9 @@ class GpuExecutable : public HloModuleExecutable {
 
   xla::Shape result_shape() const override { return program_shape_.result(); }
 
-  const absl::flat_hash_map<ShapeIndex, OutputInfo>& output_info() const {
+  const ProgramShape& program_shape() const { return program_shape_; }
+
+  const TupleTree<std::optional<OutputInfo>>& output_info() const {
     return output_info_;
   }
 
@@ -345,12 +354,13 @@ class GpuExecutable : public HloModuleExecutable {
   explicit GpuExecutable(
       std::shared_ptr<HloModule> debug_module, std::vector<uint8_t> binary,
       BinaryMap dnn_compiled_graphs, se::DeviceDescription device_description,
+      se::TargetGpuComputeCapability target_compute_capability,
       std::unique_ptr<ThunkExecutor> executable, std::string module_name,
       ProgramShape program_shape, std::vector<BufferAllocation> allocations,
       std::deque<BufferAllocation> thunk_pass_allocations,
       std::unique_ptr<GpuAliasInfo> alias_info, DebugOptions debug_options,
       std::vector<ConstantInfo> constants,
-      absl::flat_hash_map<ShapeIndex, OutputInfo> output_info,
+      TupleTree<std::optional<OutputInfo>> output_info,
       bool enable_debug_info_manager, ModuleStats module_stats,
       absl::StatusOr<std::vector<ThunkProto>> thunk_sequence_proto,
       se::ExecutableAbiVersion executable_abi_version,
@@ -399,8 +409,8 @@ class GpuExecutable : public HloModuleExecutable {
 
   BinaryMap dnn_compiled_graphs_;
 
-  // The GPU version for compute compatibility check.
-  se::GpuComputeCapability gpu_version_;
+  // The target compute capability for compatibility checks and serialization.
+  se::TargetGpuComputeCapability gpu_version_;
 
   // Number of usable locality domains recorded by the compile/PjRT device
   // description. Runtime provisioning also validates the executor count.
@@ -505,7 +515,7 @@ class GpuExecutable : public HloModuleExecutable {
 
   std::vector<ConstantInfo> constants_;
   std::unique_ptr<GpuModuleGlobals> module_globals_;
-  const absl::flat_hash_map<ShapeIndex, OutputInfo> output_info_;
+  const TupleTree<std::optional<OutputInfo>> output_info_;
   bool enable_debug_info_manager_;
 
   std::unique_ptr<GpuExecutableBufferAllocator> buffer_allocator_;
@@ -534,7 +544,7 @@ class GpuExecutable : public HloModuleExecutable {
   std::optional<GpuTopology> gpu_topology_;
 };
 
-absl::StatusOr<absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>>
+absl::StatusOr<TupleTree<std::optional<GpuExecutable::OutputInfo>>>
 GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment);
 
 }  // namespace gpu

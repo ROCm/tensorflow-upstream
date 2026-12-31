@@ -17,6 +17,7 @@ syntax = "proto3";
 
 package xla.xtile;
 
+import "xla/hlo/analysis/tiling/tiling_config.proto";
 import "xla/xla_data.proto";
 
 // Backend config of __xla_xtile$all_to_all: which GPUs swap rows. Stored
@@ -97,4 +98,7 @@ message BlockLevelFusionConfig {
   // AMD MFMA K packing factor, 1 or 2 (0 means 1). Ignored on WMMA, gfx950
   // and non-ROCm targets.
   int32 kpack = 13;
+
+  // Anchor-based tiling configuration.
+  xla.TilingConfig tiling = 14;
 }
