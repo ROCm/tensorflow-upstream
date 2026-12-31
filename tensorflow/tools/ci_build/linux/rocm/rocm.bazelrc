@@ -68,7 +68,7 @@ common:rocm_rbe_internal --action_env=RBE_DOCKER_IMAGE="ghcr.io/rocm/jax-build-u
 common:rocm_rbe_internal --repo_env=REMOTE_GPU_TESTING=1
 common:rocm_rbe_internal --spawn_strategy=remote,local
 common:rocm_rbe_internal --strategy=TestRunner=remote,local
-common:rocm_rbe_internal --jobs=50
+common:rocm_rbe_internal --jobs=150
 common:rocm_rbe_internal --remote_timeout=3600
 common:rocm_rbe_internal --remote_cache_compression
 common:rocm_rbe_internal --grpc_keepalive_time=30s
