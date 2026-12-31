@@ -138,7 +138,6 @@ bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/rocm.b
     "${ROCM_REPO_ENV_FLAGS[@]}" \
     --repo_env="TF_ROCM_AMDGPU_TARGETS=$TARGET_ARCHS" \
     --action_env=XLA_FLAGS=--xla_gpu_force_compilation_parallelism=16 \
-    --dynamic_mode=off \
     --test_filter=-$(IFS=: ; echo "${EXCLUDED_TESTS[*]}") \
     -- @xla//xla/... \
     # ^^^ TODO (rocm) weekly-sync-20251021 excluded test files
