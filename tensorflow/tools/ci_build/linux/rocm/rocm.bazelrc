@@ -6,6 +6,9 @@
 # pattern already used for XLA's own ROCm config
 # (third_party/xla/build_tools/rocm/rocm_xla.bazelrc).
 
+common:rocm_base --dynamic_mode=fully
+common:rocm_base --@rules_ml_toolchain//common:enable_xla_test_global_symbol_version=True
+common:rocm_base --@local_config_rocm//rocm:rocm_path_type=hermetic
 common:rocm_base --copt=-Wno-gnu-offsetof-extensions
 common:rocm_base --repo_env TF_NEED_ROCM=1
 common:rocm_base --define=using_rocm_hipcc=true
@@ -43,3 +46,49 @@ common:rocm_cache --tls_client_key="/data/bb-rbe-client.key"
 common:rocm_cache --tls_certificate="/data/bb-rbe-ca.crt"
 common:rocm_cache --remote_timeout=3600
 common:rocm_cache --remote_cache_compression
+
+# Buildbarn (bb-rbe.amd.com) remote execution, ported from XLA's
+# rocm_rbe_internal (third_party/xla/build_tools/rocm/rocm_xla.bazelrc).
+# Only reachable from the AMD internal network. Authenticates with short-lived
+# bearer tokens fetched by the credential helper, so no local certs are needed.
+# Combine with a toolchain config, e.g.
+#   --config=rocm_ci_hermetic --config=rocm_rbe_internal
+common:rocm_rbe_internal --remote_cache="grpcs://cas.bb-rbe.amd.com"
+common:rocm_rbe_internal --remote_executor="grpcs://exec.bb-rbe.amd.com"
+common:rocm_rbe_internal --bes_backend="grpcs://bes.bb-rbe.amd.com"
+common:rocm_rbe_internal --bes_results_url="https://portal.bb-rbe.amd.com/bazel-invocations"
+common:rocm_rbe_internal --bes_timeout=600s
+common:rocm_rbe_internal --credential_helper=cas.bb-rbe.amd.com=%workspace%/third_party/xla/build_tools/rocm/bb_rbe_credential_helper.py
+common:rocm_rbe_internal --credential_helper=exec.bb-rbe.amd.com=%workspace%/third_party/xla/build_tools/rocm/bb_rbe_credential_helper.py
+common:rocm_rbe_internal --credential_helper=bes.bb-rbe.amd.com=%workspace%/third_party/xla/build_tools/rocm/bb_rbe_credential_helper.py
+common:rocm_rbe_internal --host_platform="@local_config_rocm//rocm:linux_x64_bb"
+common:rocm_rbe_internal --extra_execution_platforms="@local_config_rocm//rocm:linux_x64_bb"
+common:rocm_rbe_internal --platforms="@local_config_rocm//rocm:linux_x64_bb"
+common:rocm_rbe_internal --action_env=RBE_DOCKER_IMAGE="ghcr.io/rocm/jax-build-ubu24.rocmless@sha256:68854ed30b800d3e8c390f6e651721e2bead58830da1c59e1b828354eb8f077f"
+common:rocm_rbe_internal --repo_env=REMOTE_GPU_TESTING=1
+common:rocm_rbe_internal --repo_env=TF_ROCM_RBE_SINGLE_GPU_POOL=linux_x64_gpu
+common:rocm_rbe_internal --repo_env=TF_ROCM_RBE_MULTI_GPU_POOL=linux_x64_multigpu_4
+common:rocm_rbe_internal --spawn_strategy=remote,local
+common:rocm_rbe_internal --strategy=TestRunner=remote,local
+common:rocm_rbe_internal --jobs=150
+common:rocm_rbe_internal --remote_timeout=3600
+common:rocm_rbe_internal --remote_cache_compression
+common:rocm_rbe_internal --grpc_keepalive_time=30s
+common:rocm_rbe_internal --execution_log_compact_file=execution_log.binpb.zst
+common:rocm_rbe_internal --cache_test_results=yes
+common:rocm_rbe_internal --test_sharding_strategy=explicit
+common:rocm_rbe_internal --incompatible_strict_action_env
+common:rocm_rbe_internal --experimental_strict_repo_env
+
+# Dynamic execution: races remote against local execution, giving remote a head
+# start. Use on top of, and after, --config=rocm_rbe_internal. Actions with
+# their own --strategy (TestRunner, CppLink) are not raced.
+# Outputs stay remote unless a local action needs them; pass
+# --remote_download_outputs=toplevel if you need the built files.
+# Unlike XLA's rocm_rbe_dynamic, leaves --jobs and --local_resources alone.
+common:rocm_rbe_dynamic --internal_spawn_scheduler
+common:rocm_rbe_dynamic --spawn_strategy=dynamic
+common:rocm_rbe_dynamic --dynamic_local_strategy=worker,standalone,local
+common:rocm_rbe_dynamic --dynamic_remote_strategy=remote
+common:rocm_rbe_dynamic --experimental_local_execution_delay=1000
+common:rocm_rbe_dynamic --remote_download_minimal

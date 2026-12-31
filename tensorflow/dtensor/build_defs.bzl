@@ -16,6 +16,7 @@
 """Helpers for defining multi-platform DTensor test targets."""
 
 load("//tensorflow:tensorflow.bzl", "py_test")
+load("//tensorflow/core/platform:build_config_root.bzl", "tf_gpu_tests_tags")
 
 # LINT.IfChange
 ALL_BACKENDS = [
@@ -60,7 +61,7 @@ def _get_configurations(
         dict(
             suffix = "gpu",
             backend = "gpu",
-            tags = ["requires-gpu", "gpu"],
+            tags = tf_gpu_tests_tags(),
             flags = [],
             env = {},
             deps = [],
@@ -71,7 +72,7 @@ def _get_configurations(
             dict(
                 suffix = GPU_2DEVS_BACKEND,
                 backend = GPU_2DEVS_BACKEND,
-                tags = ["requires-gpu:2", "gpu", "manual"],
+                tags = tf_gpu_tests_tags() + ["requires-gpu:2", "multi_gpu", "manual"],
                 flags = [],
                 env = {
                 },
