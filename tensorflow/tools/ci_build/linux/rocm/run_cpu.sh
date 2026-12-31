@@ -42,6 +42,7 @@ bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/cpu.ba
           --config=sigbuild_local_cache \
           --config=pycpp \
           --config=rocm_rbe_internal \
+          --config=rocm_rbe_dynamic \
           --action_env=TF_NEED_ROCM=0 \
           --action_env=TF_PYTHON_VERSION=$PYTHON_VERSION \
           --repo_env=TF_PYTHON_VERSION=$PYTHON_VERSION \

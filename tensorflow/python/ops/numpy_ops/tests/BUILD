@@ -15,6 +15,7 @@
 
 load("@xla//third_party/rules_python/python:py_library.bzl", "py_library")
 load("//tensorflow:tensorflow.bzl", "py_test")
+load("//tensorflow/core/platform:build_config_root.bzl", "tf_gpu_tests_tags")
 
 # copybara:uncomment package(default_applicable_licenses = ["//tensorflow:license"])
 
@@ -295,10 +296,9 @@ py_test(
     shard_count = 20,
     strict_deps = True,
     tags = [
-        "gpu",
         "no_pip",
         "requires-gpu-sm90",
-    ],
+    ] + tf_gpu_tests_tags(),
     type_checking = False,
     deps = [
         ":config",

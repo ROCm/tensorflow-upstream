@@ -58,6 +58,7 @@ else
     ROCM_CONFIG_FLAGS=(
         --config=rocm_ci_hermetic
         --config=rocm_rbe_internal
+        --config=rocm_rbe_dynamic
         --repo_env=REMOTE_GPU_TESTING=0
         --strategy=TestRunner=local
     )
