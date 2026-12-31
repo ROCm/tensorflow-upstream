@@ -33,26 +33,29 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/autotune_cache_store.h"
-#include "xla/backends/core/autotuner/autotuner.h"
-#include "xla/backends/core/autotuner/autotuner_cache_interface.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/autotuner/codegen_orchestrator.h"
-#include "xla/backends/core/autotuner/config_assigner.h"
-#include "xla/backends/core/autotuner/directory_store.h"
-#include "xla/backends/core/autotuner/hlo_extractor.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
-#include "xla/backends/core/autotuner/profiler.h"
-#include "xla/backends/core/autotuner/tiered_cache.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/autotuner/factory.h"
 #include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/core/autotuner/legacy_cache.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/core/autotuner/autotune_cache_store.h"
+#include "xla/core/autotuner/autotuner.h"
+#include "xla/core/autotuner/autotuner_cache_interface.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/codegen_orchestrator.h"
+#include "xla/core/autotuner/config_assigner.h"
+#include "xla/core/autotuner/directory_store.h"
+#include "xla/core/autotuner/hlo_extractor.h"
+#include "xla/core/autotuner/in_memory_store.h"
+#include "xla/core/autotuner/profiler.h"
+#include "xla/core/autotuner/tiered_cache.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -61,9 +64,6 @@ limitations under the License.
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/compiler.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
@@ -544,6 +544,7 @@ std::vector<autotuner::Backend> GetEnabledBackendTypes(
   }
 
   if (!EnsureTritonSupportsComputeCapability(gpu_version).ok()) {
+    disabled_autotune_backends.push_back(autotuner::Backend::TRITON);
     disabled_autotune_backends.push_back(
         autotuner::Backend::BLOCK_LEVEL_EMITTER);
   }
@@ -560,17 +561,17 @@ ConfigAssignerPass::CreateBackends(
     se::StreamExecutor* stream_exec,
     se::DeviceAddressAllocator* device_allocator,
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context,
+    const DebugOptions& debug_options,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn, Compiler* compiler,
     se::PlatformId platform_id, tsl::thread::ThreadPool* thread_pool,
-    MlirContextPool* absl_nonnull mlir_context_pool) {
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   auto& registry = stream_executor::PlatformObjectRegistry::GetGlobalRegistry();
   ABSL_ASSIGN_OR_RETURN(const GetCodegenBackends::Type& get_codegen_backends,
                    registry.FindObject<GetCodegenBackends>(platform_id));
   std::vector<std::unique_ptr<CodegenBackend>> backends = get_codegen_backends(
       stream_exec, device_allocator, &debug_options, compiler, target_config,
-      alias_info, mlir_context, shape_size_fn, backend_types, thread_pool,
-      mlir_context_pool);
+      alias_info, shape_size_fn, backend_types, thread_pool,
+      symbolic_expr_context_pool);
 
   return backends;
 }
@@ -580,12 +581,13 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
     const DebugOptions& debug_options, se::StreamExecutor* stream_executor,
     tsl::thread::ThreadPool* thread_pool,
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     se::DeviceAddressAllocator* allocator,
     MultiProcessKeyValueStore key_value_store) {
+  std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool(
+      new SymbolicExprContextPool(CreateSymbolicExprContextPool()));
   ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<CodegenBackend>> backends,
-                   get_backends_fn());
+                   get_backends_fn(symbolic_expr_context_pool.get()));
 
   std::vector<autotuner::Backend> enabled_backends;
   enabled_backends.reserve(backends.size());
@@ -642,9 +644,9 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
                                           std::move(autotuner), thread_pool));
 
   return absl::WrapUnique(new ConfigAssignerPass(
-      debug_options, std::move(config_assigner),
-      std::move(should_assign_config_to), std::move(key_value_store),
-      debug_options.xla_gpu_shard_autotuning()));
+      debug_options, std::move(symbolic_expr_context_pool),
+      std::move(config_assigner), std::move(should_assign_config_to),
+      std::move(key_value_store), debug_options.xla_gpu_shard_autotuning()));
 }
 
 absl::StatusOr<bool> ConfigAssignerPass::RunImpl(

@@ -2837,6 +2837,99 @@ cuda_py_strict_test(
 )
 
 cuda_py_strict_test(
+    name = "xla_legacy_dispatch_serial_test",
+    size = "medium",
+    srcs = ["xla_legacy_dispatch_serial_test.py"],
+    env = {
+        # Allow /GPU:0 and /XLA_GPU:0 allocators to share VRAM in one process.
+        "TF_FORCE_GPU_ALLOW_GROWTH": "true",
+        "TF_XLA_FLAGS": "--tf_xla_enable_device_api_for_gpu=false --tf_xla_enable_xla_devices",
+        # Disable command buffers so each launch spends milliseconds on host.
+        "XLA_FLAGS": "--xla_gpu_enable_command_buffer=",
+    },
+    tags = [
+        "no_pip",  # TODO(b/149738646): fix pip install so these tests run on kokoro pip
+    ],
+    xla_enable_strict_auto_jit = False,
+    xla_enabled = True,
+    deps = [
+        "//tensorflow/core:protos_all_py",
+        "//tensorflow/python/client:session",
+        "//tensorflow/python/eager:def_function",
+        "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:dtypes",
+        "//tensorflow/python/framework:ops",
+        "//tensorflow/python/ops:array_ops",
+        "//tensorflow/python/ops:linalg_ops",
+        "//tensorflow/python/ops:math_ops",
+        "//tensorflow/python/platform:client_testlib",
+        "//tensorflow/python/profiler:profiler_v2",
+        "//third_party/py/numpy",
+        "@absl_py//absl/logging",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_py_proto",
+    ],
+)
+
+cuda_py_strict_test(
+    name = "xla_device_clear_stats_capture_test",
+    size = "medium",
+    srcs = ["xla_device_clear_stats_capture_test.py"],
+    env = {
+        "TF_XLA_FLAGS": "--tf_xla_enable_xla_devices --tf_xla_enable_device_api_for_gpu=false",
+        "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+    },
+    tags = [
+        "no_cuda_asan",  # Stress loop is slow under ASAN.
+        "no_pip",  # TODO(b/149738646): fix pip install so these tests run on kokoro pip
+    ],
+    xla_enable_strict_auto_jit = False,
+    xla_enabled = True,
+    deps = [
+        "//tensorflow/python/eager:def_function",
+        "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:constant_op",
+        "//tensorflow/python/framework:dtypes",
+        "//tensorflow/python/framework:ops",
+        "//tensorflow/python/ops:linalg_ops",
+        "//tensorflow/python/ops:math_ops",
+        "//tensorflow/python/platform:client_testlib",
+        "//tensorflow/python/platform:tf_logging",
+        "//third_party/py/numpy",
+    ],
+)
+
+cuda_py_strict_test(
+    name = "xla_session_teardown_capture_test",
+    size = "medium",
+    srcs = ["xla_session_teardown_capture_test.py"],
+    env = {
+        "TF_XLA_FLAGS": "--tf_xla_enable_device_api_for_gpu=false",
+        "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+    },
+    tags = [
+        "multi_and_single_gpu",
+        "no_cuda_asan",  # Session teardown stress loop is slow under ASAN.
+        "no_pip",  # TODO(b/149738646): fix pip install so these tests run on kokoro pip
+    ],
+    xla_enable_strict_auto_jit = False,
+    xla_enabled = True,
+    deps = [
+        "//tensorflow/core:protos_all_py",
+        "//tensorflow/python/client:session",
+        "//tensorflow/python/eager:def_function",
+        "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:dtypes",
+        "//tensorflow/python/framework:ops",
+        "//tensorflow/python/ops:array_ops",
+        "//tensorflow/python/ops:linalg_ops",
+        "//tensorflow/python/ops:math_ops",
+        "//tensorflow/python/platform:client_testlib",
+        "//tensorflow/python/platform:tf_logging",
+        "//third_party/py/numpy",
+    ],
+)
+
+cuda_py_strict_test(
     name = "jit_test",
     size = "medium",
     srcs = ["jit_test.py"],

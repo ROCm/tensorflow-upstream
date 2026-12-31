@@ -28,8 +28,11 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -38,8 +41,6 @@ limitations under the License.
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 
@@ -294,11 +295,14 @@ absl::StatusOr<bool> ScanRewriterTriton::RunImpl(
   }
 
   HloFusionAnalysisCache fusion_analysis_cache(device_info_);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
-      &device_info_, &fusion_analysis_cache, shape_size_, mlir_context_,
+      &device_info_, &fusion_analysis_cache, shape_size_,
       module->config()
           .debug_options()
-          .xla_gpu_experimental_enable_same_shape_multi_output_fusion());
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+      &symbolic_expr_context_pool);
   bool changed = false;
   for (HloInstruction* scan : scans_to_rewrite) {
     ABSL_ASSIGN_OR_RETURN(bool rewritten, RewriteScanToTritonFusion(

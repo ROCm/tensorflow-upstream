@@ -26,7 +26,6 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -47,6 +46,7 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
@@ -1252,6 +1252,70 @@ TEST(ShapeUtilTest, InsertDimensionAtIndex) {
   EXPECT_EQ(
       ShapeUtil::InsertDimensionAtIndex(shape, 0, 40),
       ShapeUtil::MakeShapeWithDenseLayout(F32, {40, 10, 20, 30}, {3, 2, 1, 0}));
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 20}, {1, 0}, /*tiles=*/{Tile({8, 128})},
+      /*tail_padding_alignment_in_elements=*/2, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kGenericFastMemorySpace);
+  shape.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(16);
+  Shape expected = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 30, 20}, {2, 1, 0}, /*tiles=*/{Tile({8, 128})},
+      /*tail_padding_alignment_in_elements=*/2, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kGenericFastMemorySpace);
+  expected.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(16);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 20}, {1, 0});
+  shape.set_dynamic_dimension(0, true);
+  expected = ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 30, 20}, {2, 1, 0});
+  expected.set_dynamic_dimension(0, true);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  shape = ShapeUtil::MakeShape(F32, {10, 20});
+  shape.mutable_layout()->clear_minor_to_major();
+  shape.mutable_layout()->set_memory_space(Layout::kGenericFastMemorySpace);
+  expected = ShapeUtil::MakeShape(F32, {10, 20, 30});
+  expected.mutable_layout()->clear_minor_to_major();
+  expected.mutable_layout()->set_memory_space(Layout::kGenericFastMemorySpace);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 2, 30), expected);
+
+  shape = ShapeUtil::MakeShape(F32, {10, 20});
+  shape.clear_layout();
+  expected = ShapeUtil::MakeShape(F32, {10, 30, 20});
+  expected.clear_layout();
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 20}, {1, 0});
+  expected = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, Shape::kUnboundedSize, 20}, {2, 1, 0});
+  expected.set_unbounded_dynamic_dimension(1);
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, Shape::kUnboundedSize),
+            expected);
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, 1024, 20}, {2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/0,
+      /*memory_space=*/0,
+      /*split_configs=*/
+      {SplitConfig(/*dimension=*/0, /*split_indices=*/{5}),
+       SplitConfig(/*dimension=*/1, /*split_indices=*/{512})});
+  expected = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, 30, 1024, 20}, {3, 2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/0,
+      /*memory_space=*/0,
+      /*split_configs=*/
+      {SplitConfig(/*dimension=*/0, /*split_indices=*/{5}),
+       SplitConfig(/*dimension=*/2, /*split_indices=*/{512})});
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 1, 30), expected);
+
+  expected = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {10, 1024, 20, 30}, {3, 2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/0,
+      /*memory_space=*/0,
+      /*split_configs=*/
+      {SplitConfig(/*dimension=*/0, /*split_indices=*/{5}),
+       SplitConfig(/*dimension=*/1, /*split_indices=*/{512})});
+  EXPECT_EQ(ShapeUtil::InsertDimensionAtIndex(shape, 3, 30), expected);
 }
 
 TEST(ShapeUtilTest, InsertDimensionsAtIndex) {
@@ -1278,6 +1342,16 @@ TEST(ShapeUtilTest, InsertDimensionsAtIndex) {
   EXPECT_EQ(ShapeUtil::InsertDimensionsAtIndex(shape, 0, {40, 50}),
             ShapeUtil::MakeShapeWithDenseLayout(F32, {40, 50, 10, 20, 30},
                                                 {4, 3, 2, 1, 0}));
+
+  shape = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 20}, {1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kHostMemorySpace);
+  Shape expected = ShapeUtil::MakeShapeWithDenseLayout(
+      S4, {10, 30, 40, 20}, {3, 2, 1, 0}, /*tiles=*/{},
+      /*tail_padding_alignment_in_elements=*/1, /*element_size_in_bits=*/4,
+      /*memory_space=*/Layout::kHostMemorySpace);
+  EXPECT_EQ(ShapeUtil::InsertDimensionsAtIndex(shape, 1, {30, 40}), expected);
 }
 
 TEST(ShapeUtilTest, DeleteDimensions) {
@@ -1434,6 +1508,133 @@ TEST(ShapeUtilTest, B_385192799) {
         R"pb(element_type: -1)pb", &proto));
     ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
     EXPECT_FALSE(ShapeUtil::ValidateShape(shape).ok());
+  }
+}
+
+TEST(ShapeUtilTest, ValidateShapeRejectsElementSizeInBitsOverflow) {
+  // Large dimension and large custom element_size_in_bits whose product in
+  // bits overflows int64_t even though element_count * byte_width fits.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S8
+          dimensions: 5594760970697929672
+          layout { minor_to_major: 0 element_size_in_bits: 9223372036854775802 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShape(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+  }
+
+  // Sub-byte element_size_in_bits where element_count * byte_width fits in
+  // int64_t, but element_count * element_size_in_bits overflows int64_t.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S4
+          dimensions: 1000000000
+          dimensions: 3000000000
+          layout { minor_to_major: 1 minor_to_major: 0 element_size_in_bits: 4 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShape(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+  }
+
+  // AUTO layout (empty minor_to_major with non-zero memory_space) with
+  // overflowing element_size_in_bits is also rejected.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: F8E4M3FNUZ
+          dimensions: 5594760970697929672
+          layout { element_size_in_bits: 9223372036854775802 memory_space: -1 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShape(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+  }
+
+  // Negative element_size_in_bits reports the negative-layout error on both
+  // regular and AUTO layouts (rather than an overflow error or passing).
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S8
+          dimensions: 4
+          layout { minor_to_major: 0 element_size_in_bits: -8 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+  }
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: F8E4M3FNUZ
+          dimensions: 4
+          layout { element_size_in_bits: -8 memory_space: -1 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+  }
+
+  // Layoutless array shapes must not crash during size validation.
+  {
+    Shape shape = ShapeUtil::MakeShape(S8, {16});
+    shape.clear_layout();
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape), IsOk());
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("does not have a layout")));
+  }
+
+  // Non-overflowing custom element_size_in_bits remains valid and ByteSizeOf
+  // succeeds: 2e18 elements * 4 bits = 8e18 bits = 1e18 bytes.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S4
+          dimensions: 2000000000000000000
+          layout { minor_to_major: 0 element_size_in_bits: 4 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape), IsOk());
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape), IsOk());
+    EXPECT_EQ(ShapeUtil::ByteSizeOf(shape), 1000000000000000000LL);
   }
 }
 

@@ -418,9 +418,10 @@ class SpmdPartitioner : public HloModulePass {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads);
 
-  // Preprocesses the graph to make sure that computations called in
-  // control-flow contexts (call, while, conditional) have matching sharding
-  // annotations on callee parameters and the caller arguments.
+  // Preprocesses the graph to ensure computations called in control-flow
+  // contexts (call, call-like custom-call, while, conditional) are specialized
+  // by caller opcode, argument shardings, and result sharding, with callee
+  // parameter shardings matching caller arguments.
   absl::StatusOr<bool> PreprocessCallSites(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads);
@@ -465,9 +466,22 @@ class PartitionedHlo {
       absl::flat_hash_map<std::string, std::string> frontend_attributes;
       WindowedInputShardReturnValue result;
     };
+    struct PreSliceKey {
+      std::vector<int64_t> starts;
+      std::vector<int64_t> limits;
+      std::vector<int64_t> strides;
+
+      bool operator==(const PreSliceKey& other) const = default;
+
+      template <typename H>
+      friend H AbslHashValue(H h, const PreSliceKey& key) {
+        return H::combine(std::move(h), key.starts, key.limits, key.strides);
+      }
+    };
     struct PerHloCache {
       absl::flat_hash_map<HloSharding, PartitionedHlo> reshard_cache;
       std::vector<WindowReshardCacheEntry> window_reshard_cache;
+      absl::flat_hash_map<PreSliceKey, HloInstruction*> pre_slice_cache;
     };
     // Use absl::node_hash_map for pointer stability.
     absl::node_hash_map<HloInstruction*, PerHloCache> per_hlo_cache;
@@ -475,6 +489,11 @@ class PartitionedHlo {
     // represents a unique way of grouping devices.
     absl::flat_hash_map<std::string, std::unique_ptr<ReshardCache>>
         groupd_caches;
+    // Cached in-group partition IDs emitted in a given SpmdBuilder for a given
+    // outer partition_id instruction.
+    absl::flat_hash_map<std::pair<const SpmdBuilder*, const HloInstruction*>,
+                        HloInstruction*>
+        in_group_partition_id_cache;
   };
   struct PartitioningState {
     PartitioningState();
@@ -835,6 +854,19 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
 
   SpmdBuilder* builder() { return &b_; }
 
+  // Partitions a wrap of `left_amount` + `right_amount` elements along `dim`
+  // (see HandleCustomCallSPMDInternal_Wrap) of an array of `pre_wrap_shape`
+  // laid out by `element_sharding`. `local_input` is the shard of that array
+  // (or of `pre_wrap_shape` padded along `dim` to `padded_input_size` when set)
+  // and the shard of the wrapped array (or of the wrapped array padded along
+  // `dim` to `padded_output_size` when set) is returned.
+  absl::StatusOr<HloInstruction*> EmitWrapOnLocalShard(
+      HloInstruction* local_input, const Shape& pre_wrap_shape,
+      const HloSharding& element_sharding, int64_t dim, int64_t left_amount,
+      int64_t right_amount,
+      std::optional<int64_t> padded_input_size = std::nullopt,
+      std::optional<int64_t> padded_output_size = std::nullopt);
+
   virtual absl::StatusOr<bool> DoPartition(HloComputation* computation,
                                            const HloSharding& root_sharding);
 
@@ -1000,18 +1032,37 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
   // Writes `piece_update_tensor` into `current_input` at `piece_dus_starts`.
   // `current_input` is the partitioned `hlo->shape()`, or, if `region_shape`
   // is given, a region of it with that (unpartitioned) shape, which the
-  // starts are then relative to.
+  // starts are then relative to. If `pending_unaries` is non-empty, each
+  // elementwise unary op in it (stored outermost first and applied innermost
+  // first) is applied to the update before writing it into `current_input`.
   absl::StatusOr<HloInstruction*> ProcessUpdatePiece(
       HloInstruction* hlo, const HloInstruction* input_tensor,
       const HloInstruction* piece_update_tensor,
       std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
-      const Shape* region_shape = nullptr);
+      const Shape* region_shape = nullptr,
+      absl::Span<const HloInstruction* const> pending_unaries = {});
+
+  // Builds `piece_update_tensor`, written at `piece_dus_starts` into a target
+  // of `target_shape` partitioned like `hlo`, on the shards that it is written
+  // to. This applies to an update that is narrow: along at least one
+  // partitioned dimension it lies within one shard of the target. Only what
+  // the update reads from other shards is then moved, with collective-permutes.
+  // Returns the update (with `pending_unaries` applied; stored outermost first
+  // and applied innermost first) padded to the shard shape of the target, or
+  // nullptr if the update is not narrow or is not computed from ops that this
+  // handles.
+  absl::StatusOr<HloInstruction*> TryLocalizeNarrowBoundaryUpdate(
+      const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
+      const std::vector<int64_t>& piece_dus_starts, const Shape& target_shape,
+      HloInstruction* zero_elem_op,
+      absl::Span<const HloInstruction* const> pending_unaries = {});
 
   absl::StatusOr<HloInstruction*> ProcessUpdatePieceExtractOperand(
       HloInstruction* hlo, const HloInstruction* input_tensor,
       const HloInstruction* piece_update_tensor,
       std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
-      HloInstruction* zeroElemOp);
+      HloInstruction* zeroElemOp,
+      absl::Span<const HloInstruction* const> pending_unaries = {});
 
   // For an update that is a chain of single-use elementwise ops over slices
   // (and scalar broadcasts), builds the chain at the shard shape of the
@@ -1067,6 +1118,18 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
                                   int64_t post_halo_shard_size,
                                   HloInstruction* pad_value = nullptr,
                                   bool first_shard_uses_pad_value = false);
+
+  // Overload for `local_input`, the shard of an array of `pre_wrap_shape` (or
+  // padded along `dim` to `padded_input_size` when set) laid out by
+  // `element_sharding`, which need not be a partitioned instruction.
+  absl::StatusOr<std::pair<HloInstruction*, HloInstruction*>>
+  ConstructHaloExchangeSuperShard(
+      HloInstruction* local_input, const Shape& pre_wrap_shape,
+      HloSharding element_sharding, int64_t dim, int64_t left_amount,
+      int64_t right_amount, bool handle_last_shard, int64_t max_start_index,
+      int64_t post_halo_shard_size, HloInstruction* pad_value = nullptr,
+      bool first_shard_uses_pad_value = false,
+      std::optional<int64_t> padded_input_size = std::nullopt);
 };
 
 }  // namespace spmd

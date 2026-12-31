@@ -18,11 +18,11 @@ limitations under the License.
 
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -39,14 +39,12 @@ class HoistFusionBoundaryBitcasts : public HloModulePass {
   explicit HoistFusionBoundaryBitcasts(
       const se::DeviceDescription& device_info,
       HloCostAnalysis::ShapeSizeFunction shape_size,
-      mlir::MLIRContext* mlir_context,
-      tsl::thread::ThreadPool* thread_pool = nullptr,
-      MlirContextPool* mlir_context_pool = nullptr)
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool,
+      tsl::thread::ThreadPool* thread_pool = nullptr)
       : device_info_(device_info),
         shape_size_(std::move(shape_size)),
-        mlir_context_(mlir_context),
-        thread_pool_(thread_pool),
-        mlir_context_pool_(mlir_context_pool) {}
+        symbolic_expr_context_pool_(symbolic_expr_context_pool),
+        thread_pool_(thread_pool) {}
 
   absl::string_view name() const override {
     return "hoist-fusion-boundary-bitcasts";
@@ -60,9 +58,8 @@ class HoistFusionBoundaryBitcasts : public HloModulePass {
  private:
   se::DeviceDescription device_info_;
   HloCostAnalysis::ShapeSizeFunction shape_size_;
-  mlir::MLIRContext* mlir_context_;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
   tsl::thread::ThreadPool* thread_pool_;
-  MlirContextPool* mlir_context_pool_;
 };
 
 }  // namespace xla::gpu

@@ -50,9 +50,11 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/tiled/transforms/lowering_utils.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -86,7 +88,7 @@ std::vector<xla::IndexingMap::Variable> GetVars(ValueRange values) {
   return vars;
 }
 
-xla::SymbolicMap GetBoundsCheckSymbolicMap(mlir::MLIRContext* ctx,
+xla::SymbolicMap GetBoundsCheckSymbolicMap(xla::SymbolicExprContext* ctx,
                                            llvm::ArrayRef<int64_t> memref_shape,
                                            llvm::ArrayRef<int64_t> tile_shape) {
   int64_t rank = memref_shape.size();
@@ -105,8 +107,9 @@ Value GetIsInBoundsCondition(mlir::OpBuilder& builder, mlir::Location loc,
                              llvm::ArrayRef<int64_t> tile_shape) {
   auto memref_shape = mlir::cast<mlir::MemRefType>(memref.getType()).getShape();
 
-  xla::SymbolicMap symbolic_map =
-      GetBoundsCheckSymbolicMap(builder.getContext(), memref_shape, tile_shape);
+  xla::SymbolicMap symbolic_map = GetBoundsCheckSymbolicMap(
+      xla::GetSymbolicExprContext(builder.getContext()), memref_shape,
+      tile_shape);
 
   xla::IndexingMap indexing_map(symbolic_map,
                                 /*dimensions=*/GetVars(offsets),
@@ -168,7 +171,8 @@ EmitElementsResult EmitElements(mlir::OpBuilder& builder, mlir::Location loc,
                                 llvm::ArrayRef<int64_t> memref_shape,
                                 ValueRange iter_args, BodyFn&& body_fn) {
   int64_t rank = shape.size();
-  mlir::MLIRContext* ctx = builder.getContext();
+  xla::SymbolicExprContext* ctx =
+      xla::GetSymbolicExprContext(builder.getContext());
 
   // Compute lbs and ubs via apply_indexing.
   // lb_d = max(0, ceil_div(-offset_d, stride_d))
@@ -362,6 +366,10 @@ struct ConvertInsertTile
   mlir::LogicalResult matchAndRewrite(
       xtile::InsertTileOp op, OpAdaptor adaptor,
       mlir::ConversionPatternRewriter& rewriter) const override {
+    if (!op.getUpperBounds().empty()) {
+      return rewriter.notifyMatchFailure(
+          op, "dynamic upper_bounds not supported in CPU vectorization");
+    }
     mlir::Location loc = op.getLoc();
     Value source_vector = adaptor.getSource();
     mlir::VectorType source_vector_type =

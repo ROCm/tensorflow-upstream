@@ -18,13 +18,13 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 
+#include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
 #include "absl/status/status_macros.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
@@ -48,15 +49,14 @@ namespace gpu {
 CombinedGpuPerformanceModel::CombinedGpuPerformanceModel(
     const se::DeviceDescription& device_info,
     HloFusionAnalysisCache& fusion_analysis_cache,
-    mlir::MLIRContext& mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size,
     bool enable_same_shape_multi_output_fusion,
-    MlirContextPool* mlir_context_pool)
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
     : device_info_(device_info),
       fusion_analysis_cache_(fusion_analysis_cache),
       indexing_model_(&device_info, &fusion_analysis_cache, shape_size,
-                      &mlir_context, enable_same_shape_multi_output_fusion,
-                      mlir_context_pool),
+                      enable_same_shape_multi_output_fusion,
+                      symbolic_expr_context_pool),
       model_(device_info, fusion_analysis_cache, cache_) {}
 
 absl::StatusOr<EstimateRunTimeData>
@@ -172,13 +172,16 @@ absl::Duration CombinedGpuPerformanceModel::EstimateRunTimeForFusionUncached(
   CoalescingAnalysis coalescing_analysis = CoalescingAnalysis::Create(
       producer, consumer, fusion_operands, fusion_analysis);
 
+  const float producer_utilization_by_consumer =
+      GetOperandUtilization(cost_analysis, consumer, producer);
   absl::Duration read_time;
   int64_t bytes_read = 0;
   for (const auto* operand : fusion_operands) {
     int64_t operand_size = cost_analysis->GetShapeSize(operand->shape());
 
     int64_t n_bytes_total = GetSharedOperandBytesAccessed(
-        cost_analysis, producer, consumer, operand);
+        cost_analysis, producer, consumer, operand,
+        producer_utilization_by_consumer, operand_size);
     int64_t n_bytes_net = std::min(operand_size, n_bytes_total);
     bytes_read += n_bytes_total;
 

@@ -165,19 +165,6 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
   using OpRewritePattern::OpRewritePattern;
 
  private:
-  Type RemoveDimension(Type type, int32_t axis) const {
-    auto ranked_type = cast<RankedTensorType>(type);
-    auto shape = ranked_type.getShape();
-    SmallVector<int64_t> new_shape;
-    new_shape.reserve(shape.size() - 1);
-    for (int i = 0; i < shape.size(); ++i) {
-      if (i != axis) {
-        new_shape.push_back(shape[i]);
-      }
-    }
-    return RankedTensorType::get(new_shape, ranked_type.getElementType());
-  }
-
   // Checks if a single init_value is a neutral constant for the reducer op.
   bool IsInitValueNeutral(mlir::Operation& reducer_op, Value init_val) const {
     auto const_op = init_val.getDefiningOp<stablehlo::ConstantOp>();
@@ -426,24 +413,73 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
   mlir::LogicalResult matchAndRewrite(
       stablehlo::ReduceOp op, mlir::PatternRewriter& rewriter) const override {
     auto dimensions = op.getDimensions();
-    if (dimensions.empty()) {
-      absl::string_view error_text =
-          "Reduction must have at least one dimension.";
-      op.emitError(error_text);
-      return rewriter.notifyMatchFailure(op->getLoc(), error_text);
-    }
 
-    // Sort axes descending so peeling higher dimensions doesn't shift the
-    // index positions of remaining lower dimensions.
     SmallVector<int64_t> sorted_dims(dimensions.begin(), dimensions.end());
-    std::sort(sorted_dims.begin(), sorted_dims.end(), std::greater<int64_t>());
+    llvm::sort(sorted_dims);
 
-    SmallVector<Value> current_vals(op.getInputs().begin(),
-                                    op.getInputs().end());
+    SmallVector<Value> reduce_inputs(op.getInputs().begin(),
+                                     op.getInputs().end());
+    int32_t reduce_axis = sorted_dims[0];
+
+    if (sorted_dims.size() > 1) {
+      auto input_shape =
+          cast<RankedTensorType>(reduce_inputs[0].getType()).getShape();
+      int64_t rank = input_shape.size();
+      bool is_contiguous =
+          (sorted_dims.back() - sorted_dims.front() + 1 == sorted_dims.size());
+
+      SmallVector<int64_t> collapsed_shape;
+      if (is_contiguous) {
+        int64_t first = sorted_dims.front();
+        int64_t last = sorted_dims.back();
+        collapsed_shape.reserve(rank - sorted_dims.size() + 1);
+        for (int64_t i = 0; i < first; ++i) {
+          collapsed_shape.push_back(input_shape[i]);
+        }
+        int64_t reduced_size = 1;
+        for (int64_t d : sorted_dims) {
+          reduced_size *= input_shape[d];
+        }
+        collapsed_shape.push_back(reduced_size);
+        for (int64_t i = last + 1; i < rank; ++i) {
+          collapsed_shape.push_back(input_shape[i]);
+        }
+        reduce_axis = first;
+        for (Value& val : reduce_inputs) {
+          val = ttir::ReshapeOp::create(rewriter, op.getLoc(), collapsed_shape,
+                                        val);
+        }
+      } else {
+        SmallVector<bool> is_reduced(rank, false);
+        for (int64_t d : sorted_dims) {
+          is_reduced[d] = true;
+        }
+        SmallVector<int32_t> permutation;
+        permutation.reserve(rank);
+        collapsed_shape.reserve(rank - sorted_dims.size() + 1);
+        for (int64_t i = 0; i < rank; ++i) {
+          if (!is_reduced[i]) {
+            permutation.push_back(i);
+            collapsed_shape.push_back(input_shape[i]);
+          }
+        }
+        reduce_axis = collapsed_shape.size();
+        int64_t reduced_size = 1;
+        for (int64_t d : sorted_dims) {
+          permutation.push_back(d);
+          reduced_size *= input_shape[d];
+        }
+        collapsed_shape.push_back(reduced_size);
+        for (Value& val : reduce_inputs) {
+          val = ttir::TransOp::create(rewriter, op.getLoc(), val, permutation);
+          val = ttir::ReshapeOp::create(rewriter, op.getLoc(), collapsed_shape,
+                                        val);
+        }
+      }
+    }
 
     // In case shlo returns a 0 rank tensor triton needs to return a scalar as
     // triton doesn't support 0 rank tensors.
-    // We only apply this to the VERY LAST reduction in the chain.
     SmallVector<Type> final_result_types;
     final_result_types.reserve(op.getNumResults());
     for (auto result : op.getResults()) {
@@ -455,37 +491,17 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
       }
     }
 
-    ttir::ReduceOp triton_reduce_op;
     mlir::Block& old_block = op.getBody().front();
+    // TODO(b/525357362): Study lowering argmax and argmin to separate
+    // single-input tt.reduce ops, as Triton's own argmax does (see
+    // `_argminmax_index` in python/triton/language/standard.py).
+    auto triton_reduce_op = ttir::ReduceOp::create(
+        rewriter, op.getLoc(), final_result_types, reduce_inputs, reduce_axis,
+        ttir::InThreadReductionAttr{});
 
-    // Peel off reduction dimensions one at a time from highest axis to lowest,
-    // creating a sequential chain of 1D tt.reduce instructions.
-    for (auto [k, axis] : llvm::enumerate(sorted_dims)) {
-      bool is_last = (k == sorted_dims.size() - 1);
-      SmallVector<Type> step_result_types;
-      if (is_last) {
-        step_result_types = final_result_types;
-      } else {
-        step_result_types.reserve(current_vals.size());
-        for (auto val : current_vals) {
-          step_result_types.push_back(RemoveDimension(val.getType(), axis));
-        }
-      }
-
-      // TODO(b/525357362): Study lowering argmax and argmin to separate
-      // single-input tt.reduce ops, as Triton's own argmax does (see
-      // `_argminmax_index` in python/triton/language/standard.py).
-      triton_reduce_op = ttir::ReduceOp::create(
-          rewriter, op.getLoc(), step_result_types, current_vals, axis,
-          ttir::InThreadReductionAttr{});
-
-      BuildTritonReduceBlock(op, old_block, triton_reduce_op.getCombineOp(),
-                             rewriter);
-
-      current_vals.assign(triton_reduce_op.getResults().begin(),
-                          triton_reduce_op.getResults().end());
-      rewriter.setInsertionPointAfter(triton_reduce_op);
-    }
+    BuildTritonReduceBlock(op, old_block, triton_reduce_op.getCombineOp(),
+                           rewriter);
+    rewriter.setInsertionPointAfter(triton_reduce_op);
 
     llvm::SmallVector<Value> new_results;
     if (AllInitValuesAreNeutral(op, old_block)) {
@@ -1171,6 +1187,163 @@ class LowerReverse : public mlir::OpRewritePattern<stablehlo::ReverseOp> {
   }
 };
 
+// Slices `value` along `dim` to `[start, start + slice_len)` with stride 1
+// using repeated `tt.split` along the last dimension. Requires `shape[dim]` and
+// `slice_len` to be powers of 2 with `1 <= slice_len < shape[dim]` and
+// `start % slice_len == 0`.
+Value EmitSliceAlongDim(mlir::ImplicitLocOpBuilder& builder, Value value,
+                        int64_t dim, int64_t start, int64_t slice_len) {
+  auto tensor_type = mlir::cast<RankedTensorType>(value.getType());
+  Type elem_type = tensor_type.getElementType();
+  ArrayRef<int64_t> orig_shape = tensor_type.getShape();
+  const int64_t rank = orig_shape.size();
+
+  SmallVector<int32_t> to_last;
+  SmallVector<int32_t> from_last;
+  if (dim != rank - 1) {
+    to_last.reserve(rank);
+    from_last.resize(rank);
+    for (int64_t i = 0; i < rank; ++i) {
+      if (i != dim) {
+        to_last.push_back(static_cast<int32_t>(i));
+      }
+    }
+    to_last.push_back(static_cast<int32_t>(dim));
+    for (int64_t i = 0; i < rank; ++i) {
+      from_last[to_last[i]] = static_cast<int32_t>(i);
+    }
+    value = ttir::TransOp::create(builder, value, to_last);
+  }
+
+  // `tt.split` produces ranked tensors with rank >= 1, so prepend a unit dim
+  // when slicing a 1D tensor.
+  if (rank == 1) {
+    value = ttir::ExpandDimsOp::create(builder, value, /*axis=*/0);
+  }
+
+  auto cur_type = mlir::cast<RankedTensorType>(value.getType());
+  SmallVector<int64_t> prefix(cur_type.getShape().drop_back(1));
+  int64_t cur_size = cur_type.getShape().back();
+  int64_t cur_start = start;
+
+  while (cur_size > slice_len) {
+    const int64_t half = cur_size / 2;
+    if (half == 1) {
+      auto split = ttir::SplitOp::create(builder, value);
+      value = cur_start == 0 ? split.getOutLHS() : split.getOutRHS();
+      cur_start = 0;
+    } else if (slice_len == 1) {
+      // Split into even/odd indices without transposing; select by lowest bit.
+      SmallVector<int64_t> reshape_shape(prefix);
+      reshape_shape.push_back(half);
+      reshape_shape.push_back(2);
+      value = ttir::ReshapeOp::create(
+          builder, RankedTensorType::get(reshape_shape, elem_type), value);
+      auto split = ttir::SplitOp::create(builder, value);
+      value = (cur_start & 1) ? split.getOutRHS() : split.getOutLHS();
+      cur_start >>= 1;
+    } else {
+      // Split into contiguous `[0, half)` and `[half, cur_size)` halves.
+      SmallVector<int64_t> reshape_shape(prefix);
+      reshape_shape.push_back(2);
+      reshape_shape.push_back(half);
+      value = ttir::ReshapeOp::create(
+          builder, RankedTensorType::get(reshape_shape, elem_type), value);
+      SmallVector<int32_t> swap_last;
+      swap_last.reserve(reshape_shape.size());
+      for (int32_t i = 0; i < static_cast<int32_t>(reshape_shape.size()); ++i) {
+        swap_last.push_back(i);
+      }
+      std::swap(swap_last[reshape_shape.size() - 2],
+                swap_last[reshape_shape.size() - 1]);
+      value = ttir::TransOp::create(builder, value, swap_last);
+      auto split = ttir::SplitOp::create(builder, value);
+      if (cur_start >= half) {
+        value = split.getOutRHS();
+        cur_start -= half;
+      } else {
+        value = split.getOutLHS();
+      }
+    }
+    cur_size = half;
+  }
+
+  if (slice_len == 1) {
+    SmallVector<int64_t> out_shape(orig_shape.begin(), orig_shape.end());
+    out_shape[dim] = 1;
+    auto out_type = RankedTensorType::get(out_shape, elem_type);
+    if (value.getType() != out_type) {
+      value = ttir::ReshapeOp::create(builder, out_type, value);
+    }
+    return value;
+  }
+
+  SmallVector<int64_t> sliced_last_shape;
+  sliced_last_shape.reserve(rank);
+  for (int64_t i = 0; i < rank; ++i) {
+    if (i != dim) {
+      sliced_last_shape.push_back(orig_shape[i]);
+    }
+  }
+  sliced_last_shape.push_back(slice_len);
+  auto sliced_last_type = RankedTensorType::get(sliced_last_shape, elem_type);
+  if (value.getType() != sliced_last_type) {
+    value = ttir::ReshapeOp::create(builder, sliced_last_type, value);
+  }
+
+  if (!from_last.empty()) {
+    value = ttir::TransOp::create(builder, value, from_last);
+  }
+  return value;
+}
+
+class LowerSlice : public mlir::OpRewritePattern<stablehlo::SliceOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+ private:
+  mlir::LogicalResult matchAndRewrite(
+      stablehlo::SliceOp op, mlir::PatternRewriter& rewriter) const override {
+    Value value = op.getOperand();
+    ArrayRef<int64_t> shape = op.getOperand().getType().getShape();
+    ArrayRef<int64_t> starts = op.getStartIndices();
+    ArrayRef<int64_t> limits = op.getLimitIndices();
+    ArrayRef<int64_t> strides = op.getStrides();
+
+    SmallVector<int64_t> dims_to_slice;
+    for (int64_t d = 0; d < static_cast<int64_t>(shape.size()); ++d) {
+      if (strides[d] != 1) {
+        return rewriter.notifyMatchFailure(op,
+                                           "strided slice is not supported");
+      }
+      int64_t len = limits[d] - starts[d];
+      if (starts[d] == 0 && len == shape[d]) {
+        continue;
+      }
+      if (!llvm::isPowerOf2_64(shape[d]) || !llvm::isPowerOf2_64(len) ||
+          starts[d] % len != 0) {
+        return rewriter.notifyMatchFailure(
+            op,
+            "slice requires power-of-2 dimension and aligned power-of-2 size");
+      }
+      dims_to_slice.push_back(d);
+    }
+
+    if (dims_to_slice.empty()) {
+      rewriter.replaceOp(op, value);
+      return mlir::success();
+    }
+
+    mlir::ImplicitLocOpBuilder builder(op.getLoc(), rewriter);
+    for (int64_t d : dims_to_slice) {
+      value = EmitSliceAlongDim(builder, value, d, starts[d],
+                                limits[d] - starts[d]);
+    }
+    rewriter.replaceOp(op, value);
+    return mlir::success();
+  }
+};
+
 class LowerAllGather : public mlir::OpRewritePattern<stablehlo::AllGatherOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
@@ -1232,9 +1405,9 @@ class StableHLOLowerToTritonPass
     {
       mlir::RewritePatternSet patterns(mlir_context);
       patterns.add<LowerTranspose, LowerIotaToMakeRange, LowerBroadcastInDim,
-                   LowerReduce, LowerReshape, LowerReverse, LowerAllGather,
-                   LowerAllToAll, LowerAllReduce, LowerReduceScatter>(
-          mlir_context);
+                   LowerReduce, LowerReshape, LowerReverse, LowerSlice,
+                   LowerAllGather, LowerAllToAll, LowerAllReduce,
+                   LowerReduceScatter>(mlir_context);
       patterns.add<CanonicalizeDotGeneral>(mlir_context);
       patterns.add<LowerDotGeneral>(mlir_context, warp_specialization_allowed_);
       if (mlir::failed(mlir::applyPatternsGreedily(getOperation(),

@@ -86,3 +86,103 @@ module {
     xtile.return
   }
 }
+
+// -----
+
+module {
+  // CHECK-LABEL: xtile.entry_func @gather_e8m0(
+  // CHECK-SAME: %[[SRC:[^:]+]]: memref<16x8xi8, #xtile.layout<[1, 0]>>,
+  // CHECK-SAME: %[[IDX:[^:]+]]: memref<4xi32>,
+  // CHECK-SAME: %[[DST:[^:]+]]: memref<4x1x4xi8, #xtile.layout<[2, 1, 0]>>,
+  xtile.entry_func @gather_e8m0(
+      %src: memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>>,
+      %idx: memref<4xi32>,
+      %dst: memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>,
+      %tile_id: index) {
+    %c0 = arith.constant 0 : index
+    // CHECK: %[[TIDX:.*]] = xtile.extract %[[IDX]]
+    // CHECK: %[[G:.*]] = xtile.gather %[[SRC]][%[[TIDX]], %{{.*}} : tensor<4xi32>, index]
+    // CHECK-SAME: <strides = [1, 1], batch_bounds = [4], index_batch_dims = [0]>
+    // CHECK-SAME: : memref<16x8xi8, #xtile.layout<[1, 0]>> -> tensor<4x1x4xi8>
+    // CHECK: xtile.insert %[[G]] into %[[DST]]
+    %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+    %g = xtile.gather %src[%tidx, %c0 : tensor<4xi32>, index] <
+      strides = [1, 1],
+      batch_bounds = [4],
+      index_batch_dims = [0]
+    > : memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>> -> tensor<4x1x4xf8E8M0FNU>
+    xtile.insert %g into %dst[%c0, %c0, %c0] [4, 1, 4] [1, 1, 1]
+      : tensor<4x1x4xf8E8M0FNU>
+      -> memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>
+    xtile.return
+  }
+}
+
+// -----
+
+module {
+  // CHECK-LABEL: xtile.entry_func @scatter_e8m0(
+  // CHECK-SAME: %[[VAL:[^:]+]]: memref<4x1x4xi8, #xtile.layout<[2, 1, 0]>>,
+  // CHECK-SAME: %[[IDX:[^:]+]]: memref<4xi32>,
+  // CHECK-SAME: %[[DST:[^:]+]]: memref<16x8xi8, #xtile.layout<[1, 0]>>,
+  xtile.entry_func @scatter_e8m0(
+      %val: memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>,
+      %idx: memref<4xi32>,
+      %dst: memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>>,
+      %tile_id: index) {
+    %c0 = arith.constant 0 : index
+    // CHECK: %[[TVAL:.*]] = xtile.extract %[[VAL]]
+    // CHECK: %[[TIDX:.*]] = xtile.extract %[[IDX]]
+    // CHECK: xtile.scatter %[[TVAL]] into
+    // CHECK-SAME: %[[DST]][%[[TIDX]], %{{.*}} : tensor<4xi32>, index]
+    // CHECK-SAME: <unique = true> : tensor<4x1x4xi8>
+    // CHECK-SAME: -> memref<16x8xi8, #xtile.layout<[1, 0]>>
+    %tval = xtile.extract %val[%c0, %c0, %c0] [4, 1, 4] [1, 1, 1]
+      : memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>
+      -> tensor<4x1x4xf8E8M0FNU>
+    %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+    xtile.scatter %tval into %dst[%tidx, %c0 : tensor<4xi32>, index]
+      <unique = true> : tensor<4x1x4xf8E8M0FNU>
+      -> memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>>
+    xtile.return
+  }
+}
+
+// -----
+
+module {
+  xtile.entry_func @scatter_variadic_e8m0(
+      %v0: memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>,
+      %v1: memref<4x1x4xf32, #xtile.layout<[2, 1, 0]>>,
+      %idx: memref<4xi32>,
+      %d0: memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>>,
+      %d1: memref<16x8xf32, #xtile.layout<[1, 0]>>,
+      %tile_id: index) {
+    %c0 = arith.constant 0 : index
+    %tv0 = xtile.extract %v0[%c0, %c0, %c0] [4, 1, 4] [1, 1, 1]
+      : memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>
+      -> tensor<4x1x4xf8E8M0FNU>
+    %tv1 = xtile.extract %v1[%c0, %c0, %c0] [4, 1, 4] [1, 1, 1]
+      : memref<4x1x4xf32, #xtile.layout<[2, 1, 0]>> -> tensor<4x1x4xf32>
+    %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+    xtile.scatter %tv0, %tv1 into %d0, %d1[%tidx, %c0 : tensor<4xi32>, index]
+      <unique = true> : tensor<4x1x4xf8E8M0FNU>, tensor<4x1x4xf32>
+      -> memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>>,
+         memref<16x8xf32, #xtile.layout<[1, 0]>>
+    xtile.return
+  }
+}
+// CHECK-LABEL: xtile.entry_func @scatter_variadic_e8m0(
+// CHECK-SAME: %[[V0:[^:]+]]: memref<4x1x4xi8, #xtile.layout<[2, 1, 0]>>,
+// CHECK-SAME: %[[V1:[^:]+]]: memref<4x1x4xf32, #xtile.layout<[2, 1, 0]>>,
+// CHECK-SAME: %[[IDX:[^:]+]]: memref<4xi32>,
+// CHECK-SAME: %[[D0:[^:]+]]: memref<16x8xi8, #xtile.layout<[1, 0]>>,
+// CHECK-SAME: %[[D1:[^:]+]]: memref<16x8xf32, #xtile.layout<[1, 0]>>,
+// CHECK: %[[TV0:.*]] = xtile.extract %[[V0]]
+// CHECK: %[[TV1:.*]] = xtile.extract %[[V1]]
+// CHECK: %[[TIDX:.*]] = xtile.extract %[[IDX]]
+// CHECK: xtile.scatter %[[TV0]], %[[TV1]] into %[[D0]], %[[D1]]
+// CHECK-SAME: [%[[TIDX]], %{{.*}} : tensor<4xi32>, index]
+// CHECK-SAME: <unique = true> : tensor<4x1x4xi8>, tensor<4x1x4xf32>
+// CHECK-SAME: -> memref<16x8xi8, #xtile.layout<[1, 0]>>,
+// CHECK-SAME: memref<16x8xf32, #xtile.layout<[1, 0]>>

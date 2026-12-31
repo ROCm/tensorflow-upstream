@@ -29,8 +29,10 @@ limitations under the License.
 #include "tensorflow/compiler/jit/device_executable_persistor.h"
 #include "tensorflow/compiler/jit/flags.h"
 #include "tensorflow/compiler/jit/pjrt_device_compiler_client.h"
+#include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "tensorflow/compiler/jit/xla_compile_util.h"
 #include "tensorflow/compiler/jit/xla_device_compiler_client.h"
+#include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "xla/client/client_library.h"
 #include "xla/client/local_client.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -375,11 +377,12 @@ XlaPlatformInfo XlaPlatformInfoFromDevice(DeviceBase* device_base) {
   if (device_type == DEVICE_CPU) {
     platform_id = se::host::kHostPlatformId;
   } else if (device_type == DEVICE_GPU) {
-    auto device = static_cast<Device*>(device_base);
-    platform_id = device->tensorflow_accelerator_device_info()
-                      ->stream->parent()
-                      ->GetPlatform()
-                      ->id();
+    const DeviceBase::AcceleratorDeviceInfo* dev_info =
+        device_base->tensorflow_accelerator_device_info();
+    platform_id = dev_info->stream->parent()->GetPlatform()->id();
+    if (dev_info->gpu_id >= 0) {
+      RegisterComputeStream(dev_info->stream);
+    }
   } else if (XlaDevice::GetMetadataFromDevice(device_base, &xla_device_metadata)
                  .ok()) {
     // If we are on an XlaDevice, use the underlying XLA platform's allocator

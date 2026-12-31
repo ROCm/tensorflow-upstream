@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -35,18 +36,23 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend/graph_interface.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend/graph_properties.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend_utils.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend_version.h"
 #include "third_party/gpus/cudnn/cudnn_version.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/compiled_cudnn_graph_cache.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_gemm_dimensions.h"
 #include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
+#include "xla/backends/gpu/hlo/utils/ragged_dot_utils.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
@@ -62,9 +68,6 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cudnn_support_utils.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
@@ -485,31 +488,31 @@ class ConvDimensionAdapter {
     ConvolutionKind convolution_kind =
         DynCast<HloConvolutionInstruction>(maybe_conv)->convolution_kind();
     if (convolution_kind == CONVOLUTION_KIND_UNSET) {
-      LOG(ERROR) << "Conv kind is not set.";
-      return std::nullopt;
+      return absl::UnimplementedError(absl::StrCat(
+          "Conv kind is not set for instruction: ", maybe_conv->ToString()));
     }
 
     ConvolutionDimensionNumbers dnums_for_layout =
         RestoreDimNumber(DynCast<HloConvolutionInstruction>(maybe_conv));
-
-    // make sure input/kernel/output has the same layout
-    TF_RET_CHECK(dnums_for_layout.input_batch_dimension() ==
-                     dnums_for_layout.kernel_output_feature_dimension() &&
-                 dnums_for_layout.kernel_output_feature_dimension() ==
-                     dnums_for_layout.output_batch_dimension());
-    TF_RET_CHECK(dnums_for_layout.input_feature_dimension() ==
-                     dnums_for_layout.kernel_input_feature_dimension() &&
-                 dnums_for_layout.kernel_input_feature_dimension() ==
-                     dnums_for_layout.output_feature_dimension());
-    for (auto i = 0; i < dnums_for_layout.input_spatial_dimensions_size();
-         ++i) {
-      TF_RET_CHECK(dnums_for_layout.input_spatial_dimensions(i) ==
-                       dnums_for_layout.kernel_spatial_dimensions(i) &&
-                   dnums_for_layout.kernel_spatial_dimensions(i) ==
-                       dnums_for_layout.output_spatial_dimensions(i));
+    ConvDimensionAdapter adapter{*maybe_conv, convolution_kind,
+                                 dnums_for_layout};
+    // A fusion parameter becomes one cuDNN tensor, so it must not be used with
+    // two different sets of dimension numbers.
+    for (int i : {0, 1}) {
+      if (adapter.OperandDimNumbers(i) == adapter.OutputDimNumbers()) {
+        continue;
+      }
+      const HloInstruction* operand = adapter.UnwrappedOperand(i);
+      if (operand->opcode() != HloOpcode::kParameter ||
+          operand->user_count() != 1 ||
+          // user_count() counts an instruction used for both operands once.
+          adapter.UnwrappedOperand(0) == adapter.UnwrappedOperand(1)) {
+        return absl::UnimplementedError(
+            "Convolution operand must be an unshared parameter when its "
+            "dimension numbers differ from the output's.");
+      }
     }
-    return ConvDimensionAdapter{*maybe_conv, convolution_kind,
-                                dnums_for_layout};
+    return adapter;
   }
 
   int64_t HloDimToCudnnDim(int64_t hlo_dim) const {
@@ -600,42 +603,82 @@ class ConvDimensionAdapter {
 
       return std::nullopt;
     }
+
+    const DimNumbers dnums = DimNumbersOf(hlo);
+
     // Placeholder FP32 data type here, it is not used.
     auto desc = se::dnn::TensorDescriptor::For(
         se::dnn::DataType::kFloat, hlo.shape().dimensions(),
         hlo.shape().layout().minor_to_major());
-    // Logical layout and physical layout should be the same after layout
-    // assignment.
     std::vector<int64_t> logical_dims = desc.dimensions();
     std::vector<int64_t> logical_strides = desc.GetLogicalStrides();
-    // We shouldn't need to know if this hlo is LHS, RHS or Output,
-    // they should have same layout after layout assignment. Use input dums
-    // here.
     CudnnTensorLayout result;
-    result.sizes.push_back(logical_dims[dums_.input_batch_dimension()]);
-    result.sizes.push_back(logical_dims[dums_.input_feature_dimension()]);
-    result.strides.push_back(logical_strides[dums_.input_batch_dimension()]);
-    result.strides.push_back(logical_strides[dums_.input_feature_dimension()]);
+    result.sizes.push_back(logical_dims[dnums.batch]);
+    result.sizes.push_back(logical_dims[dnums.feature]);
+    result.strides.push_back(logical_strides[dnums.batch]);
+    result.strides.push_back(logical_strides[dnums.feature]);
     // cuDNN frontend expects tensor rank to be at least 4 (2 spatial dims).
     // Prepend dummy spatial dimensions (e.g. H=1 for 1D convs) so 1D convs
     // are represented as (N, C, 1, W).
-    while (result.sizes.size() + dums_.input_spatial_dimensions_size() < 4) {
+    while (result.sizes.size() + dnums.spatial.size() < 4) {
       result.sizes.push_back(1);
       int64_t dummy_stride = 1;
-      if (dums_.input_spatial_dimensions_size() > 0) {
-        dummy_stride = logical_strides[dums_.input_spatial_dimensions(0)];
+      if (!dnums.spatial.empty()) {
+        dummy_stride = logical_strides[dnums.spatial[0]];
       }
       result.strides.push_back(dummy_stride);
     }
-    for (auto i = 0; i < dums_.input_spatial_dimensions_size(); ++i) {
-      result.sizes.push_back(logical_dims[dums_.input_spatial_dimensions(i)]);
-      result.strides.push_back(
-          logical_strides[dums_.input_spatial_dimensions(i)]);
+    for (int64_t spatial_dim : dnums.spatial) {
+      result.sizes.push_back(logical_dims[spatial_dim]);
+      result.strides.push_back(logical_strides[spatial_dim]);
     }
     return result;
   }
 
  private:
+  // For the kernel, batch is the output feature and feature the input feature.
+  struct DimNumbers {
+    int64_t batch;
+    int64_t feature;
+    absl::Span<const int64_t> spatial;
+    bool operator==(const DimNumbers&) const = default;
+  };
+
+  DimNumbers OperandDimNumbers(int i) const {
+    if (i == 0) {
+      return {dums_.input_batch_dimension(), dums_.input_feature_dimension(),
+              dums_.input_spatial_dimensions()};
+    }
+    return {dums_.kernel_output_feature_dimension(),
+            dums_.kernel_input_feature_dimension(),
+            dums_.kernel_spatial_dimensions()};
+  }
+
+  DimNumbers OutputDimNumbers() const {
+    return {dums_.output_batch_dimension(), dums_.output_feature_dimension(),
+            dums_.output_spatial_dimensions()};
+  }
+
+  const HloInstruction* UnwrappedOperand(int i) const {
+    const HloInstruction* operand = conv_.operand(i);
+    if (operand->opcode() == HloOpcode::kConvert &&
+        operand->user_count() == 1) {
+      return operand->operand(0);
+    }
+    return operand;
+  }
+
+  // The input and the kernel have their own dimension numbers; every other
+  // tensor has the shape of the convolution output.
+  DimNumbers DimNumbersOf(const HloInstruction& hlo) const {
+    for (int i : {0, 1}) {
+      if (&hlo == UnwrappedOperand(i)) {
+        return OperandDimNumbers(i);
+      }
+    }
+    return OutputDimNumbers();
+  }
+
   ConvolutionDimensionNumbers dums_;
 };
 
@@ -911,6 +954,65 @@ HandleMaximumToCudnnGraph(
                              .set_compute_data_type(compute_dtype));
 }
 
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+LowerBitcastDecomposition(const ShapeUtil::BitcastDecompositionReshape&,
+                          const HloInstruction& hlo,
+                          std::shared_ptr<graph::Tensor_attributes> operand,
+                          graph::Graph& graph) {
+  return absl::InternalError(
+      absl::StrCat("Unexpected reshape bitcast: ", hlo.ToShortString()));
+}
+
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+LowerBitcastDecomposition(const ShapeUtil::BitcastDecompositionTranspose& t,
+                          const HloInstruction& hlo,
+                          std::shared_ptr<graph::Tensor_attributes> operand,
+                          graph::Graph& graph) {
+  return graph.transpose(
+      std::move(operand),
+      graph::Transpose_attributes().set_permutation(t.transpose_dims));
+}
+
+absl::StatusOr<std::shared_ptr<graph::Tensor_attributes>>
+LowerBitcastDecomposition(const ShapeUtil::BitcastDecompositionTrt& trt,
+                          const HloInstruction& hlo,
+                          std::shared_ptr<graph::Tensor_attributes> operand,
+                          graph::Graph& graph) {
+  const std::optional<fe::DataType_t> data_type =
+      ToCudnnDataType(hlo.shape().element_type());
+  if (!data_type.has_value()) {
+    return absl::UnimplementedError(
+        absl::StrCat("Unimplemented data type: ",
+                     PrimitiveType_Name(hlo.shape().element_type()),
+                     " in instruction: ", hlo.ToString()));
+  }
+  std::shared_ptr<graph::Tensor_attributes> current = std::move(operand);
+  if (!trt.IsTranspose1Identity()) {
+    current = graph.transpose(
+        std::move(current),
+        graph::Transpose_attributes().set_permutation(trt.transpose1_dims));
+    const CudnnTensorLayout dims = DimensionsAndStrides(trt.transpose1_shape);
+    current->set_dim(dims.sizes)
+        .set_stride(dims.strides)
+        .set_data_type(*data_type)
+        .set_name(absl::StrCat(hlo.name(), "_in_phys"));
+  }
+  current = graph.reshape(
+      std::move(current),
+      graph::Reshape_attributes().set_reshape_mode(fe::ReshapeMode_t::LOGICAL));
+  const CudnnTensorLayout reshape_dims =
+      DimensionsAndStrides(trt.reshape_shape);
+  current->set_dim(reshape_dims.sizes).set_stride(reshape_dims.strides);
+  if (!trt.IsTranspose2Identity()) {
+    current->set_data_type(*data_type)
+        .set_name(absl::StrCat(hlo.name(), "_out_phys"));
+    current = graph.transpose(
+        std::move(current),
+        graph::Transpose_attributes().set_permutation(trt.transpose2_dims));
+  }
+  return current;
+}
+
 // Traverses fusion computations and creates cuDNN graphs out of them.
 absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
     const HloFusionInstruction& fusion) {
@@ -967,8 +1069,6 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
   if (conv_adapter.has_value()) {
     for (const HloInstruction* parameter :
          computation.parameter_instructions()) {
-      // for now, we assume all parameters have same layout even if they are not
-      // inputs to conv, for example, bias add after conv.
       const std::optional<CudnnTensorLayout> dims =
           conv_adapter->DimensionsAndStrides(*parameter);
       VLOG(3) << "parameter: " << parameter->ToString() << "\n";
@@ -1432,10 +1532,9 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
       std::vector<int64_t> output_dims(hlo->shape().dimensions().cbegin(),
                                        hlo->shape().dimensions().cend());
       std::vector<int64_t> output_strides = Strides(hlo->shape());
-      if (LayoutUtil::IsMonotonicWithDim0Major(
-              hlo->operand(0)->shape().layout())) {
-        // Bitcast on a default (row-major) layout operand: emit a reshape
-        // node, whether the operand is a parameter or an intermediate tensor.
+      if (ShapeUtil::ReshapeIsBitcast(hlo->operand(0)->shape(), hlo->shape())) {
+        // Bitcast is equivalent to a logical reshape: emit a reshape node,
+        // whether the operand is a parameter or an intermediate tensor.
         const auto attrs = graph::Reshape_attributes().set_reshape_mode(
             fe::ReshapeMode_t::LOGICAL);
         hlo_to_cudnn[hlo] = graph.reshape(operand(0), attrs);
@@ -1444,22 +1543,11 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
         } else {
           hlo_to_cudnn[hlo]->set_dim(output_dims).set_stride(output_strides);
         }
-      } else if (HloPredicateIsOp<HloOpcode::kParameter>(hlo->operand(0))) {
-        // Reject if the parameter has any other user: the parameter tensor's
-        // dims/strides are updated in place below, which would corrupt the
-        // view seen by other consumers (e.g. a second bitcast or an
-        // elementwise op reading the parameter in its original layout).
-        if (absl::c_any_of(
-                hlo->operand(0)->users(),
-                [hlo](const HloInstruction* user) { return user != hlo; })) {
-          return absl::UnimplementedError(absl::StrCat(
-              "Parameter with non-default layout has multiple users, not "
-              "supported: ",
-              hlo->operand(0)->ToShortString()));
-        }
-        // Bitcast directly on a non-default-layout parameter: nop at the
-        // graph level. Update the parameter tensor's dims/strides to reflect
-        // the bitcast output layout and reuse the same tensor.
+      } else if (HloPredicateIsOp<HloOpcode::kParameter>(hlo->operand(0)) &&
+                 hlo->operand(0)->user_count() == 1) {
+        // Bitcast directly on a single-user non-default-layout parameter: nop
+        // at the graph level. Update the parameter tensor's dims/strides to
+        // reflect the bitcast output layout and reuse the same tensor.
         if (output_dims.empty()) {
           hlo_to_cudnn[hlo->operand(0)]->set_dim({1}).set_stride({1});
         } else {
@@ -1469,12 +1557,18 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
         }
         hlo_to_cudnn[hlo] = operand(0);
       } else {
-        // Bitcast on a non-default-layout intermediate tensor is not
-        // supported.
-        return absl::UnimplementedError(
-            absl::StrCat("Bitcast on non-default-layout intermediate tensor is "
-                         "not supported: ",
-                         hlo->ToShortString()));
+        ShapeUtil::BitcastDecomposition decomposition =
+            ShapeUtil::DecomposeBitcast(hlo->operand(0)->shape(), hlo->shape());
+        if (!decomposition.has_value()) {
+          return absl::UnimplementedError(absl::StrCat(
+              "Unsupported bitcast in cuDNN fusion: ", hlo->ToShortString()));
+        }
+        auto lower_bitcast_decomposition = [&](const auto& d) {
+          return LowerBitcastDecomposition(d, *hlo, operand(0), graph);
+        };
+        ABSL_ASSIGN_OR_RETURN(
+            hlo_to_cudnn[hlo],
+            std::visit(lower_bitcast_decomposition, *decomposition));
       }
     } else if (HloPredicateIsOp<HloOpcode::kTranspose>(hlo)) {
       std::vector<int64_t> permutation(hlo->dimensions().begin(),

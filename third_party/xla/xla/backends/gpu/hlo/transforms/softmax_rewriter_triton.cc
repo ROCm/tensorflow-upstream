@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -33,21 +34,23 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_splitter.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -61,8 +64,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -75,8 +76,6 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 namespace {
-
-using ::mlir::MLIRContext;
 
 using hlo_query::IsBroadcastOfParameter;
 using hlo_query::IsBroadcastOfScalarConstant;
@@ -289,7 +288,8 @@ absl::StatusOr<HloFusionInstruction*> MakeFusionForDiamond(
 absl::Status RunFusionPipeline(
     HloModule* module, const se::DeviceDescription& device_info,
     const HloCostAnalysis::ShapeSizeFunction& shape_size,
-    const GpuAliasInfo* alias_info, MLIRContext* mlir_context) {
+    const GpuAliasInfo* alias_info,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   HloPassPipeline reduction_pipeline("reduction_pipeline");
   // Passes that run after SoftmaxRewriterTriton and before PriorityFusion and
   // transform reductions.
@@ -301,9 +301,9 @@ absl::Status RunFusionPipeline(
 
   ABSL_RETURN_IF_ERROR(reduction_pipeline.Run(module).status());
 
-  HloPassPipeline fusion_pipeline =
-      FusionPipeline(module->config().debug_options(), shape_size, alias_info,
-                     /*thread_pool=*/nullptr, device_info, mlir_context);
+  HloPassPipeline fusion_pipeline = FusionPipeline(
+      module->config().debug_options(), shape_size, alias_info,
+      /*thread_pool=*/nullptr, device_info, symbolic_expr_context_pool);
   // The main pipeline wraps the ops that are left unfused before scheduling.
   // Do the same here, so that every kernel is a fusion.
   fusion_pipeline.AddPass<FusionWrapper>(device_info);
@@ -324,14 +324,15 @@ EstimateOptimizedHloRunTimeWithoutSoftMaxRewriterTriton(
     const HloFusionInstruction* fusion,
     const se::DeviceDescription& device_info,
     const HloCostAnalysis::ShapeSizeFunction& shape_size,
-    const GpuAliasInfo* alias_info, MLIRContext* mlir_context) {
+    const GpuAliasInfo* alias_info,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   auto new_module = ExtractComputationIntoNewModule(
       *fusion->fused_instructions_computation());
 
   // After this call, the `new_module` will have instruction fused without
   // SoftmaxRewriterTriton.
   ABSL_RETURN_IF_ERROR(RunFusionPipeline(new_module.get(), device_info, shape_size,
-                                    alias_info, mlir_context));
+                                    alias_info, symbolic_expr_context_pool));
 
   VLOG(3) << "priority fusion module: " << new_module->ToString();
 
@@ -375,8 +376,8 @@ DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
     GpuPerformanceModelWithIndexingAnalysis& indexing_performance_model,
     const se::DeviceDescription& device_info,
     const HloCostAnalysis::ShapeSizeFunction& shape_size,
-    const GpuAliasInfo* alias_info, MLIRContext* mlir_context,
-    bool use_cost_model_to_evaluate_fusions,
+    const GpuAliasInfo* alias_info, bool use_cost_model_to_evaluate_fusions,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool,
     tsl::thread::ThreadPool* thread_pool = nullptr) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(normalization_fusion);
 
@@ -400,7 +401,7 @@ DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
     ABSL_ASSIGN_OR_RETURN(absl::Duration run_time_without_softmax_rewriter,
                      EstimateOptimizedHloRunTimeWithoutSoftMaxRewriterTriton(
                          normalization_fusion, device_info, shape_size,
-                         alias_info, mlir_context));
+                         alias_info, symbolic_expr_context_pool));
 
     const absl::Duration run_time_with_softmax_rewriter =
         tiled_runtime_data.runtime_data.exec_time +
@@ -435,8 +436,8 @@ absl::StatusOr<bool> MaybeFuseDiamondImpl(
     GpuPerformanceModelWithIndexingAnalysis& indexing_performance_model,
     const se::DeviceDescription& device_info,
     const HloCostAnalysis::ShapeSizeFunction& shape_size,
-    const GpuAliasInfo* alias_info, MLIRContext* mlir_context,
-    bool use_cost_model_to_evaluate_fusions,
+    const GpuAliasInfo* alias_info, bool use_cost_model_to_evaluate_fusions,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool,
     tsl::thread::ThreadPool* thread_pool = nullptr) {
   ABSL_ASSIGN_OR_RETURN(HloFusionInstruction * normalization_fusion,
                    MakeFusionForDiamond(diamond));
@@ -444,11 +445,12 @@ absl::StatusOr<bool> MaybeFuseDiamondImpl(
 
   VLOG(2) << "MaybeFuseDiamondImpl: " << normalization_fusion->ToString();
 
-  ABSL_ASSIGN_OR_RETURN(FusionDecision fusion_decision,
-                   DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
-                       normalization_fusion, indexing_performance_model,
-                       device_info, shape_size, alias_info, mlir_context,
-                       use_cost_model_to_evaluate_fusions, thread_pool));
+  ABSL_ASSIGN_OR_RETURN(
+      FusionDecision fusion_decision,
+      DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
+          normalization_fusion, indexing_performance_model, device_info,
+          shape_size, alias_info, use_cost_model_to_evaluate_fusions,
+          symbolic_expr_context_pool, thread_pool));
 
   if (fusion_decision.IsForbidden()) {
     VLOG(2) << "Not fusing: " << fusion_decision.Explain();
@@ -472,11 +474,12 @@ absl::StatusOr<bool> MaybeFuseDiamondImpl(
 absl::StatusOr<bool> CanTileDiamond(const DiamondDescriptor& diamond) {
   ABSL_ASSIGN_OR_RETURN(HloFusionInstruction * normalization_fusion,
                    MakeFusionForDiamond(diamond));
-  mlir::MLIRContext mlir_context;
+  SymbolicExprContext symbolic_expr_context;
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(normalization_fusion);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, &mlir_context));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context));
   absl::StatusOr<TiledHloComputation> tiled_computation_or =
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space));
   // We don't have concrete tile sizes here and don't validate Triton
@@ -716,19 +719,27 @@ SoftmaxRewriterTriton::FindAllFusibleNormalizationDiamonds(
 
 absl::StatusOr<bool> SoftmaxRewriterTriton::MaybeFuseNormalizationDiamond(
     const DiamondDescriptor& diamond) {
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
+  return MaybeFuseNormalizationDiamond(diamond, &symbolic_expr_context_pool);
+}
+
+absl::StatusOr<bool> SoftmaxRewriterTriton::MaybeFuseNormalizationDiamond(
+    const DiamondDescriptor& diamond,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   HloFusionAnalysisCache fusion_analysis_cache(device_info_);
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
-      &device_info_, &fusion_analysis_cache, shape_size_, mlir_context_,
+      &device_info_, &fusion_analysis_cache, shape_size_,
       diamond.root->GetModule()
           ->config()
           .debug_options()
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-      mlir_context_pool_);
+      symbolic_expr_context_pool);
 
   return MaybeFuseDiamondImpl(diamond, indexing_performance_model, device_info_,
-                              shape_size_, alias_info_, mlir_context_,
+                              shape_size_, alias_info_,
                               use_cost_model_to_evaluate_fusions_,
-                              thread_pool_);
+                              symbolic_expr_context_pool, thread_pool_);
 }
 
 absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
@@ -741,13 +752,16 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
       std::vector<DiamondDescriptor> diamonds,
       FindAllFusibleNormalizationDiamonds(*module, execution_threads));
 
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
   bool changed = false;
   // The diamonds must be emitted in reverse order, to make sure that producer
   // instructions are emitted correctly when the root of diamond n is exactly
   // the producer of diamond n+1.
   for (auto diamond = diamonds.rbegin(); diamond != diamonds.rend();
        ++diamond) {
-    auto fused_statusor = MaybeFuseNormalizationDiamond(*diamond);
+    auto fused_statusor =
+        MaybeFuseNormalizationDiamond(*diamond, &symbolic_expr_context_pool);
     if (!fused_statusor.ok()) {
       VLOG(2) << "MaybeFuseNormalizationDiamond failed: "
               << fused_statusor.status();

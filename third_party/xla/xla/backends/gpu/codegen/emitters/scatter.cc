@@ -50,21 +50,23 @@ limitations under the License.
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/emitters/type_util.h"
 #include "xla/codegen/emitters/utils.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
-#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -408,8 +410,8 @@ ScatterFusion::ScatterFusion(const HloFusionAnalysis& analysis,
 
 std::optional<std::vector<IndexingMap>>
 ScatterFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
-                                              MLIRContext* ctx) const {
-  CHECK(ScatterSimplifier::IsSimplifiedScatter(description_.scatter))
+                                              SymbolicExprContext* ctx) const {
+  CHECK(IsSimplifiedScatter(description_.scatter))
       << "Non-simplified HLO Scatter is not supported.";
 
   int64_t scatter_operand_count = description_.scatter->scatter_operand_count();
@@ -457,21 +459,21 @@ ScatterWithDistributedUpdates::ScatterWithDistributedUpdates(
 }
 
 void ScatterWithDistributedUpdates::ComputeIndexing(
-    MLIRContext* mlir_context, IndexingMap* updates_map,
+    SymbolicExprContext* symbolic_expr_context, IndexingMap* updates_map,
     IndexingMap* indices_map) const {
   // Compute thread id mapping based on the first update operand.
-  IndexingMap scatter_update_map =
-      GetDefaultThreadIdIndexingMap(launch_dimensions(), vector_size_,
-                                    description_.update_shape, mlir_context);
+  IndexingMap scatter_update_map = GetDefaultThreadIdIndexingMap(
+      launch_dimensions(), vector_size_, description_.update_shape,
+      symbolic_expr_context);
 
   // For scatter indices we project indexing for scatter updates and take the
   // first result of the affine map only, because they coincide.
   if (indices_map) {
     // Create a map from scatter update to scatter indices.
     *indices_map = IndexingMap{
-        SymbolicMap::Get(mlir_context, kGpuGridDims, /*num_symbols=*/1,
+        SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, /*num_symbols=*/1,
                          {scatter_update_map.GetSymbolicMap().GetResult(0),
-                          CreateSymbolExpr(0, kGpuGridDims, mlir_context)}),
+                          CreateSymbolExpr(0, symbolic_expr_context)}),
         DimVarsFromGPUGrid({num_warps_ * warp_size_, 1, 1, num_blocks_, 1, 1}),
         RangeVarsFromTensorSizes({description_.index_vector_length}),
         /*rt_vars=*/{}};
@@ -486,7 +488,6 @@ absl::Status ScatterFusion::EmitEntryFunction(
     const PartitionedComputations& computations,
     const CallTargetProvider& call_targets, FuncOp entry_function,
     const HloFusionInstruction& fusion) const {
-  mlir::MLIRContext* mlir_context = entry_function.getContext();
   EmitterHelper helper(description_, &computations, &call_targets,
                        entry_function, fusion);
 
@@ -499,7 +500,8 @@ absl::Status ScatterFusion::EmitEntryFunction(
 
   IndexingMap updates_map = IndexingMap::GetUndefined();
   IndexingMap indices_map = IndexingMap::GetUndefined();
-  ComputeIndexing(mlir_context, &updates_map, &indices_map);
+  ComputeIndexing(GetSymbolicExprContext(entry_function.getContext()),
+                  &updates_map, &indices_map);
   updates_map.Simplify();
 
   return EmitEntryFunctionImpl(b, helper, updates_map, indices_map,
@@ -518,7 +520,8 @@ void EmitNaiveImplementation(ImplicitLocOpBuilder& b,
   auto scatter_indices_to_operand_dim =
       description.scatter->scatter_dimension_numbers()
           .scatter_dims_to_operand_dims();
-  MLIRContext* mlir_context = b.getContext();
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(b.getContext());
   // Use the full launch grid bounds instead of `updates_map.GetDimVars()`:
   // `updates_map.Simplify()` can absorb element-count constraints into the
   // dimension bounds (e.g., tightening `th_x` in a single-block launch).
@@ -530,7 +533,7 @@ void EmitNaiveImplementation(ImplicitLocOpBuilder& b,
   const stream_executor::BlockDim& block_counts =
       launch_dimensions.block_counts();
   IndexingMap thread_id_to_update_id_map(
-      SymbolicMap::Get(mlir_context, kGpuGridDims, /*num_symbols=*/0,
+      SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, /*num_symbols=*/0,
                        {updates_map.GetSymbolicMap().GetResult(0)}),
       DimVarsFromGPUGrid({static_cast<int64_t>(thread_counts.x),
                           static_cast<int64_t>(thread_counts.y),
@@ -618,15 +621,15 @@ ScatterWithDistributedIndices::ScatterWithDistributedIndices(
 }
 
 IndexingMap ScatterWithDistributedIndices::ComputeThreadIdToUpdateIdMap(
-    MLIRContext* mlir_context) const {
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_x = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
-                                mlir_context);
+                                symbolic_expr_context);
   auto block_x = CreateDimExpr(MlirKernelFusion::kIndexingMapBlockIdxDims[0],
-                               mlir_context);
+                               symbolic_expr_context);
   auto warp_id = thread_x / warp_size_;
   auto slice_id = (block_x * num_warps_ + warp_id) / num_warps_per_slice_;
-  auto index_id_loop = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-  auto index_vector_id = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
+  auto index_id_loop = CreateSymbolExpr(0, symbolic_expr_context);
+  auto index_vector_id = CreateSymbolExpr(1, symbolic_expr_context);
 
   auto vectorized_index_id_expr = slice_id * num_indices_per_warp_ +
                                   index_id_loop * indices_vector_size_ +
@@ -635,7 +638,7 @@ IndexingMap ScatterWithDistributedIndices::ComputeThreadIdToUpdateIdMap(
   auto grid_vars =
       DimVarsFromGPUGrid({num_warps_ * warp_size_, 1, 1, num_blocks_, 1, 1});
   IndexingMap thread_id_to_update_id_map{
-      SymbolicMap::Get(mlir_context, kGpuGridDims, /*num_symbols=*/2,
+      SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, /*num_symbols=*/2,
                        {vectorized_index_id_expr}),
       grid_vars,
       {IndexingMap::Variable{
@@ -650,17 +653,18 @@ IndexingMap ScatterWithDistributedIndices::ComputeThreadIdToUpdateIdMap(
 }
 
 void ScatterWithDistributedIndices::ComputeIndexing(
-    MLIRContext* mlir_context, IndexingMap* updates_map,
+    SymbolicExprContext* symbolic_expr_context, IndexingMap* updates_map,
     IndexingMap* indices_map) const {
   if (indices_map) {
-    IndexingMap update_id_map = ComputeThreadIdToUpdateIdMap(mlir_context);
-    auto index_dim_loop = CreateSymbolExpr(2, kGpuGridDims, mlir_context);
+    IndexingMap update_id_map =
+        ComputeThreadIdToUpdateIdMap(symbolic_expr_context);
+    auto index_dim_loop = CreateSymbolExpr(2, symbolic_expr_context);
     auto range_vars = update_id_map.GetRangeVars();
     range_vars.push_back(IndexingMap::Variable{
         {0, description_.index_vector_length - 1}, "index_dim"});
     *indices_map = IndexingMap{
         SymbolicMap::Get(
-            mlir_context, kGpuGridDims, /*num_symbols=*/3,
+            symbolic_expr_context, kGpuGridDims, /*num_symbols=*/3,
             {update_id_map.GetSymbolicMap().GetResult(0), index_dim_loop}),
         update_id_map.GetDimVars(), std::move(range_vars),
         /*rt_vars=*/{}, update_id_map.GetSymbolicConstraints()};
@@ -671,9 +675,9 @@ void ScatterWithDistributedIndices::ComputeIndexing(
   if (updates_map) {
     // Compute thread id mapping based on the first update operand.
     auto thread_x = CreateDimExpr(
-        MlirKernelFusion::kIndexingMapThreadIdxDims[0], mlir_context);
+        MlirKernelFusion::kIndexingMapThreadIdxDims[0], symbolic_expr_context);
     auto block_x = CreateDimExpr(MlirKernelFusion::kIndexingMapBlockIdxDims[0],
-                                 mlir_context);
+                                 symbolic_expr_context);
     auto warp_id = thread_x / warp_size_;
     auto slice_id = (block_x * num_warps_ + warp_id) / num_warps_per_slice_;
     auto warp_id_in_slice =
@@ -681,9 +685,9 @@ void ScatterWithDistributedIndices::ComputeIndexing(
     auto lane_id = thread_x % warp_size_;
     auto grid_vars =
         DimVarsFromGPUGrid({num_warps_ * warp_size_, 1, 1, num_blocks_, 1, 1});
-    auto index_id = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-    auto update_dim_loop = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
-    auto vector_id = CreateSymbolExpr(2, kGpuGridDims, mlir_context);
+    auto index_id = CreateSymbolExpr(0, symbolic_expr_context);
+    auto update_dim_loop = CreateSymbolExpr(1, symbolic_expr_context);
+    auto vector_id = CreateSymbolExpr(2, symbolic_expr_context);
     auto num_elements_per_slice = Product(description_.slice_shape);
 
     auto index_id_expr = slice_id * num_indices_per_warp_ + index_id;
@@ -697,7 +701,7 @@ void ScatterWithDistributedIndices::ComputeIndexing(
         DelinearizeInBoundsIndex(linear_slice_index, description_.slice_shape));
 
     *updates_map = IndexingMap{
-        SymbolicMap::Get(mlir_context, kGpuGridDims, /*num_symbols=*/3,
+        SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, /*num_symbols=*/3,
                          updates_indexing),
         grid_vars,
         {IndexingMap::Variable{{0, num_indices_per_warp_ - 1}, "index_id_loop"},
@@ -753,10 +757,8 @@ absl::Status ScatterWithDistributedIndices::EmitEntryFunctionImpl(
                             output_tensors);
     return absl::OkStatus();
   }
-  MLIRContext* mlir_context = b.getContext();
-
   IndexingMap thread_id_to_update_id_map =
-      ComputeThreadIdToUpdateIdMap(mlir_context);
+      ComputeThreadIdToUpdateIdMap(GetSymbolicExprContext(b.getContext()));
 
   // Convert index_id_loop and index_vector_id to dimension variables.
   IndexingMap slice_indexing =

@@ -200,6 +200,21 @@ func.func @incorrect_rank_reduction_insert(%src: tensor<24xf32>, %dst: memref<16
 
 // -----
 
+func.func @valid_upper_bounds_insert(%src: tensor<32xf32>, %dst: memref<64xf32>, %offset: index, %ub: index) {
+  xtile.insert %src into %dst[%offset][32][1] upper_bounds[%ub] : tensor<32xf32> -> memref<64xf32>
+  return
+}
+
+// -----
+
+func.func @incorrect_upper_bounds_count_insert(%src: tensor<32xf32>, %dst: memref<64xf32>, %offset: index, %ub: index) {
+  // expected-error@+1 {{upper_bounds count (2) must match destination rank (1)}}
+  xtile.insert %src into %dst[%offset][32][1] upper_bounds[%ub, %ub] : tensor<32xf32> -> memref<64xf32>
+  return
+}
+
+// -----
+
 func.func @type_mismatch_insert(%src: tensor<24xf64>, %dst: memref<1024xf32>) {
   %offset = arith.constant 0 : index
   // expected-error@+1 {{buffer element type: 'f32' does not match element type of tile: 'f64'}}
@@ -209,32 +224,32 @@ func.func @type_mismatch_insert(%src: tensor<24xf64>, %dst: memref<1024xf32>) {
 
 // -----
 
-func.func @dot_scaled(%lhs: tensor<128x128xf32>, %lhs_scale: tensor<128x4xi8>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<256x4xi8>, %acc: tensor<128x256xf32>) -> tensor<128x256xf32> {
-  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = f32, rhs_elem_type = f32> : tensor<128x128xf32>, tensor<128x4xi8> * tensor<128x256xf32>, tensor<256x4xi8> -> tensor<128x256xf32>
+func.func @dot_scaled(%lhs: tensor<128x128xf32>, %lhs_scale: tensor<128x4xi8>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<4x256xi8>, %acc: tensor<128x256xf32>) -> tensor<128x256xf32> {
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = f32, rhs_elem_type = f32> : tensor<128x128xf32>, tensor<128x4xi8> * tensor<128x256xf32>, tensor<4x256xi8> -> tensor<128x256xf32>
   return %0 : tensor<128x256xf32>
 }
 
 // -----
 
-func.func @invalid_dot_scaled_scale_type(%lhs: tensor<128x128xf32>, %lhs_scale: tensor<128x4xbf16>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<256x4xi8>) -> tensor<128x256xf32> {
+func.func @invalid_dot_scaled_scale_type(%lhs: tensor<128x128xf32>, %lhs_scale: tensor<128x4xbf16>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<4x256xi8>) -> tensor<128x256xf32> {
   // expected-error@+1 {{LHS scale element type 'bf16' is not supported}}
-  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = f32, rhs_elem_type = f32> : tensor<128x128xf32>, tensor<128x4xbf16> * tensor<128x256xf32>, tensor<256x4xi8> -> tensor<128x256xf32>
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = f32, rhs_elem_type = f32> : tensor<128x128xf32>, tensor<128x4xbf16> * tensor<128x256xf32>, tensor<4x256xi8> -> tensor<128x256xf32>
   return %0 : tensor<128x256xf32>
 }
 
 // -----
 
-func.func @invalid_dot_scaled_operand_type(%lhs: tensor<128x128xi32>, %lhs_scale: tensor<128x4xi8>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<256x4xi8>) -> tensor<128x256xf32> {
+func.func @invalid_dot_scaled_operand_type(%lhs: tensor<128x128xi32>, %lhs_scale: tensor<128x4xi8>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<4x256xi8>) -> tensor<128x256xf32> {
   // expected-error@+1 {{'xtile.dot_scaled' op operand #0 must be ranked tensor of floating-point or 8-bit signless integer values, but got 'tensor<128x128xi32>'}}
-  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = f32, rhs_elem_type = f32> : tensor<128x128xi32>, tensor<128x4xi8> * tensor<128x256xf32>, tensor<256x4xi8> -> tensor<128x256xf32>
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = f32, rhs_elem_type = f32> : tensor<128x128xi32>, tensor<128x4xi8> * tensor<128x256xf32>, tensor<4x256xi8> -> tensor<128x256xf32>
   return %0 : tensor<128x256xf32>
 }
 
 // -----
 
-func.func @invalid_dot_scaled_logical_elem_type(%lhs: tensor<128x128xf32>, %lhs_scale: tensor<128x4xi8>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<256x4xi8>) -> tensor<128x256xf32> {
+func.func @invalid_dot_scaled_logical_elem_type(%lhs: tensor<128x128xf32>, %lhs_scale: tensor<128x4xi8>, %rhs: tensor<128x256xf32>, %rhs_scale: tensor<4x256xi8>) -> tensor<128x256xf32> {
   // expected-error@+1 {{LHS logical element type 'i32' is not supported}}
-  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = i32, rhs_elem_type = f32> : tensor<128x128xf32>, tensor<128x4xi8> * tensor<128x256xf32>, tensor<256x4xi8> -> tensor<128x256xf32>
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale <fastMath = true, lhs_elem_type = i32, rhs_elem_type = f32> : tensor<128x128xf32>, tensor<128x4xi8> * tensor<128x256xf32>, tensor<4x256xi8> -> tensor<128x256xf32>
   return %0 : tensor<128x256xf32>
 }
 
@@ -785,3 +800,969 @@ xtile.entry_func @phase_overlapping_barriers(%s: memref<2xi64>, %r: index, %p: i
   ^bb0(%lp: index):
     xtile.barrier %s, %r, %e, %lp <barrier_mode = pairwise_symmetric, signal_stride = 2, barrier_index = 1> : memref<2xi64> } // expected-error {{incompatible barrier mode or signal_stride in entry function}}
   xtile.return }
+
+// -----
+
+func.func @gather_indirect(
+    %src: memref<200x64xf32>, %idx: tensor<4xi32>, %off: index)
+    -> tensor<4x1x32xf32> {
+  %0 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<200x64xf32> -> tensor<4x1x32xf32>
+  return %0 : tensor<4x1x32xf32>
+}
+
+// -----
+
+func.func @gather_windowed(
+    %src: memref<16x16xf32>, %off0: index, %off1: index)
+    -> tensor<4x4x8x8xf32> {
+  %0 = xtile.gather %src[%off0, %off1 : index, index] <
+    strides = [2, 2],
+    batch_bounds = [3, 3],
+    window_dims = [0, 1],
+    window_steps = [1, 1]
+  > : memref<16x16xf32> -> tensor<4x4x8x8xf32>
+  return %0 : tensor<4x4x8x8xf32>
+}
+
+// -----
+
+func.func @gather_combined_window_and_index(
+    %src: memref<100x64xf32>, %idx: tensor<4xi32>, %off: index)
+    -> tensor<4x4x1x8xf32> {
+  %0 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [3, 4],
+    index_batch_dims = [1],
+    window_dims = [1],
+    window_steps = [1]
+  > : memref<100x64xf32> -> tensor<4x4x1x8xf32>
+  return %0 : tensor<4x4x1x8xf32>
+}
+
+// -----
+
+func.func @gather_bad_result_shape(
+    %src: memref<200x64xf32>, %idx: tensor<4xi32>, %off: index)
+    -> tensor<4x32xf32> {
+  // expected-error@+1 {{result rank (2) must be greater than source rank (2)}}
+  %0 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<200x64xf32> -> tensor<4x32xf32>
+  return %0 : tensor<4x32xf32>
+}
+
+// -----
+
+func.func @gather_bad_offset_shape(
+    %src: memref<200x64xf32>, %idx: tensor<8xi32>, %off: index)
+    -> tensor<4x1x32xf32> {
+  // expected-error@+1 {{offset #0 dim 0 (8) does not match batch_shape[0] (4)}}
+  %0 = xtile.gather %src[%idx, %off : tensor<8xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<200x64xf32> -> tensor<4x1x32xf32>
+  return %0 : tensor<4x1x32xf32>
+}
+
+// -----
+
+func.func @gather_bad_window_dim(
+    %src: memref<16x16xf32>, %off0: index, %off1: index)
+    -> tensor<4x8x8xf32> {
+  // expected-error@+1 {{window_dims[0] (2) out of range [0, 2)}}
+  %0 = xtile.gather %src[%off0, %off1 : index, index] <
+    strides = [1, 1],
+    batch_bounds = [3],
+    window_dims = [2],
+    window_steps = [1]
+  > : memref<16x16xf32> -> tensor<4x8x8xf32>
+  return %0 : tensor<4x8x8xf32>
+}
+
+// -----
+
+func.func @gather_shared_batch_axis(
+    %src: memref<16x16xf32>, %idx0: tensor<4xi32>, %idx1: tensor<4xi32>)
+    -> tensor<4x1x1xf32> {
+  %0 = xtile.gather %src[%idx0, %idx1 : tensor<4xi32>, tensor<4xi32>] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0, 0]
+  > : memref<16x16xf32> -> tensor<4x1x1xf32>
+  return %0 : tensor<4x1x1xf32>
+}
+
+// -----
+
+func.func @gather_unsorted_offset_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4x8xi32>) -> tensor<8x4x1xf32> {
+  // expected-error@+1 {{index_batch_dims for offset #0 must be strictly ascending}}
+  %0 = xtile.gather %src[%idx : tensor<4x8xi32>] <
+    strides = [1],
+    batch_bounds = [8, 4],
+    index_batch_dims = [1, 0]
+  > : memref<16xf32> -> tensor<8x4x1xf32>
+  return %0 : tensor<8x4x1xf32>
+}
+
+// -----
+
+func.func @gather_duplicate_offset_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4x4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{index_batch_dims for offset #0 must be strictly ascending}}
+  %0 = xtile.gather %src[%idx : tensor<4x4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [0, 0]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_dynamic_tile_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<4x?xf32> {
+  // expected-error@+1 {{tile_shape[0] must be a positive static dimension}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x?xf32>
+  return %0 : tensor<4x?xf32>
+}
+
+// -----
+
+func.func @gather_zero_tile_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<4x0xf32> {
+  // expected-error@+1 {{tile_shape[0] must be a positive static dimension}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x0xf32>
+  return %0 : tensor<4x0xf32>
+}
+
+// -----
+
+func.func @gather_dynamic_source_dim(
+    %src: memref<?xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{source must have static shape, got 'memref<?xf32>'}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<?xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_rank0_tensor_offset(
+    %src: memref<16xf32>, %idx: tensor<i32>) -> tensor<4x4xf32> {
+  // expected-error@+1 {{offset #0 must have rank >= 1; use a scalar index}}
+  %0 = xtile.gather %src[%idx : tensor<i32>] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_element_type_mismatch(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf16> {
+  // expected-error@+1 {{source element type: 'f32' does not match element type of result: 'f16'}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf16>
+  return %0 : tensor<4x4xf16>
+}
+
+// -----
+
+func.func @gather_wrong_offset_count(
+    %src: memref<16x16xf32>, %off: index) -> tensor<4x4x4xf32> {
+  // expected-error@+1 {{expected 2 offset operands, got 1}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1, 1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16x16xf32> -> tensor<4x4x4xf32>
+  return %0 : tensor<4x4x4xf32>
+}
+
+// -----
+
+func.func @gather_wrong_strides_size(
+    %src: memref<16x16xf32>, %off: index) -> tensor<4x4x4xf32> {
+  // expected-error@+1 {{strides size: 1 does not match rank of source: 2}}
+  %0 = xtile.gather %src[%off, %off : index, index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16x16xf32> -> tensor<4x4x4xf32>
+  return %0 : tensor<4x4x4xf32>
+}
+
+// -----
+
+func.func @gather_wrong_batch_bounds_size(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{batch_bounds size (2) must match batch_shape size (1)}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3, 1],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_zero_batch_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<0x4xf32> {
+  // expected-error@+1 {{batch_shape[0] must be positive, got 0}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [0],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<0x4xf32>
+  return %0 : tensor<0x4xf32>
+}
+
+// -----
+
+func.func @gather_dynamic_batch_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<?x4xf32> {
+  // expected-error@+1 {{batch_shape[0] must be positive}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [1],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<?x4xf32>
+  return %0 : tensor<?x4xf32>
+}
+
+// -----
+
+func.func @gather_batch_bound_too_large(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{batch_bounds[0] (5) must be in [0, 4]}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [5],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_batch_bound_negative(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{batch_bounds[0] (-1) must be in [0, 4]}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [-1],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_non_integer_tensor_offset(
+    %src: memref<16xf32>, %idx: tensor<4xf32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{offset #0 must be an index or an integer tensor}}
+  %0 = xtile.gather %src[%idx : tensor<4xf32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_too_few_index_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{index_batch_dims has too few entries for offset #0}}
+  %0 = xtile.gather %src[%idx : tensor<4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = []
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_index_batch_dim_out_of_range(
+    %src: memref<16xf32>, %idx: tensor<4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{index_batch_dims entry 1 out of range}}
+  %0 = xtile.gather %src[%idx : tensor<4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [1]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_too_many_index_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{sum of tensor offset ranks (1) does not match index_batch_dims size (2)}}
+  %0 = xtile.gather %src[%idx : tensor<4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [0, 0]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_window_steps_size_mismatch(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{window_dims size (1) must match window_steps size (0)}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = []
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_excess_window_dims(
+    %src: memref<16x16xf32>, %off: index) -> tensor<4x4x4xf32> {
+  // expected-error@+1 {{window_dims size (2) exceeds batch_shape size (1)}}
+  %0 = xtile.gather %src[%off, %off : index, index] <
+    strides = [1, 1],
+    batch_bounds = [3],
+    window_dims = [0, 1],
+    window_steps = [1, 1]
+  > : memref<16x16xf32> -> tensor<4x4x4xf32>
+  return %0 : tensor<4x4x4xf32>
+}
+
+// -----
+
+func.func @batch_with_input(
+    %idx: tensor<4xi32>, %src: memref<200x64xf32>, %off: index)
+    -> tensor<4x1x32xf32> {
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi32>) -> (tensor<4x1x32xf32>) {
+  ^bb0(%iv: index, %i: i32):
+    %i_idx = arith.index_cast %i : i32 to index
+    %tile = xtile.extract %src[%i_idx, %off][1, 32][1, 1]
+      : memref<200x64xf32> -> tensor<1x32xf32>
+    xtile.yield %tile : tensor<1x32xf32>
+  }
+  return %0 : tensor<4x1x32xf32>
+}
+
+// -----
+
+func.func @batch_no_inputs_and_multi_rank_input(
+    %in: tensor<4x8xi32>, %src: memref<16xf32>)
+    -> (tensor<4x4xf32>, tensor<4x8xi32>) {
+  %0 = xtile.batch () sizes = [3] : () -> (tensor<4x4xf32>) {
+  ^bb0(%iv: index):
+    %tile = xtile.extract %src[%iv][4][1] : memref<16xf32> -> tensor<4xf32>
+    xtile.yield %tile : tensor<4xf32>
+  }
+  %1 = xtile.batch (%in) sizes = [4] : (tensor<4x8xi32>) -> (tensor<4x8xi32>) {
+  ^bb0(%iv: index, %row: tensor<8xi32>):
+    xtile.yield %row : tensor<8xi32>
+  }
+  return %0, %1 : tensor<4x4xf32>, tensor<4x8xi32>
+}
+
+// -----
+
+func.func @batch_scalar_yield(%in: tensor<4xi32>) -> tensor<4xi32> {
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%iv: index, %x: i32):
+    xtile.yield %x : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_non_positive_size(%in: tensor<4xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{sizes[0] must be positive, got 0}}
+  %0 = xtile.batch (%in) sizes = [0] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%iv: index, %x: i32):
+    xtile.yield %x : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_no_results() {
+  // expected-error@+1 {{expects at least one result}}
+  xtile.batch () sizes = [1] : () -> () {
+  ^bb0(%iv: index):
+    xtile.yield
+  }
+  return
+}
+
+// -----
+
+func.func @batch_size_exceeds_padded(%in: tensor<4xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{sizes[0] (5) exceeds padded batch dimension (4)}}
+  %0 = xtile.batch (%in) sizes = [5] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%iv: index, %x: i32):
+    xtile.yield %x : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_input_leading_dim_mismatch(
+    %in: tensor<8xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{input #0 type 'tensor<8xi32>' must have leading dimensions 4}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<8xi32>) -> (tensor<4xi32>) {
+  ^bb0(%iv: index, %x: i32):
+    xtile.yield %x : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_result_leading_dim_mismatch(
+    %in: tensor<4xi32>) -> (tensor<4xi32>, tensor<8xi32>) {
+  // expected-error@+1 {{result #1 type 'tensor<8xi32>' must have leading dimensions 4}}
+  %0, %1 = xtile.batch (%in) sizes = [4]
+      : (tensor<4xi32>) -> (tensor<4xi32>, tensor<8xi32>) {
+  ^bb0(%iv: index, %x: i32):
+    xtile.yield %x, %x : i32, i32
+  }
+  return %0, %1 : tensor<4xi32>, tensor<8xi32>
+}
+
+// -----
+
+func.func @batch_wrong_arg_count(%in: tensor<4xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{body expects 2 arguments (indices plus inputs), got 1}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%x: i32):
+    xtile.yield %x : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_wrong_iv_type(%in: tensor<4xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{body argument #0 must have type index, got 'i32'}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%iv: i32, %x: i32):
+    xtile.yield %x : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_wrong_input_arg_type(%in: tensor<4xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{body argument #1 has type 'i64', expected 'i32'}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%iv: index, %x: i64):
+    %c = arith.constant 0 : i32
+    xtile.yield %c : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_wrong_yield_type(%in: tensor<4xi32>) -> tensor<4xf32> {
+  // expected-error@+1 {{yielded value #0 has type 'i32', expected 'f32'}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xf32>) {
+  ^bb0(%iv: index, %x: i32):
+    xtile.yield %x : i32
+  }
+  return %0 : tensor<4xf32>
+}
+
+// -----
+
+func.func @batch_empty_region() -> tensor<1xf32> {
+  // expected-error@+1 {{failed to verify constraint: region with 1 blocks}}
+  %0 = "xtile.batch"() <{sizes = array<i64: 1>}> ({}) : () -> tensor<1xf32>
+  return %0 : tensor<1xf32>
+}
+
+// -----
+
+func.func @batch_missing_terminator() -> tensor<1xf32> {
+  // expected-error@+1 {{expects a non-empty block}}
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<1xf32>) {
+  ^bb0(%iv: index):
+  }
+  return %0 : tensor<1xf32>
+}
+
+// -----
+
+func.func @batch_index_input(%in: tensor<4xindex>) -> tensor<4xi32> {
+  // expected-error@+1 {{input #0 cannot have index element type}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xindex>) -> (tensor<4xi32>) {
+  ^bb0(%iv: index, %x: index):
+    %c = arith.constant 0 : i32
+    xtile.yield %c : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_index_result() -> tensor<4xindex> {
+  // expected-error@+1 {{result #0 cannot have index element type}}
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xindex>) {
+  ^bb0(%iv: index):
+    xtile.yield %iv : index
+  }
+  return %0 : tensor<4xindex>
+}
+
+// -----
+
+func.func @batch_multi_dim(
+    %in0: tensor<4x8xi32>, %in1: tensor<4x8x2xf32>) -> tensor<4x8x2xf32> {
+  %0 = xtile.batch (%in0, %in1) sizes = [3, 6]
+      : (tensor<4x8xi32>, tensor<4x8x2xf32>) -> (tensor<4x8x2xf32>) {
+  ^bb0(%iv0: index, %iv1: index, %i: i32, %v: tensor<2xf32>):
+    xtile.yield %v : tensor<2xf32>
+  }
+  return %0 : tensor<4x8x2xf32>
+}
+
+// -----
+
+func.func @batch_empty_sizes(%in: tensor<4xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{sizes must be non-empty}}
+  %0 = xtile.batch (%in) sizes = [] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%x: tensor<4xi32>):
+    xtile.yield %x : tensor<4xi32>
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @batch_dynamic_leading_result() -> tensor<?xf32> {
+  // expected-error@+1 {{result #0 must have 1 static leading batch dimension(s), got 'tensor<?xf32>'}}
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<?xf32>) {
+  ^bb0(%iv: index):
+    %c = arith.constant 0.0 : f32
+    xtile.yield %c : f32
+  }
+  return %0 : tensor<?xf32>
+}
+
+// -----
+
+func.func @batch_rank0_result() -> tensor<f32> {
+  // expected-error@+1 {{result #0 must have 1 static leading batch dimension(s), got 'tensor<f32>'}}
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<f32>) {
+  ^bb0(%iv: index):
+    %c = arith.constant 0.0 : f32
+    xtile.yield %c : f32
+  }
+  return %0 : tensor<f32>
+}
+
+// -----
+
+func.func @batch_non_yield_terminator() -> tensor<1xf32> {
+  // expected-error@+1 {{body must terminate with xtile.yield}}
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<1xf32>) {
+  ^bb0(%iv: index):
+    %c = arith.constant 0.0 : f32
+    stablehlo.return %c : f32
+  }
+  return %0 : tensor<1xf32>
+}
+
+// -----
+
+func.func @batch_mismatched_yield_count() -> (tensor<1xf32>, tensor<1xf32>) {
+  // expected-error@+1 {{yields 1 values, expected 2}}
+  %0, %1 = xtile.batch () sizes = [1] : () -> (tensor<1xf32>, tensor<1xf32>) {
+  ^bb0(%iv: index):
+    %c = arith.constant 0.0 : f32
+    xtile.yield %c : f32
+  }
+  return %0, %1 : tensor<1xf32>, tensor<1xf32>
+}
+
+// -----
+
+func.func @scatter_indirect(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_with_mask_and_multi_dim(
+    %val: tensor<4x1x1xf32>, %dst: memref<16x32xf32>,
+    %idx0: tensor<4xi32>, %idx1: tensor<4xi32>, %mask: tensor<4xi1>) {
+  xtile.scatter %val into %dst[%idx0, %idx1 : tensor<4xi32>, tensor<4xi32>]
+    mask %mask : tensor<4xi1>
+    : tensor<4x1x1xf32> -> memref<16x32xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_bad_shape(
+    %val: tensor<4x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{source rank (2) must be destination rank + 1 (3)}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_bad_offset_rank(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4x1xi32>, %off: index) {
+  // expected-error@+1 {{offset #0 must be an index or a 1D signless integer tensor of size 4, got 'tensor<4x1xi32>'}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4x1xi32>, index]
+    : tensor<4x1x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_bad_mask_shape(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index, %mask: tensor<8xi1>) {
+  // expected-error@+1 {{mask must be tensor<4xi1>, got 'tensor<8xi1>'}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    mask %mask : tensor<8xi1>
+    : tensor<4x1x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_with_combiner(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    <unique = false> : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: tensor<f32>, %upd: tensor<f32>):
+    %sum = stablehlo.add %cur, %upd : tensor<f32>
+    xtile.yield %sum : tensor<f32>
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_unique_scalar_combiner(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: f32, %upd: f32):
+    %sum = arith.addf %cur, %upd : f32
+    xtile.yield %sum : f32
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_bad_combiner_args(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{combiner operand #0 arguments must both have type 'f32' or 'tensor<f32>', got 'i32' and 'i32'}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: i32, %upd: i32):
+    %sum = arith.addi %cur, %upd : i32
+    xtile.yield %sum : i32
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_combiner_non_yield_terminator(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{combiner region must terminate with xtile.yield}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    <unique = false> : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: tensor<f32>, %upd: tensor<f32>):
+    %sum = stablehlo.add %cur, %upd : tensor<f32>
+    stablehlo.return %sum : tensor<f32>
+  }
+  return
+}
+
+// -----
+
+func.func @concatenate(
+    %lhs: memref<24xf32>, %rhs: memref<40xf32>, %offset: index,
+    %rhs_offset: index) -> tensor<8xf32> {
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24, 40] : tensor<8xf32> {
+    %lhs_tile = xtile.extract %lhs[%offset] [8] [1]
+        : memref<24xf32> -> tensor<8xf32>
+    xtile.yield %lhs_tile : tensor<8xf32>
+  }, {
+    %rhs_tile = xtile.extract %rhs[%rhs_offset] [8] [1]
+        : memref<40xf32> -> tensor<8xf32>
+    xtile.yield %rhs_tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_branch_count_mismatch(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{expects one branch per operand size, but got 1 branches and 2 operand sizes}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24, 40] : tensor<8xf32> {
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_no_branches(%offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{expects at least one branch}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [] : tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_negative_operand_size(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{operand size #0 must be non-negative, got -8}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [-8] : tensor<8xf32> {
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_non_yield_terminator(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 must terminate with xtile.yield}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24] : tensor<8xf32> {
+    stablehlo.return %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_mismatched_yield_count(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 yields 2 values, expected 1}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24] : tensor<8xf32> {
+    xtile.yield %tile, %tile : tensor<8xf32>, tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_wrong_yield_type(
+    %tile: tensor<4xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 yields a value of type 'tensor<4xf32>', expected 'tensor<8xf32>'}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24] : tensor<8xf32> {
+    xtile.yield %tile : tensor<4xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_with_block_arg(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 must have no block arguments, got 1}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24] : tensor<8xf32> {
+  ^bb0(%arg0: index):
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @scatter_variadic_valid(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32>
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32> {
+  ^bb0(%c0: f32, %c1: i32, %u0: f32, %u1: i32):
+    %gt = arith.cmpf ogt, %u0, %c0 : f32
+    %r0 = arith.select %gt, %u0, %c0 : f32
+    %r1 = arith.select %gt, %u1, %c1 : i32
+    xtile.yield %r0, %r1 : f32, i32
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_empty(%idx: tensor<4xi32>) {
+  // expected-error@+1 {{requires at least one source and destination}}
+  "xtile.scatter"(%idx) <{operandSegmentSizes = array<i32: 0, 0, 1, 0>}> ({})
+    : (tensor<4xi32>) -> ()
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_count_mismatch(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{number of sources (2) must match number of destinations (1)}}
+  xtile.scatter %v0, %v1 into %d0[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32>, tensor<4x1x32xi32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_source_shape_mismatch(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x16xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{source #1 shape ('tensor<4x1x16xi32>') must match source #0 shape ('tensor<4x1x32xf32>')}}
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32>, tensor<4x1x16xi32>
+    -> memref<200x64xf32>, memref<200x64xi32>
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_dest_shape_mismatch(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<100x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{destination #1 shape ('memref<100x64xi32>') must match destination #0 shape ('memref<200x64xf32>')}}
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<100x64xi32>
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_bad_combiner_yield_type(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{combiner region xtile.yield result #1 must have type 'i32', got 'f32'}}
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32> {
+  ^bb0(%c0: f32, %c1: i32, %u0: f32, %u1: i32):
+    xtile.yield %c0, %u0 : f32, f32
+  }
+  return
+}
+
+// -----
+
+func.func @concatenate_strided(
+    %tile: tensor<4xi32>, %offset: index) -> tensor<4xi32> {
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [4, 4]
+      <{stride = 2 : i64}> : tensor<4xi32> {
+    xtile.yield %tile : tensor<4xi32>
+  }, {
+    xtile.yield %tile : tensor<4xi32>
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @concatenate_dimension_out_of_range(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{dimension 1 is out of range for result of rank 1}}
+  %0 = xtile.concatenate %offset dimension = 1 operand_sizes = [24]
+      : tensor<8xf32> {
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_dynamic_dimension(
+    %tile: tensor<?xf32>, %offset: index) -> tensor<?xf32> {
+  // expected-error@+1 {{result dimension 0 must be a positive static size, got 'tensor<?xf32>'}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24]
+      : tensor<?xf32> {
+    xtile.yield %tile : tensor<?xf32>
+  }
+  return %0 : tensor<?xf32>
+}
+
+// -----
+
+func.func @concatenate_non_positive_stride(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{stride must be positive, got 0}}
+  %0 = xtile.concatenate %offset dimension = 0 operand_sizes = [24]
+      <{stride = 0 : i64}> : tensor<8xf32> {
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}

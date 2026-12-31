@@ -20,10 +20,8 @@ limitations under the License.
 #endif  // !defined(_WIN32)
 
 #include <cstdint>
-#include <memory>
-#include <optional>
+#include <cstdlib>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -31,6 +29,7 @@ limitations under the License.
 #include "absl/base/attributes.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -39,31 +38,20 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/AsmParser/Parser.h"
 #include "llvm/BinaryFormat/ELF.h"
-#include "llvm/IR/LLVMContext.h"
-#include "llvm/IR/LegacyPassManager.h"
-#include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/ELF.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ELFTypes.h"
 #include "llvm/Object/ObjectFile.h"
-#include "llvm/Support/CodeGen.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBufferRef.h"
-#include "llvm/Support/SourceMgr.h"
-#include "llvm/Support/raw_ostream.h"
-#include "llvm/Target/TargetMachine.h"
-#include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/codegen/builtin_symbols.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
-#include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
-#include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/cpu/codegen/shared_object_test_util.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/tsl/platform/env.h"
 
@@ -159,73 +147,6 @@ bool IsLlvmTargetAvailable(absl::string_view triple) {
   std::string error;
   return llvm::TargetRegistry::lookupTarget(
              llvm::Triple(llvm::StringRef(triple)), error) != nullptr;
-}
-
-// Compiles textual LLVM IR to an ELF object for `target_triple`, as PIC with
-// the small code model, or (if `pic` is false) with the JIT relocation and code
-// models (see `IrCompiler::InferTargetMachine`).
-absl::StatusOr<ObjFileProto> CompileIrToObject(absl::string_view llvm_ir,
-                                               absl::string_view target_triple,
-                                               bool pic = true,
-                                               bool msan = false) {
-  ABSL_ASSIGN_OR_RETURN(
-      std::unique_ptr<llvm::TargetMachine> target_machine,
-      IrCompiler::InferTargetMachine(
-          llvm::TargetOptions(), llvm::CodeGenOptLevel::Default,
-          TargetMachineOptions(target_triple, "", ""), /*msan_enabled=*/msan,
-          /*reloc_model=*/
-          pic ? std::optional(llvm::Reloc::PIC_) : std::nullopt,
-          /*code_model=*/
-          pic ? std::optional(llvm::CodeModel::Small) : std::nullopt));
-
-  llvm::LLVMContext context;
-  llvm::SMDiagnostic diagnostic;
-  std::unique_ptr<llvm::Module> module = llvm::parseAssemblyString(
-      llvm::StringRef(llvm_ir.data(), llvm_ir.size()), diagnostic, context);
-  if (module == nullptr) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Failed to parse LLVM IR: ", diagnostic.getMessage().str()));
-  }
-  module->setTargetTriple(llvm::Triple(llvm::StringRef(target_triple)));
-  module->setDataLayout(target_machine->createDataLayout());
-  if (pic) {
-    module->setPICLevel(llvm::PICLevel::SmallPIC);
-  }
-
-  ObjFileProto proto;
-  proto.set_name("test_object");
-  if (msan) {
-    SetModuleMemoryRegionName(*module, "test_object");
-    IrCompiler::Options options;
-    options.target_machine_options =
-        TargetMachineOptions(target_triple, "", "");
-    options.msan_enabled = true;
-    options.reloc_model = pic ? std::optional(llvm::Reloc::PIC_) : std::nullopt;
-    options.code_model =
-        pic ? std::optional(llvm::CodeModel::Small) : std::nullopt;
-    std::unique_ptr<IrCompiler> compiler =
-        IrCompiler::Create(llvm::TargetOptions(), std::move(options), {});
-    llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> obj =
-        (*compiler)(*module);
-    if (!obj) {
-      return absl::InternalError(llvm::toString(obj.takeError()));
-    }
-    proto.set_contents((*obj)->getBufferStart(), (*obj)->getBufferSize());
-    return proto;
-  }
-
-  llvm::SmallVector<char, 0> object;
-  llvm::raw_svector_ostream os(object);
-  llvm::legacy::PassManager pass_manager;
-  if (target_machine->addPassesToEmitFile(pass_manager, os, nullptr,
-                                          llvm::CodeGenFileType::ObjectFile)) {
-    return absl::InternalError(
-        absl::StrCat("Target ", target_triple, " can't emit object files"));
-  }
-  pass_manager.run(*module);
-
-  proto.set_contents(object.data(), object.size());
-  return proto;
 }
 
 constexpr absl::string_view kKernelIr = R"(
@@ -418,6 +339,35 @@ TEST_P(SharedObjectLinkerTest, NonRelocatableObjectIsError) {
                                /*allow_msan_symbols=*/false),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("not a relocatable ELF object")));
+}
+
+// Returns the raw bytes of each registered `llvm::Target`, since it doesn't
+// expose everything that can be registered (e.g. there's no `hasAsmPrinter`).
+std::vector<std::string> SnapshotLlvmTargets() {
+  std::vector<std::string> targets;
+  for (const llvm::Target& target : llvm::TargetRegistry::targets()) {
+    targets.emplace_back(reinterpret_cast<const char*>(&target),
+                         sizeof(target));
+  }
+  return targets;
+}
+
+// Runs in a subprocess, since only the first link in a process can change the
+// registered targets.
+TEST(SharedObjectLinkerDeathTest, LinkDoesNotRegisterLlvmTargets) {
+  EXPECT_EXIT(
+      {
+        const std::vector<std::string> targets_before = SnapshotLlvmTargets();
+        if (!IsLlvmTargetAvailable(kX86_64)) {
+          std::exit(0);
+        }
+        CHECK_OK(LinkSharedObject({}, {}, kX86_64,
+                                  /*allow_msan_symbols=*/false)
+                     .status());
+        CHECK(SnapshotLlvmTargets() == targets_before);
+        std::exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 INSTANTIATE_TEST_SUITE_P(Targets, SharedObjectLinkerTest,

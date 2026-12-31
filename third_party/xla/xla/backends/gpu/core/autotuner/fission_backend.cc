@@ -32,9 +32,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
@@ -44,6 +41,9 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -56,7 +56,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/primitive_util.h"
 #include "xla/service/compiler.h"
-#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -222,13 +221,11 @@ absl::StatusOr<std::unique_ptr<BackendConfig>> FissionBackend::GetDefaultConfig(
 }
 
 absl::Status FissionBackend::RunPriorityFusion(HloModule* module) const {
-  ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                   mlir_context_pool_->GetOrCreate());
   HloCostAnalysis::Options priority_fusion_options;
   priority_fusion_options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(
       /*thread_pool=*/nullptr, target_config().device_description, alias_info_,
-      priority_fusion_options, mlir_context->get());
+      priority_fusion_options, symbolic_expr_context_pool_);
   return priority_fusion.Run(module).status();
 }
 
@@ -303,17 +300,13 @@ absl::StatusOr<absl::Duration> FissionBackend::EstimateFissionPrologueEpilogue(
   ABSL_RETURN_IF_ERROR(fissioned_and_rewritten_module->entry_computation()->Accept(
       &cost_analysis));
 
-  ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                   mlir_context_pool_->GetOrCreate());
-
   HloFusionAnalysisCache fusion_analysis_cache{device_info};
   CombinedGpuPerformanceModel performance_model{
-      device_info, fusion_analysis_cache, **mlir_context,
-      HloCostAnalysis::DefaultShapeSize,
+      device_info, fusion_analysis_cache, HloCostAnalysis::DefaultShapeSize,
       /*enable_same_shape_multi_output_fusion=*/
       debug_options()
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-      mlir_context_pool_};
+      symbolic_expr_context_pool_};
 
   absl::Duration total_exec_time = absl::ZeroDuration();
 

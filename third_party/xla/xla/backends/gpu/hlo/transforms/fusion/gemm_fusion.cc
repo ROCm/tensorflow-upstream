@@ -40,20 +40,22 @@ limitations under the License.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/core/autotuner/triton/triton_configs.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/bitcast_utils.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/shape_tracker.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -67,8 +69,6 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/map_util.h"
 #include "xla/primitive_util.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -146,6 +146,33 @@ const HloInstruction* SkipBitcasts(const HloInstruction* hlo) {
   return hlo;
 }
 
+// Number of users of `hlo`, not counting the root tuple of its computation,
+// which only passes the buffer through (loop-carried values in loop bodies).
+int64_t UserCountIgnoringRootTuple(const HloInstruction* hlo) {
+  const HloInstruction* root = hlo->parent()->root_instruction();
+  return absl::c_count_if(hlo->users(), [&](const HloInstruction* user) {
+    return user != root || user->opcode() != HloOpcode::kTuple;
+  });
+}
+
+// Tells if `operand` reads a buffer that already exists (a parameter, a
+// constant, or a tuple element of a parameter, as in loop bodies) through
+// bitcasts, reshapes and dynamic slices, all of which GemmFusion fuses anyway.
+// Every instruction on the way must have a single user.
+bool IsSingleUserBufferRead(const HloInstruction* operand) {
+  while (operand->user_count() == 1 &&
+         HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape,
+                          HloOpcode::kDynamicSlice>(operand)) {
+    operand = operand->operand(0);
+  }
+  if (HloPredicateIsOp<HloOpcode::kParameter, HloOpcode::kConstant>(operand)) {
+    return operand->user_count() == 1;
+  }
+  return operand->opcode() == HloOpcode::kGetTupleElement &&
+         operand->operand(0)->opcode() == HloOpcode::kParameter &&
+         UserCountIgnoringRootTuple(operand) == 1;
+}
+
 // Tells that fusing an instruction as an input is efficient.
 bool IsInputWorthFusing(const HloInstruction& hlo) {
   std::optional<int64_t> input_minus_output_bytes = InputMinusOutputBytes(hlo);
@@ -197,7 +224,7 @@ bool IsInputWorthFusing(const HloInstruction& hlo) {
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(0))) &&
            IsInputWorthFusing(*SkipBitcasts(hlo.operand(1)));
   }
-  return hlo_query::AllOperandsAreParametersOrConstantsWithSingleUser(hlo);
+  return absl::c_all_of(hlo.operands(), IsSingleUserBufferRead);
 }
 
 // Tells that fusing an instruction as an output is efficient.
@@ -732,7 +759,8 @@ absl::Status RemoveEdgeBitcasts(HloInstruction* fusion,
 // that we know they will be divisiable by 2. Specifically, extract the
 // variables for block_m, block_n, block_k.
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> BuildEvenBlockSizeReplacements(
-    const TiledHloInstruction& tiled_dot, mlir::MLIRContext& mlir_context) {
+    const TiledHloInstruction& tiled_dot,
+    SymbolicExprContext& symbolic_expr_context) {
   const DotDimensionNumbers& dim_numbers =
       tiled_dot.hlo()->dot_dimension_numbers();
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> even_variable_replacements;
@@ -743,7 +771,7 @@ llvm::DenseMap<SymbolicExpr, SymbolicExpr> BuildEvenBlockSizeReplacements(
         << "Expected exactly one tiling variable for non-batch dot dimension: "
         << dim_tile.size.ToString();
     VariableID var = *vars.begin();
-    SymbolicExpr var_expr = CreateSymbolicVariable(var, &mlir_context);
+    SymbolicExpr var_expr = CreateSymbolicVariable(var, &symbolic_expr_context);
     even_variable_replacements[var_expr] = var_expr * 2;
   };
 
@@ -809,8 +837,10 @@ bool AnyInstructionHasUntileableS4MinorDimension(
 // fusion.
 // TODO(b/514309966): Fix tiling to handle this case and remove this check.
 FusionDecision CanUnpackS4ParametersInFusion(
-    const HloFusionAdaptor& fusion_adaptor, mlir::MLIRContext& mlir_context) {
-  auto tiling_space = TilingSpace::Create(fusion_adaptor, &mlir_context);
+    const HloFusionAdaptor& fusion_adaptor,
+    SymbolicExprContext& symbolic_expr_context) {
+  absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
+      TilingSpace::Create(fusion_adaptor, &symbolic_expr_context);
   if (!tiling_space.ok()) {
     return FusionDecision::Forbid(tiling_space.status().message());
   }
@@ -829,7 +859,7 @@ FusionDecision CanUnpackS4ParametersInFusion(
   const TiledHloInstruction* tiled_dot = tiled_computation->roots()[0];
 
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map =
-      BuildEvenBlockSizeReplacements(*tiled_dot, mlir_context);
+      BuildEvenBlockSizeReplacements(*tiled_dot, symbolic_expr_context);
 
   // Parameters may live at any nesting level: inside the dot's region, or
   // hoisted out of it if their tile does not depend on the contracting loop.
@@ -842,10 +872,11 @@ FusionDecision CanUnpackS4ParametersInFusion(
   return FusionDecision::Allow();
 }
 
-FusionDecision CanTile(mlir::MLIRContext& mlir_context,
+FusionDecision CanTile(SymbolicExprContext& symbolic_expr_context,
                        const HloFusionAdaptor& fusion,
                        const se::DeviceDescription& device_description) {
-  auto ts = TilingSpace::Create(fusion, &mlir_context);
+  absl::StatusOr<std::unique_ptr<TilingSpace>> ts =
+      TilingSpace::Create(fusion, &symbolic_expr_context);
   if (!ts.ok()) {
     return FusionDecision::Forbid(
         absl::StrCat("Failed to create tiling space: ", ts.status().message()));
@@ -873,7 +904,7 @@ FusionDecision CanTile(mlir::MLIRContext& mlir_context,
        GetDefaultTritonConfigs(device_description.gpu_compute_capability())) {
     absl::StatusOr<xtile::BlockLevelParameters> params =
         FindBlockLevelParameters(fusion, &dot->instruction(), config,
-                                 &mlir_context, device_description);
+                                 &symbolic_expr_context, device_description);
     if (params.ok()) {
       return FusionDecision::Allow();
     }
@@ -883,7 +914,7 @@ FusionDecision CanTile(mlir::MLIRContext& mlir_context,
 }
 
 // Returns true if fusing `producer` into `consumer` is possible and supported.
-FusionDecision CanFuse(mlir::MLIRContext& mlir_context,
+FusionDecision CanFuse(SymbolicExprContext& symbolic_expr_context,
                        HloInstruction* producer, HloInstruction* consumer,
                        const se::DeviceDescription& device_description) {
   // If the candidate is not a user of the fusion, we have already fused the
@@ -895,7 +926,7 @@ FusionDecision CanFuse(mlir::MLIRContext& mlir_context,
   if (HloPredicateIsOp<HloOpcode::kParameter>(producer)) {
     return FusionDecision::Forbid("Cannot fuse parameter.");
   }
-  return CanTile(mlir_context,
+  return CanTile(symbolic_expr_context,
                  *HloFusionAdaptor::ForProducerConsumer(producer, consumer),
                  device_description);
 }
@@ -963,6 +994,14 @@ FusionDecision ShouldFuseConcat(const HloInstruction& concat,
   return FusionDecision::Allow();
 }
 
+// Returns the index of the last non-unit dimension in `dims`, or -1 if all
+// dimensions have size 1.
+int64_t MinorMostNonUnitDim(absl::Span<const int64_t> dims) {
+  return dims.rend() - 1 -
+         std::find_if(dims.rbegin(), dims.rend(),
+                      [](int64_t size) { return size != 1; });
+}
+
 // Returns true if the specified dimensions map to the parameter such that their
 // minor-most physical dimension has stride 1 and a size that is at least 16
 // bytes (128 bits) and 16-byte aligned for vectorized and coalesced memory
@@ -977,10 +1016,7 @@ bool HasCoalescedMinorDimension(const ShapeTracker& physical_tracker,
   }
 
   const Shape& physical_shape = physical_tracker.output_shape();
-  absl::Span<const int64_t> physical_dims = physical_shape.dimensions();
-  int64_t minor_dim = physical_dims.rend() - 1 -
-                      std::find_if(physical_dims.rbegin(), physical_dims.rend(),
-                                   [](int64_t size) { return size != 1; });
+  int64_t minor_dim = MinorMostNonUnitDim(physical_shape.dimensions());
   if (minor_dim < 0 || !absl::c_linear_search(*mapped_dims, minor_dim)) {
     return false;
   }
@@ -988,6 +1024,35 @@ bool HasCoalescedMinorDimension(const ShapeTracker& physical_tracker,
   int64_t minor_bits = physical_shape.dimensions(minor_dim) *
                        primitive_util::BitWidth(physical_shape.element_type());
   return minor_bits >= 128 && minor_bits % 128 == 0;
+}
+
+// Checks whether the batch dimensions in `physical_tracker` (whose output shape
+// is in physical major-to-minor order) are compatible with Triton GEMM tiling.
+// Each batch dimension is tiled to size 1, so batch dimensions do not need to
+// be physically adjacent to each other as long as they are not merged with
+// non-batch dimensions and no non-unit batch dimension is the minor-most
+// physical dimension (unless all batch dimensions form a single contiguous
+// block, e.g. for broadcasted scale tensors).
+FusionDecision CheckBatchDimsForTransposeFusion(
+    const ShapeTracker& physical_tracker, absl::Span<const int64_t> batch) {
+  if (batch.empty()) {
+    return FusionDecision::Allow();
+  }
+  std::optional<std::vector<int64_t>> mapped_batch =
+      physical_tracker.MapInputDimensionsToOutputUnordered(batch);
+  if (!mapped_batch.has_value()) {
+    return FusionDecision::Forbid("Batch dimension splits other dimensions.");
+  }
+  int64_t minor_dim =
+      MinorMostNonUnitDim(physical_tracker.output_shape().dimensions());
+  if (minor_dim < 0 || !absl::c_linear_search(*mapped_batch, minor_dim)) {
+    return FusionDecision::Allow();
+  }
+  if (physical_tracker.MapsToOneStride(batch, /*allow_swaps=*/true)) {
+    return FusionDecision::Allow();
+  }
+  return FusionDecision::Forbid(
+      "Minor-most physical dimension is a batch dimension.");
 }
 
 // Returns true if the producer of `transpose` is going to be emitted by a
@@ -1041,8 +1106,10 @@ FusionDecision ShouldFuseTranspose(const HloInstruction& transpose,
     return FusionDecision::Forbid(
         "Contracting dimension has non-contiguous section.");
   }
-  if (!inverted_tracker->MapsToOneStride(batch, /*allow_swaps=*/true)) {
-    return FusionDecision::Forbid("Batch dimension splits other dimensions.");
+  if (FusionDecision batch_decision =
+          CheckBatchDimsForTransposeFusion(*inverted_tracker, batch);
+      !batch_decision.IsAllowed()) {
+    return batch_decision;
   }
   if (operand_index == 1 &&
       !inverted_tracker->MapsToOneStride(non_contracting) &&
@@ -1192,7 +1259,12 @@ FusionDecision ShouldFuseUserTranspose(const HloInstruction& transpose,
     return FusionDecision::Forbid("Failed to apply transpose output layout.");
   }
 
-  for (auto& dim : {batch_dims, lhs_nc_dims, rhs_nc_dims}) {
+  if (FusionDecision batch_decision =
+          CheckBatchDimsForTransposeFusion(transpose_tracker, batch_dims);
+      !batch_decision.IsAllowed()) {
+    return batch_decision;
+  }
+  for (auto& dim : {lhs_nc_dims, rhs_nc_dims}) {
     if (!dim.empty() &&
         !transpose_tracker.MapsToOneStride(dim, /*allow_swaps=*/true)) {
       return FusionDecision::Forbid("Dimension has non-contiguous section.");
@@ -1279,7 +1351,7 @@ FusionDecision ShouldFuseUser(const HloInstruction* user,
 
 // Attempts to fuse all candidates and their operands into the fusion.
 absl::Status FuseOperandsBFS(
-    mlir::MLIRContext& mlir_context, FusionSearchSpace& search_space,
+    SymbolicExprContext& symbolic_expr_context, FusionSearchSpace& search_space,
     std::queue<std::pair<HloInstruction*, std::optional<TrackerInfo>>>& queue,
     HloInstruction* fusion) {
   while (!queue.empty()) {
@@ -1307,8 +1379,9 @@ absl::Status FuseOperandsBFS(
               << " due to profitability decision: " << decision.Explain();
       continue;
     }
-    if (FusionDecision decision = CanFuse(mlir_context, candidate, fusion,
-                                          search_space.device_description());
+    if (FusionDecision decision =
+            CanFuse(symbolic_expr_context, candidate, fusion,
+                    search_space.device_description());
         !decision.IsAllowed()) {
       VLOG(5) << "Not fusing operand: " << candidate->ToString()
               << " due to tileability decision: " << decision.Explain();
@@ -1333,7 +1406,7 @@ absl::Status FuseOperandsBFS(
 // then it will also attempt to fuse its operands. Returns the new fusion as the
 // only way to fuse a user is to create a new fusion.
 absl::StatusOr<HloInstruction*> FuseUserAndOperands(
-    mlir::MLIRContext& mlir_context, FusionSearchSpace& search_space,
+    SymbolicExprContext& symbolic_expr_context, FusionSearchSpace& search_space,
     HloInstruction* fusion, HloInstruction* user) {
   int64_t operand_count = fusion->operand_count();
   HloInstruction* new_fusion =
@@ -1348,8 +1421,8 @@ absl::StatusOr<HloInstruction*> FuseUserAndOperands(
     for (HloInstruction* operand : new_fusion->operands()) {
       queue.push({operand, std::nullopt});
     }
-    ABSL_RETURN_IF_ERROR(
-        FuseOperandsBFS(mlir_context, search_space, queue, new_fusion));
+    ABSL_RETURN_IF_ERROR(FuseOperandsBFS(symbolic_expr_context, search_space, queue,
+                                    new_fusion));
   }
   return new_fusion;
 }
@@ -1396,8 +1469,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
   HloInstruction* original_dot = fusion_search_space.original_dot();
   HloInstruction* dot =
       fusion_search_space.original_to_fused().at(original_dot);
-  mlir::MLIRContext mlir_context;
-  if (!CanTile(mlir_context, *HloFusionAdaptor::ForInstruction(dot),
+  SymbolicExprContext symbolic_expr_context;
+  if (!CanTile(symbolic_expr_context, *HloFusionAdaptor::ForInstruction(dot),
                device_description)) {
     return FusionDecision::Forbid("Cannot tile the dot instruction.");
   }
@@ -1429,8 +1502,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
   HloInstruction* original_output = original_dot;
 
   // BFS of operands until we cannot tile.
-  ABSL_RETURN_IF_ERROR(
-      FuseOperandsBFS(mlir_context, fusion_search_space, queue, fusion));
+  ABSL_RETURN_IF_ERROR(FuseOperandsBFS(symbolic_expr_context, fusion_search_space,
+                                  queue, fusion));
 
   bool prologue_has_s4 = absl::c_any_of(
       fusion->fused_instructions_computation()->parameter_instructions(),
@@ -1440,7 +1513,7 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
   // Before creating the epilogue, check if we can tile the dot's S4 prologue.
   if (prologue_has_s4) {
     if (FusionDecision decision = CanUnpackS4ParametersInFusion(
-            *HloFusionAdaptor::ForInstruction(fusion), mlir_context);
+            *HloFusionAdaptor::ForInstruction(fusion), symbolic_expr_context);
         !decision.IsAllowed()) {
       return decision;
     }
@@ -1475,7 +1548,7 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
       break;
     }
     if (FusionDecision decision =
-            CanFuse(mlir_context, fusion, user, device_description);
+            CanFuse(symbolic_expr_context, fusion, user, device_description);
         !decision.IsAllowed()) {
       VLOG(5) << "Not fusing user: " << user->ToString()
               << " due to tileability decision: " << decision.Explain();
@@ -1484,8 +1557,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
     VLOG(5) << "Fusing user into epilogue: " << user->ToString();
     epilogue_tracker = ComputeUserTracker(user, std::move(epilogue_tracker));
     ABSL_ASSIGN_OR_RETURN(
-        fusion,
-        FuseUserAndOperands(mlir_context, fusion_search_space, fusion, user));
+        fusion, FuseUserAndOperands(symbolic_expr_context, fusion_search_space,
+                                    fusion, user));
     original_output = original_user;
   }
 

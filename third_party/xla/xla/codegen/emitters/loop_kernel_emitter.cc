@@ -49,10 +49,12 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -77,7 +79,7 @@ LoopFusionKernelEmitter::LoopFusionKernelEmitter(
     const HloFusionSpec& fusion_spec, const BufferAssignment* buffer_assignment,
     KernelArguments::BufferAlignment buffer_alignment,
     WorkDimensions work_dimensions, absl::string_view entry_function_name,
-    BackendKind backend_kind)
+    BackendKind backend_kind, KernelArguments::Options kernel_arguments_options)
     : mlir_context_(mlir_context),
       fusion_(fusion),
       fusion_spec_(fusion_spec),
@@ -85,7 +87,8 @@ LoopFusionKernelEmitter::LoopFusionKernelEmitter(
       buffer_alignment_(std::move(buffer_alignment)),
       work_dimensions_(std::move(work_dimensions)),
       entry_function_name_(entry_function_name),
-      backend_kind_(backend_kind) {}
+      backend_kind_(backend_kind),
+      kernel_arguments_options_(kernel_arguments_options) {}
 
 absl::StatusOr<LoopFusionKernelEmitter::KernelDefinition>
 LoopFusionKernelEmitter::EmitKernelDefinition() {
@@ -97,10 +100,10 @@ LoopFusionKernelEmitter::EmitKernelDefinition() {
   bool force_64_bit = backend_kind_ == BackendKind::kCpu;
   emitters::SetIndexDataLayout(*module, fusion_, force_64_bit);
 
-  ABSL_ASSIGN_OR_RETURN(
-      mlir::func::FuncOp entry_func,
-      emitters::EmitKernelApi(*module, fusion_, buffer_assignment_,
-                              buffer_alignment_, entry_function_name_));
+  ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
+                   emitters::EmitKernelApi(
+                       *module, fusion_, buffer_assignment_, buffer_alignment_,
+                       entry_function_name_, kernel_arguments_options_));
   SetBackendKind(&mlir_context_, entry_func, backend_kind_);
 
   // Loop emitters don't support epilogues.
@@ -112,9 +115,10 @@ LoopFusionKernelEmitter::EmitKernelDefinition() {
   ABSL_RETURN_IF_ERROR(
       EmitEntryFunction(computations, call_targets, entry_func, fusion_));
 
-  ABSL_ASSIGN_OR_RETURN(auto kernel_spec,
-                   GetKernelSpec(entry_function_name_, fusion_,
-                                 buffer_assignment_, work_dimensions_));
+  ABSL_ASSIGN_OR_RETURN(
+      auto kernel_spec,
+      GetKernelSpec(entry_function_name_, fusion_, buffer_assignment_,
+                    work_dimensions_, kernel_arguments_options_));
 
   return KernelDefinition(std::move(kernel_spec),
                           MlirKernelSource(std::move(module)));
@@ -122,12 +126,12 @@ LoopFusionKernelEmitter::EmitKernelDefinition() {
 
 IndexingMap LoopFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
     const WorkDimensions& work_dimensions, const Shape& root_shape,
-    MLIRContext* ctx) {
+    SymbolicExprContext* ctx) {
   return GetDefaultWorkItemIndexingMap(work_dimensions, root_shape, ctx);
 }
 
 IndexingMap LoopFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
-    MLIRContext* ctx) const {
+    SymbolicExprContext* ctx) const {
   return ComputeWorkItemIdToOutputIndexing(work_dimensions_,
                                            GetIndexingShape(fusion_spec_), ctx);
 }
@@ -148,7 +152,9 @@ absl::Status LoopFusionKernelEmitter::EmitEntryFunction(
   auto workgroup_ids =
       EmitWorkGroupIds(builder, work_dimensions_.num_work_groups);
 
-  auto indexing = ComputeWorkItemIdToOutputIndexing(&mlir_context_);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(&mlir_context_);
+  auto indexing = ComputeWorkItemIdToOutputIndexing(symbolic_expr_context);
 
   int num_inputs = fusion.fused_instructions_computation()->num_parameters();
   auto output_tensor_args =
@@ -183,7 +189,8 @@ absl::Status LoopFusionKernelEmitter::EmitEntryFunction(
     for (auto [root_shape, tensor, value] :
          llvm::zip(result_shapes, output_tensors, result_scalars)) {
       llvm::SmallVector<mlir::Value> output_indices = emitters::ApplyIndexing(
-          GetBitcastMap(*result_shapes.front(), *root_shape, &mlir_context_),
+          GetBitcastMap(*result_shapes.front(), *root_shape,
+                        symbolic_expr_context),
           map_results, {}, nested_b);
       result_tensors.push_back(nested_b.create<mlir::tensor::InsertOp>(
           value, tensor, output_indices));

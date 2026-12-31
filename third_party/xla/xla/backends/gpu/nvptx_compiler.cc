@@ -45,7 +45,6 @@ limitations under the License.
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -65,7 +64,9 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/cudnn_simplify_padding.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_cudnn_support.h"
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
+#include "xla/backends/gpu/target_lowering/nvptx_compilation_target.h"
 #include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -86,7 +87,6 @@ limitations under the License.
 #include "xla/service/decision.h"
 #include "xla/service/dump.h"
 #include "xla/service/float_support.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_module_config.h"
@@ -276,7 +276,7 @@ absl::Status NVPTXCompiler::OptimizeHloPostLayoutAssignment(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
     const CompileOptions& options, const GpuTopology& gpu_topology,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
-    CompilationStats* compilation_stats, mlir::MLIRContext* mlir_context) {
+    CompilationStats* compilation_stats) {
   // This needs to run before GemmRewriter, which is part of
   // OptimizeHloPostLayoutAssignment().
   const GpuTargetConfig& gpu_target_config = gpu_topology.gpu_target_config();
@@ -306,7 +306,7 @@ absl::Status NVPTXCompiler::OptimizeHloPostLayoutAssignment(
 
   ABSL_RETURN_IF_ERROR(GpuCompiler::OptimizeHloPostLayoutAssignment(
       hlo_module, stream_exec, options, gpu_topology, alias_info, thread_pool,
-      compilation_stats, mlir_context));
+      compilation_stats));
 
   HloPassPipeline post_pipeline("nvptx post-layout_assignment part 2",
                                 compilation_stats);
@@ -327,7 +327,6 @@ absl::Status NVPTXCompiler::AddConfigAssignerPass(
     tsl::thread::ThreadPool* thread_pool,
     stream_executor::StreamExecutor* stream_executor,
     const GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     const MultiProcessKeyValueStore& key_value_store) {
   // Rewrite FP8 cuDNN conv fusions to BF16 when cuDNN has no FP8 plans for
@@ -337,7 +336,7 @@ absl::Status NVPTXCompiler::AddConfigAssignerPass(
   pipeline->AddPass<ConvFp8Fallback>(target_config->device_description);
   return GpuCompiler::AddConfigAssignerPass(
       pipeline, hlo_module, gpu_version, options, thread_pool, stream_executor,
-      target_config, alias_info, mlir_context, shape_size_fn, key_value_store);
+      target_config, alias_info, shape_size_fn, key_value_store);
 }
 
 absl::Status NVPTXCompiler::RunCudnnCompilerPasses(

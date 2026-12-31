@@ -14,15 +14,21 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <numeric>
+#include <optional>
 #include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
@@ -38,13 +44,18 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
@@ -415,6 +426,1149 @@ class XTileExtractToTriton
   }
 };
 
+// Broadcasts a tensor whose axes correspond to `present_axes` (sorted) up to
+// `target_shape` by inserting unit dimensions and calling `tt.broadcast`.
+mlir::Value ExpandAndBroadcastToShape(mlir::PatternRewriter& rewriter,
+                                      mlir::Location loc, mlir::Value val,
+                                      llvm::ArrayRef<int64_t> present_axes,
+                                      llvm::ArrayRef<int64_t> target_shape) {
+  auto tensor_type = mlir::cast<mlir::RankedTensorType>(val.getType());
+  llvm::SmallDenseSet<int64_t, 4> present(present_axes.begin(),
+                                          present_axes.end());
+  for (int64_t axis = 0; axis < static_cast<int64_t>(target_shape.size());
+       ++axis) {
+    if (!present.contains(axis)) {
+      val = ttir::ExpandDimsOp::create(rewriter, loc, val, axis);
+    }
+  }
+  auto target_type =
+      mlir::RankedTensorType::get(target_shape, tensor_type.getElementType());
+  if (val.getType() != target_type) {
+    val = ttir::BroadcastOp::create(rewriter, loc, target_type, val);
+  }
+  return val;
+}
+
+mlir::Value MakeIntTensorConstant(mlir::PatternRewriter& rewriter,
+                                  mlir::Location loc,
+                                  llvm::ArrayRef<int64_t> shape,
+                                  mlir::IntegerType idx_type, int64_t value) {
+  auto tensor_type = mlir::RankedTensorType::get(shape, idx_type);
+  return arith::ConstantOp::create(
+      rewriter, loc,
+      mlir::DenseElementsAttr::get(tensor_type,
+                                   rewriter.getIntegerAttr(idx_type, value)));
+}
+
+mlir::Value MakeStridedRange(mlir::PatternRewriter& rewriter,
+                             mlir::Location loc, int64_t size, int64_t stride,
+                             mlir::IntegerType idx_type) {
+  auto range_i32_type =
+      mlir::RankedTensorType::get({size}, rewriter.getI32Type());
+  mlir::Value range =
+      ttir::MakeRangeOp::create(rewriter, loc, range_i32_type, 0, size);
+  if (idx_type.getWidth() == 64) {
+    auto range_i64_type =
+        mlir::RankedTensorType::get({size}, rewriter.getI64Type());
+    range = arith::ExtSIOp::create(rewriter, loc, range_i64_type, range);
+  }
+  if (stride != 1) {
+    mlir::Value stride_vec =
+        MakeIntTensorConstant(rewriter, loc, {size}, idx_type, stride);
+    range = arith::MulIOp::create(rewriter, loc, range, stride_vec);
+  }
+  return range;
+}
+
+mlir::Value CastIntTensor(mlir::OpBuilder& b, mlir::Location loc,
+                          mlir::Value val, mlir::IntegerType idx_type) {
+  auto tensor_type = mlir::cast<mlir::RankedTensorType>(val.getType());
+  if (tensor_type.getElementType() == idx_type) {
+    return val;
+  }
+  auto cast_type = tensor_type.clone(idx_type);
+  if (tensor_type.getElementTypeBitWidth() < idx_type.getWidth()) {
+    return arith::ExtSIOp::create(b, loc, cast_type, val);
+  }
+  return arith::TruncIOp::create(b, loc, cast_type, val);
+}
+
+mlir::Value BroadcastOffsetToResultShape(mlir::PatternRewriter& rewriter,
+                                         mlir::Location loc, mlir::Value off,
+                                         llvm::ArrayRef<int64_t> mapped_axes,
+                                         llvm::ArrayRef<int64_t> result_shape,
+                                         mlir::IntegerType idx_type) {
+  if (off.getType().isIndex()) {
+    auto idx_tensor_type = mlir::RankedTensorType::get(result_shape, idx_type);
+    mlir::Value scalar_idx =
+        arith::IndexCastOp::create(rewriter, loc, idx_type, off);
+    return ttir::SplatOp::create(rewriter, loc, idx_tensor_type, scalar_idx);
+  }
+  off = CastIntTensor(rewriter, loc, off, idx_type);
+  return ExpandAndBroadcastToShape(rewriter, loc, off, mapped_axes,
+                                   result_shape);
+}
+
+mlir::Value BuildDimCoord(mlir::PatternRewriter& rewriter, xtile::GatherOp op,
+                          int64_t source_dim,
+                          llvm::ArrayRef<int64_t> mapped_axes,
+                          mlir::IntegerType idx_type) {
+  mlir::Location loc = op.getLoc();
+  llvm::ArrayRef<int64_t> batch_shape = op.getBatchShape();
+  llvm::ArrayRef<int64_t> result_shape = op.getType().getShape();
+  llvm::ArrayRef<int64_t> window_dims = op.getWindowDims();
+  llvm::ArrayRef<int64_t> window_steps = op.getWindowSteps();
+  const int64_t tile_size = op.getTileShape()[source_dim];
+  const int64_t tile_stride = op.getStrides()[source_dim];
+  const int64_t tile_axis = batch_shape.size() + source_dim;
+
+  mlir::Value coord =
+      BroadcastOffsetToResultShape(rewriter, loc, op.getOffsets()[source_dim],
+                                   mapped_axes, result_shape, idx_type);
+  if (tile_size > 1) {
+    mlir::Value range =
+        MakeStridedRange(rewriter, loc, tile_size, tile_stride, idx_type);
+    mlir::Value bcast_range = ExpandAndBroadcastToShape(
+        rewriter, loc, range, {tile_axis}, result_shape);
+    coord = arith::AddIOp::create(rewriter, loc, coord, bcast_range);
+  }
+  for (int64_t k = 0; k < static_cast<int64_t>(window_dims.size()); ++k) {
+    if (window_dims[k] != source_dim) {
+      continue;
+    }
+    mlir::Value win_range = MakeStridedRange(rewriter, loc, batch_shape[k],
+                                             window_steps[k], idx_type);
+    mlir::Value bcast_win =
+        ExpandAndBroadcastToShape(rewriter, loc, win_range, {k}, result_shape);
+    coord = arith::AddIOp::create(rewriter, loc, coord, bcast_win);
+  }
+  return coord;
+}
+
+// Masks padded batch lanes (`b[k] >= batch_bounds[k]`) into `mask` (which may
+// be null) using `i32` range comparisons.
+mlir::Value ApplyBatchBoundMasks(mlir::PatternRewriter& rewriter,
+                                 xtile::GatherOp op, mlir::Value mask) {
+  mlir::Location loc = op.getLoc();
+  mlir::IntegerType i32_type = rewriter.getI32Type();
+  llvm::ArrayRef<int64_t> batch_shape = op.getBatchShape();
+  llvm::ArrayRef<int64_t> batch_bounds = op.getBatchBounds();
+  llvm::ArrayRef<int64_t> result_shape = op.getType().getShape();
+  for (int64_t k = 0; k < static_cast<int64_t>(batch_shape.size()); ++k) {
+    if (batch_bounds[k] >= batch_shape[k]) {
+      continue;
+    }
+    mlir::Value b_range =
+        MakeStridedRange(rewriter, loc, batch_shape[k], /*stride=*/1, i32_type);
+    mlir::Value ub_vec = MakeIntTensorConstant(rewriter, loc, {batch_shape[k]},
+                                               i32_type, batch_bounds[k]);
+    mlir::Value b_mask = arith::CmpIOp::create(
+        rewriter, loc, arith::CmpIPredicate::slt, b_range, ub_vec);
+    mlir::Value bcast_mask =
+        ExpandAndBroadcastToShape(rewriter, loc, b_mask, {k}, result_shape);
+    mask =
+        mask
+            ? arith::AndIOp::create(rewriter, loc, mask, bcast_mask).getResult()
+            : bcast_mask;
+  }
+  return mask;
+}
+
+// Computes element strides for `buffer_shape` ordered by `minor_to_major`.
+SmallVector<int64_t> ComputeMemrefStrides(
+    llvm::ArrayRef<int64_t> buffer_shape,
+    llvm::ArrayRef<int64_t> minor_to_major) {
+  SmallVector<int64_t> memref_strides(buffer_shape.size(), 1);
+  int64_t running_stride = 1;
+  for (int64_t dim : minor_to_major) {
+    memref_strides[dim] = running_stride;
+    running_stride *= buffer_shape[dim];
+  }
+  return memref_strides;
+}
+
+// Builds per-element pointer and validity-mask tensors of `op.getType()` shape
+// for `op`, masking out-of-bounds source coordinates and `b[k] >=
+// batch_bounds[k]`. Returns `{ptrs, mask}`.
+std::pair<mlir::Value, mlir::Value> BuildGatherPointersAndMask(
+    mlir::PatternRewriter& rewriter, xtile::GatherOp op,
+    llvm::ArrayRef<int64_t> minor_to_major) {
+  mlir::Location loc = op.getLoc();
+  mlir::MemRefType buffer_type = op.getSource().getType();
+  llvm::ArrayRef<int64_t> buffer_shape = buffer_type.getShape();
+  llvm::ArrayRef<int64_t> result_shape = op.getType().getShape();
+  const int64_t buffer_rank = buffer_type.getRank();
+
+  SmallVector<int64_t> memref_strides =
+      ComputeMemrefStrides(buffer_shape, minor_to_major);
+  // Perform coordinate and bounds arithmetic in i64 (matching
+  // `CreateTensorOfPointersAndMask`) so scalar `index` offsets and 64-bit
+  // strides/steps cannot truncate before bounds checks.
+  mlir::IntegerType idx_type = rewriter.getI64Type();
+  auto mask_tensor_type =
+      mlir::RankedTensorType::get(result_shape, rewriter.getI1Type());
+
+  mlir::Value linear_offset =
+      MakeIntTensorConstant(rewriter, loc, result_shape, idx_type, 0);
+  mlir::Value combined_mask = arith::ConstantOp::create(
+      rewriter, loc, mlir::DenseElementsAttr::get(mask_tensor_type, true));
+
+  int64_t cursor = 0;
+  for (int64_t d = 0; d < buffer_rank; ++d) {
+    llvm::ArrayRef<int64_t> mapped_axes;
+    if (auto off_tt = mlir::dyn_cast<mlir::RankedTensorType>(
+            op.getOffsets()[d].getType())) {
+      int64_t rank = off_tt.getRank();
+      mapped_axes = op.getIndexBatchDims().slice(cursor, rank);
+      cursor += rank;
+    }
+    mlir::Value coord = BuildDimCoord(rewriter, op, d, mapped_axes, idx_type);
+    mlir::Value ge_zero = arith::CmpIOp::create(
+        rewriter, loc, arith::CmpIPredicate::sge, coord,
+        MakeIntTensorConstant(rewriter, loc, result_shape, idx_type, 0));
+    mlir::Value lt_bound =
+        arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::slt, coord,
+                              MakeIntTensorConstant(rewriter, loc, result_shape,
+                                                    idx_type, buffer_shape[d]));
+    combined_mask = arith::AndIOp::create(
+        rewriter, loc, combined_mask,
+        arith::AndIOp::create(rewriter, loc, ge_zero, lt_bound));
+
+    mlir::Value term =
+        memref_strides[d] == 1
+            ? coord
+            : arith::MulIOp::create(
+                  rewriter, loc, coord,
+                  MakeIntTensorConstant(rewriter, loc, result_shape, idx_type,
+                                        memref_strides[d]))
+                  .getResult();
+    linear_offset = arith::AddIOp::create(rewriter, loc, linear_offset, term);
+  }
+
+  combined_mask = ApplyBatchBoundMasks(rewriter, op, combined_mask);
+
+  mlir::Value base_ptr = CreateMemrefToPtr(rewriter, op.getSource());
+  auto ptr_tensor_type =
+      mlir::RankedTensorType::get(result_shape, base_ptr.getType());
+  mlir::Value ptr_splat =
+      ttir::SplatOp::create(rewriter, loc, ptr_tensor_type, base_ptr);
+  mlir::Value ptrs = ttir::AddPtrOp::create(rewriter, loc, ptr_tensor_type,
+                                            ptr_splat, linear_offset);
+  return {ptrs, combined_mask};
+}
+
+struct WindowBboxPlan {
+  SmallVector<int64_t> bbox_shape;
+  SmallVector<int64_t> bbox_strides;
+  SmallVector<int64_t> out_steps;
+  SmallVector<int64_t> win_steps;
+  SmallVector<std::optional<int64_t>> dim_to_window_axis;
+};
+
+// Returns a bounding-box plan for pure windowed `xtile.gather` (all scalar
+// offsets, distinct window dims, and bounding box within `kMaxBboxElements`),
+// or `std::nullopt` to fall back to pointer-tensor `tt.load`.
+std::optional<WindowBboxPlan> TryComputeWindowBboxPlan(xtile::GatherOp op) {
+  constexpr int64_t kMaxBboxElements = 65536;
+  llvm::ArrayRef<int64_t> batch_shape = op.getBatchShape();
+  llvm::ArrayRef<int64_t> window_dims = op.getWindowDims();
+  if (window_dims.size() != batch_shape.size() ||
+      !llvm::all_of(op.getOffsets(),
+                    [](mlir::Value off) { return off.getType().isIndex(); })) {
+    return std::nullopt;
+  }
+  const int64_t source_rank = op.getSource().getType().getRank();
+  WindowBboxPlan plan;
+  plan.bbox_shape.resize(source_rank);
+  plan.bbox_strides.resize(source_rank);
+  plan.out_steps.assign(source_rank, 1);
+  plan.win_steps.assign(source_rank, 0);
+  plan.dim_to_window_axis.resize(source_rank);
+
+  for (int64_t k = 0; k < static_cast<int64_t>(window_dims.size()); ++k) {
+    int64_t d = window_dims[k];
+    if (plan.dim_to_window_axis[d].has_value()) {
+      return std::nullopt;
+    }
+    plan.dim_to_window_axis[d] = k;
+  }
+
+  llvm::ArrayRef<int64_t> batch_bounds = op.getBatchBounds();
+  llvm::ArrayRef<int64_t> tile_shape = op.getTileShape();
+  llvm::ArrayRef<int64_t> strides = op.getStrides();
+  llvm::ArrayRef<int64_t> window_steps = op.getWindowSteps();
+  int64_t bbox_elements = 1;
+  for (int64_t d = 0; d < source_rank; ++d) {
+    int64_t stride = strides[d];
+    if (stride < 0) {
+      return std::nullopt;
+    }
+    if (std::optional<int64_t> window_axis = plan.dim_to_window_axis[d]) {
+      int64_t step = window_steps[*window_axis];
+      int64_t tile_size = tile_shape[d];
+      int64_t batch_size = batch_shape[*window_axis];
+      int64_t batch_bound = batch_bounds[*window_axis];
+      if (step < 0 || tile_size > kMaxBboxElements ||
+          batch_size > kMaxBboxElements / tile_size) {
+        return std::nullopt;
+      }
+      int64_t effective_stride =
+          (tile_size == 1 || batch_bound == 0) ? 0 : stride;
+      int64_t effective_step = (batch_bound <= 1) ? 0 : step;
+      int64_t bbox_stride = std::gcd(effective_stride, effective_step);
+      if (bbox_stride <= 0) {
+        bbox_stride = 1;
+      }
+      plan.bbox_strides[d] = bbox_stride;
+      plan.out_steps[d] = effective_stride / bbox_stride;
+      plan.win_steps[d] = effective_step / bbox_stride;
+      int64_t span = 1;
+      if (batch_bound > 0) {
+        if ((tile_size > 1 &&
+             plan.out_steps[d] > kMaxBboxElements / (tile_size - 1)) ||
+            (batch_bound > 1 &&
+             plan.win_steps[d] > kMaxBboxElements / (batch_bound - 1))) {
+          return std::nullopt;
+        }
+        int64_t tile_span = (tile_size - 1) * plan.out_steps[d];
+        int64_t win_span = (batch_bound - 1) * plan.win_steps[d];
+        if (tile_span > kMaxBboxElements - 1 - win_span) {
+          return std::nullopt;
+        }
+        span = tile_span + win_span + 1;
+      }
+      plan.bbox_shape[d] = llvm::PowerOf2Ceil(span);
+    } else {
+      if ((stride == 0 && tile_shape[d] > 1) ||
+          tile_shape[d] > kMaxBboxElements) {
+        return std::nullopt;
+      }
+      plan.bbox_strides[d] = stride;
+      plan.bbox_shape[d] = tile_shape[d];
+    }
+    if (plan.bbox_shape[d] > kMaxBboxElements / bbox_elements) {
+      return std::nullopt;
+    }
+    bbox_elements *= plan.bbox_shape[d];
+  }
+  // Cap intermediate `tt.gather` tensor sizes at Triton's TensorSizeTrait
+  // limit (1048576 elements).
+  constexpr int64_t kMaxTensorElements = 1 << 20;
+  int64_t cur_elements = bbox_elements;
+  for (int64_t d = 0; d < source_rank; ++d) {
+    std::optional<int64_t> window_axis = plan.dim_to_window_axis[d];
+    if (!window_axis.has_value()) {
+      continue;
+    }
+    int64_t base = cur_elements / plan.bbox_shape[d];
+    int64_t next_dim = batch_shape[*window_axis] * tile_shape[d];
+    if (next_dim > kMaxTensorElements / base) {
+      return std::nullopt;
+    }
+    cur_elements = base * next_dim;
+  }
+  return plan;
+}
+
+// Gathers all `(b, s)` pairs along bounding-box axis `d` of `cur`, clamping
+// padded batch indices (`b >= batch_bounds[window_axis]`) before scaling by
+// `win_step` so `b * win_step` cannot overflow `i32` or exceed `cur`'s extent
+// along `d`. Returns the gathered tensor with axis `d` resized to
+// `batch_size * tile_size`.
+mlir::Value GatherWindowAxisFromBbox(mlir::PatternRewriter& rewriter,
+                                     mlir::Value cur, xtile::GatherOp op,
+                                     const WindowBboxPlan& plan, int64_t d) {
+  mlir::Location loc = op.getLoc();
+  const int64_t window_axis = *plan.dim_to_window_axis[d];
+  const int64_t batch_size = op.getBatchShape()[window_axis];
+  const int64_t batch_bound = op.getBatchBounds()[window_axis];
+  const int64_t tile_size = op.getTileShape()[d];
+  const int64_t win_step = plan.win_steps[d];
+  const int64_t out_step = plan.out_steps[d];
+
+  mlir::IntegerType i32_type = rewriter.getI32Type();
+  mlir::Value b_range;
+  if (batch_size > batch_bound && win_step > 0) {
+    b_range =
+        MakeStridedRange(rewriter, loc, batch_size, /*stride=*/1, i32_type);
+    mlir::Value max_b =
+        MakeIntTensorConstant(rewriter, loc, {batch_size}, i32_type,
+                              std::max<int64_t>(0, batch_bound - 1));
+    b_range = arith::MinSIOp::create(rewriter, loc, b_range, max_b);
+    if (win_step != 1) {
+      mlir::Value step_vec = MakeIntTensorConstant(rewriter, loc, {batch_size},
+                                                   i32_type, win_step);
+      b_range = arith::MulIOp::create(rewriter, loc, b_range, step_vec);
+    }
+  } else {
+    b_range = MakeStridedRange(rewriter, loc, batch_size, win_step, i32_type);
+  }
+  mlir::Value s_range =
+      MakeStridedRange(rewriter, loc, tile_size, out_step, i32_type);
+  SmallVector<int64_t> bs_2d = {batch_size, tile_size};
+  mlir::Value b_2d =
+      ExpandAndBroadcastToShape(rewriter, loc, b_range, {0}, bs_2d);
+  mlir::Value s_2d =
+      ExpandAndBroadcastToShape(rewriter, loc, s_range, {1}, bs_2d);
+  mlir::Value idx_2d = arith::AddIOp::create(rewriter, loc, b_2d, s_2d);
+  auto idx_1d_type =
+      mlir::RankedTensorType::get({batch_size * tile_size}, i32_type);
+  mlir::Value idx_1d =
+      ttir::ReshapeOp::create(rewriter, loc, idx_1d_type, idx_2d);
+  SmallVector<int64_t> gathered_shape(
+      mlir::cast<mlir::RankedTensorType>(cur.getType()).getShape());
+  gathered_shape[d] = batch_size * tile_size;
+  mlir::Value idx_nd =
+      ExpandAndBroadcastToShape(rewriter, loc, idx_1d, {d}, gathered_shape);
+  return ttir::GatherOp::create(rewriter, loc, cur, idx_nd, d);
+}
+
+// Unflattens each gathered `batch_size * tile_size` axis of `cur` into separate
+// batch and tile axes and transposes them to `[batch_shape..., tile_shape...]`
+// matching `op.getType()`. Returns the reshaped (and transposed) tensor.
+mlir::Value UnflattenAndTransposeBboxResult(mlir::PatternRewriter& rewriter,
+                                            mlir::Value cur, xtile::GatherOp op,
+                                            const WindowBboxPlan& plan) {
+  mlir::Location loc = op.getLoc();
+  llvm::ArrayRef<int64_t> batch_shape = op.getBatchShape();
+  llvm::ArrayRef<int64_t> tile_shape = op.getTileShape();
+  const int64_t source_rank = op.getSource().getType().getRank();
+  const int64_t num_batch = batch_shape.size();
+
+  SmallVector<int64_t> unflat_shape;
+  unflat_shape.reserve(num_batch + source_rank);
+  SmallVector<int32_t> trans_order(num_batch + source_rank);
+  for (int64_t d = 0; d < source_rank; ++d) {
+    if (std::optional<int64_t> window_axis = plan.dim_to_window_axis[d]) {
+      trans_order[*window_axis] = static_cast<int32_t>(unflat_shape.size());
+      unflat_shape.push_back(batch_shape[*window_axis]);
+    }
+    trans_order[num_batch + d] = static_cast<int32_t>(unflat_shape.size());
+    unflat_shape.push_back(tile_shape[d]);
+  }
+  auto unflat_type =
+      mlir::RankedTensorType::get(unflat_shape, op.getType().getElementType());
+  cur = ttir::ReshapeOp::create(rewriter, loc, unflat_type, cur);
+  if (!llvm::is_sorted(trans_order)) {
+    cur = ttir::TransOp::create(rewriter, loc, op.getType(), cur, trans_order);
+  }
+  return cur;
+}
+
+// Lowers a pure windowed `xtile.gather` by extracting the bounding box in
+// `plan`, gathering each windowed axis in registers, unflattening to
+// `op.getType()`, and zero-masking padded lanes (`b[k] >= batch_bounds[k]`).
+// Relies on `triton_xla.extract` zero-filling all out-of-bounds elements
+// (including negative offsets) to uphold `xtile.gather`'s zero-fill contract.
+// Returns the lowered tensor of type `op.getType()`.
+mlir::Value LowerGatherViaBbox(mlir::PatternRewriter& rewriter,
+                               xtile::GatherOp op, const WindowBboxPlan& plan,
+                               llvm::ArrayRef<int64_t> minor_to_major) {
+  mlir::Location loc = op.getLoc();
+  mlir::MemRefType source_type = op.getSource().getType();
+  mlir::Value base_ptr = CreateMemrefToPtr(rewriter, op.getSource());
+  auto bbox_type = mlir::RankedTensorType::get(plan.bbox_shape,
+                                               op.getType().getElementType());
+  mlir::Value cur = ExtractOp::create(
+      rewriter, loc, bbox_type, base_ptr, op.getOffsets(), plan.bbox_shape,
+      plan.bbox_strides, source_type.getShape(), minor_to_major);
+
+  for (int64_t d = 0; d < source_type.getRank(); ++d) {
+    if (!plan.dim_to_window_axis[d].has_value()) {
+      continue;
+    }
+    cur = GatherWindowAxisFromBbox(rewriter, cur, op, plan, d);
+  }
+  mlir::Value result = UnflattenAndTransposeBboxResult(rewriter, cur, op, plan);
+  mlir::RankedTensorType result_type = op.getType();
+  if (mlir::Value mask =
+          ApplyBatchBoundMasks(rewriter, op, /*mask=*/mlir::Value())) {
+    mlir::Value zero = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getZeroAttr(result_type));
+    result = arith::SelectOp::create(rewriter, loc, mask, result, zero);
+  }
+  return result;
+}
+
+// Lowers `xtile.gather` via bounding-box `triton_xla.extract` + in-register
+// `tt.gather` for pure windowed loads, or pointer-tensor arithmetic +
+// predicated `tt.load` for index-tensor and combined loads.
+class XTileGatherToTriton : public mlir::OpRewritePattern<xtile::GatherOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      xtile::GatherOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::Location loc = op.getLoc();
+    mlir::MemRefType source_type = op.getSource().getType();
+    mlir::RankedTensorType result_type = op.getType();
+    absl::StatusOr<SmallVector<int64_t>> minor_to_major =
+        xtile::GetPermutationMinorToMajor(source_type);
+    if (!minor_to_major.ok()) {
+      return rewriter.notifyMatchFailure(op,
+                                         minor_to_major.status().ToString());
+    }
+    if (std::optional<WindowBboxPlan> plan = TryComputeWindowBboxPlan(op)) {
+      rewriter.replaceOp(
+          op, LowerGatherViaBbox(rewriter, op, *plan, *minor_to_major));
+      return mlir::success();
+    }
+    auto [ptrs, combined_mask] =
+        BuildGatherPointersAndMask(rewriter, op, *minor_to_major);
+    mlir::Value zero_other = arith::ConstantOp::create(
+        rewriter, loc, rewriter.getZeroAttr(result_type));
+    mlir::Value loaded = ttir::LoadOp::create(
+        rewriter, loc, result_type, ptrs, combined_mask, zero_other,
+        /*cachePolicy=*/nullptr, /*isVolatile=*/false);
+    rewriter.replaceOp(op, loaded);
+    return mlir::success();
+  }
+};
+
+template <typename OpT>
+mlir::Value ReduceValues(mlir::ImplicitLocOpBuilder& b,
+                         llvm::ArrayRef<mlir::Value> values) {
+  mlir::Value acc = values.front();
+  for (mlir::Value value : values.drop_front()) {
+    acc = OpT::create(b, acc, value);
+  }
+  return acc;
+}
+
+// Selects `i32` when total elements and `dim + tile_size - 1` fit in `i32` and
+// all tensor offsets are <= 32 bits; otherwise `i64`. Dynamic `index` offsets
+// are range-checked in `i64` before narrowing to `i32`.
+mlir::IntegerType SelectScatterIdxType(mlir::PatternRewriter& rewriter,
+                                       llvm::ArrayRef<int64_t> buffer_shape,
+                                       llvm::ArrayRef<int64_t> tile_shape,
+                                       mlir::ValueRange offsets) {
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
+  int64_t total_elements = 1;
+  for (int64_t d = 0; d < static_cast<int64_t>(buffer_shape.size()); ++d) {
+    int64_t dim = buffer_shape[d];
+    if (dim > 0 && total_elements > kMaxI32 / dim) {
+      return rewriter.getI64Type();
+    }
+    total_elements *= dim;
+    if (tile_shape[d] - 1 > kMaxI32 - dim) {
+      return rewriter.getI64Type();
+    }
+  }
+  for (mlir::Value off : offsets) {
+    if (auto tt = mlir::dyn_cast<mlir::RankedTensorType>(off.getType());
+        tt && tt.getElementTypeBitWidth() > 32) {
+      return rewriter.getI64Type();
+    }
+  }
+  return rewriter.getI32Type();
+}
+
+// Per-rank offset and validity-mask terms accumulated before broadcasting to
+// the full scatter tensor shape.
+struct ScatterAddressTerms {
+  uint64_t const_scalar_offset = 0;
+  SmallVector<mlir::Value> scalar_offsets;
+  SmallVector<mlir::Value> batch_offsets;
+  SmallVector<mlir::Value> tensor_offsets;
+  SmallVector<mlir::Value> scalar_masks;
+  SmallVector<mlir::Value> batch_masks;
+  SmallVector<mlir::Value> tensor_masks;
+};
+
+mlir::Value ScaleIntValue(mlir::ImplicitLocOpBuilder& b, mlir::Value val,
+                          int64_t factor) {
+  if (factor == 1) {
+    return val;
+  }
+  return arith::MulIOp::create(b, val, xtile::ConstLike(b, val, factor));
+}
+
+// Appends the offset and bounds-mask terms for destination dimension `d` to
+// `terms`. Uses unsigned `ult` so negative indices fail in one compare and
+// Triton's `AxisInfo` preserves `maskAlignment`. Returns `false` if dimension
+// `d` is statically out of bounds for every element.
+bool AppendScatterDimTerms(mlir::PatternRewriter& rewriter, xtile::ScatterOp op,
+                           int64_t d, int64_t mem_stride,
+                           mlir::IntegerType idx_type,
+                           ScatterAddressTerms& terms) {
+  mlir::Location loc = op.getLoc();
+  mlir::ImplicitLocOpBuilder b(loc, rewriter);
+  mlir::Value off = op.getOffsets()[d];
+  const int64_t dim =
+      mlir::cast<mlir::MemRefType>(op.getDestinations().front().getType())
+          .getDimSize(d);
+  const int64_t tile_size = op.getTileShape()[d];
+  const int64_t tile_axis = 1 + d;
+  llvm::ArrayRef<int64_t> result_shape =
+      mlir::cast<mlir::RankedTensorType>(op.getSources().front().getType())
+          .getShape();
+
+  auto in_bounds = [&](mlir::Value coord) -> mlir::Value {
+    return arith::CmpIOp::create(b, arith::CmpIPredicate::ult, coord,
+                                 xtile::ConstLike(b, coord, dim));
+  };
+
+  std::optional<int64_t> const_off =
+      off.getType().isIndex() ? mlir::getConstantIntValue(off) : std::nullopt;
+  bool const_needs_mask = false;
+  if (const_off.has_value()) {
+    const int64_t c = *const_off;
+    const int64_t max_step = tile_size - 1;
+    const bool end_fits = c <= std::numeric_limits<int64_t>::max() - max_step;
+    if (c >= dim || (end_fits && c + max_step < 0)) {
+      return false;
+    }
+    terms.const_scalar_offset +=
+        static_cast<uint64_t>(c) * static_cast<uint64_t>(mem_stride);
+    const_needs_mask = c < 0 || !end_fits || c + max_step >= dim;
+  }
+
+  mlir::Value range;
+  if (tile_size > 1) {
+    range = MakeStridedRange(rewriter, loc, tile_size, /*stride=*/1, idx_type);
+    terms.tensor_offsets.push_back(ExpandAndBroadcastToShape(
+        rewriter, loc, ScaleIntValue(b, range, mem_stride), {tile_axis},
+        result_shape));
+  }
+
+  if (const_off.has_value()) {
+    if (const_needs_mask) {
+      const int64_t c = *const_off;
+      mlir::Value coord = c == 0 ? range
+                                 : arith::AddIOp::create(
+                                       b, range, xtile::ConstLike(b, range, c))
+                                       .getResult();
+      terms.tensor_masks.push_back(ExpandAndBroadcastToShape(
+          rewriter, loc, in_bounds(coord), {tile_axis}, result_shape));
+    }
+    return true;
+  }
+
+  if (off.getType().isIndex()) {
+    mlir::Value scalar_off;
+    if (idx_type.isInteger(32)) {
+      mlir::IntegerType i64_type = b.getI64Type();
+      mlir::Value off_i64 = arith::IndexCastOp::create(b, i64_type, off);
+      if (tile_size == 1) {
+        terms.scalar_masks.push_back(
+            arith::CmpIOp::create(b, arith::CmpIPredicate::ult, off_i64,
+                                  xtile::CreateConst(b, i64_type, dim)));
+      } else {
+        // Range-check in i64 before narrowing so out-of-range offsets cannot
+        // wrap into [-(tile_size - 1), dim) after truncation to i32.
+        terms.scalar_masks.push_back(arith::CmpIOp::create(
+            b, arith::CmpIPredicate::sge, off_i64,
+            xtile::CreateConst(b, i64_type, -(tile_size - 1))));
+        terms.scalar_masks.push_back(
+            arith::CmpIOp::create(b, arith::CmpIPredicate::slt, off_i64,
+                                  xtile::CreateConst(b, i64_type, dim)));
+      }
+      scalar_off = arith::TruncIOp::create(b, idx_type, off_i64);
+    } else {
+      scalar_off = arith::IndexCastOp::create(b, idx_type, off);
+      if (tile_size == 1) {
+        terms.scalar_masks.push_back(in_bounds(scalar_off));
+      }
+    }
+    terms.scalar_offsets.push_back(ScaleIntValue(b, scalar_off, mem_stride));
+    if (tile_size > 1) {
+      mlir::Value coord = arith::AddIOp::create(
+          b, range, ttir::SplatOp::create(b, range.getType(), scalar_off));
+      terms.tensor_masks.push_back(ExpandAndBroadcastToShape(
+          rewriter, loc, in_bounds(coord), {tile_axis}, result_shape));
+    }
+    return true;
+  }
+
+  mlir::Value off_1d = CastIntTensor(b, loc, off, idx_type);
+  terms.batch_offsets.push_back(ScaleIntValue(b, off_1d, mem_stride));
+  if (tile_size == 1) {
+    terms.batch_masks.push_back(in_bounds(off_1d));
+  } else {
+    SmallVector<int64_t> bt_shape = {op.getBatchSize(), tile_size};
+    mlir::Value coord = arith::AddIOp::create(
+        b, ExpandAndBroadcastToShape(rewriter, loc, off_1d, {0}, bt_shape),
+        ExpandAndBroadcastToShape(rewriter, loc, range, {1}, bt_shape));
+    terms.tensor_masks.push_back(ExpandAndBroadcastToShape(
+        rewriter, loc, in_bounds(coord), {0, tile_axis}, result_shape));
+  }
+  return true;
+}
+
+struct ScatterOffsetsAndMask {
+  mlir::Value scalar_offset;
+  mlir::Value tensor_offset;
+  mlir::Value mask;
+};
+
+// Computes shared linear element offsets (for `minor_to_major`) and optional
+// validity mask of `sources[0]`'s shape, or `std::nullopt` when every element
+// is statically out of bounds.
+std::optional<ScatterOffsetsAndMask> ComputeScatterOffsetsAndMask(
+    mlir::PatternRewriter& rewriter, xtile::ScatterOp op,
+    llvm::ArrayRef<int64_t> minor_to_major) {
+  mlir::Location loc = op.getLoc();
+  mlir::ImplicitLocOpBuilder b(loc, rewriter);
+  auto buffer_type =
+      mlir::cast<mlir::MemRefType>(op.getDestinations().front().getType());
+  llvm::ArrayRef<int64_t> buffer_shape = buffer_type.getShape();
+  if (llvm::any_of(buffer_shape, [](int64_t d) { return d == 0; })) {
+    return std::nullopt;
+  }
+  llvm::ArrayRef<int64_t> result_shape =
+      mlir::cast<mlir::RankedTensorType>(op.getSources().front().getType())
+          .getShape();
+  SmallVector<int64_t> memref_strides =
+      ComputeMemrefStrides(buffer_shape, minor_to_major);
+  mlir::IntegerType idx_type = SelectScatterIdxType(
+      rewriter, buffer_shape, op.getTileShape(), op.getOffsets());
+
+  ScatterAddressTerms terms;
+  if (mlir::Value mask = op.getMask()) {
+    terms.batch_masks.push_back(mask);
+  }
+  for (int64_t d = 0; d < buffer_type.getRank(); ++d) {
+    if (!AppendScatterDimTerms(rewriter, op, d, memref_strides[d], idx_type,
+                               terms)) {
+      return std::nullopt;
+    }
+  }
+
+  if (terms.const_scalar_offset != 0) {
+    terms.scalar_offsets.push_back(xtile::CreateConst(
+        b, idx_type, static_cast<int64_t>(terms.const_scalar_offset)));
+  }
+  if (!terms.batch_offsets.empty()) {
+    terms.tensor_offsets.push_back(ExpandAndBroadcastToShape(
+        rewriter, loc, ReduceValues<arith::AddIOp>(b, terms.batch_offsets), {0},
+        result_shape));
+  }
+  if (!terms.batch_masks.empty()) {
+    terms.tensor_masks.push_back(ExpandAndBroadcastToShape(
+        rewriter, loc, ReduceValues<arith::AndIOp>(b, terms.batch_masks), {0},
+        result_shape));
+  }
+  if (!terms.scalar_masks.empty()) {
+    auto mask_tensor_type =
+        mlir::RankedTensorType::get(result_shape, b.getI1Type());
+    terms.tensor_masks.push_back(ttir::SplatOp::create(
+        b, mask_tensor_type,
+        ReduceValues<arith::AndIOp>(b, terms.scalar_masks)));
+  }
+
+  // In i32 mode, Triton sign-extends each `tt.addptr` offset independently to
+  // i64. Fold scalar offsets into `tensor_offsets` first so all terms wrap
+  // modulo 2^32 into [0, INT32_MAX] before a single `tt.addptr`.
+  if (idx_type.isInteger(32) && !terms.scalar_offsets.empty() &&
+      !terms.tensor_offsets.empty()) {
+    auto idx_tensor_type = mlir::RankedTensorType::get(result_shape, idx_type);
+    terms.tensor_offsets.push_back(ttir::SplatOp::create(
+        b, idx_tensor_type,
+        ReduceValues<arith::AddIOp>(b, terms.scalar_offsets)));
+    terms.scalar_offsets.clear();
+  }
+
+  mlir::Value scalar_offset =
+      terms.scalar_offsets.empty()
+          ? mlir::Value()
+          : ReduceValues<arith::AddIOp>(b, terms.scalar_offsets);
+  mlir::Value tensor_offset =
+      terms.tensor_offsets.empty()
+          ? mlir::Value()
+          : ReduceValues<arith::AddIOp>(b, terms.tensor_offsets);
+  mlir::Value combined_mask =
+      terms.tensor_masks.empty()
+          ? mlir::Value()
+          : ReduceValues<arith::AndIOp>(b, terms.tensor_masks);
+  return ScatterOffsetsAndMask{.scalar_offset = scalar_offset,
+                               .tensor_offset = tensor_offset,
+                               .mask = combined_mask};
+}
+
+mlir::Value BuildScatterPointers(mlir::PatternRewriter& rewriter,
+                                 mlir::Location loc, mlir::Value destination,
+                                 llvm::ArrayRef<int64_t> result_shape,
+                                 const ScatterOffsetsAndMask& offsets) {
+  mlir::ImplicitLocOpBuilder b(loc, rewriter);
+  mlir::Value base_ptr = CreateMemrefToPtr(
+      rewriter, mlir::cast<mlir::TypedValue<mlir::MemRefType>>(destination));
+  if (offsets.scalar_offset) {
+    base_ptr = ttir::AddPtrOp::create(b, base_ptr.getType(), base_ptr,
+                                      offsets.scalar_offset);
+  }
+  auto ptr_tensor_type =
+      mlir::RankedTensorType::get(result_shape, base_ptr.getType());
+  mlir::Value ptrs = ttir::SplatOp::create(b, ptr_tensor_type, base_ptr);
+  if (offsets.tensor_offset) {
+    ptrs =
+        ttir::AddPtrOp::create(b, ptr_tensor_type, ptrs, offsets.tensor_offset);
+  }
+  return ptrs;
+}
+
+// Unwraps 0-d `tensor.extract` / `tensor.from_elements` wrappers introduced by
+// `ConvertElementwise0DTensorToScalarPass` around combiner block values.
+mlir::Value UnwrapScalarTensorWrapper(
+    mlir::Value val, mlir::Block* block,
+    llvm::SmallDenseSet<mlir::Operation*, 8>& visited) {
+  while (mlir::Operation* def = val.getDefiningOp()) {
+    if (def->getBlock() != block) {
+      break;
+    }
+    if (auto extract = mlir::dyn_cast<mlir::tensor::ExtractOp>(def);
+        extract && extract.getIndices().empty()) {
+      visited.insert(def);
+      val = extract.getTensor();
+    } else if (auto from_elems =
+                   mlir::dyn_cast<mlir::tensor::FromElementsOp>(def);
+               from_elems && from_elems.getType().getRank() == 0 &&
+               from_elems.getElements().size() == 1) {
+      visited.insert(def);
+      val = from_elems.getElements().front();
+    } else {
+      break;
+    }
+  }
+  return val;
+}
+
+// Matches a single-op combiner block (with no extra ops) to a direct Triton
+// `RMWOp`.
+std::optional<ttir::RMWOp> MatchAtomicRMWOp(mlir::Block& combiner_block) {
+  auto yield_op =
+      mlir::dyn_cast<xtile::YieldOp>(combiner_block.getTerminator());
+  if (!yield_op || yield_op.getResults().size() != 1) {
+    return std::nullopt;
+  }
+  llvm::SmallDenseSet<mlir::Operation*, 8> visited;
+  mlir::Value yielded = UnwrapScalarTensorWrapper(yield_op.getResults().front(),
+                                                  &combiner_block, visited);
+  mlir::Operation* op = yielded.getDefiningOp();
+  if (!op || op->getBlock() != &combiner_block || op->getNumOperands() != 2 ||
+      op->getNumResults() != 1) {
+    return std::nullopt;
+  }
+  visited.insert(op);
+  mlir::Value arg0 = combiner_block.getArgument(0);
+  mlir::Value arg1 = combiner_block.getArgument(1);
+  mlir::Value lhs =
+      UnwrapScalarTensorWrapper(op->getOperand(0), &combiner_block, visited);
+  mlir::Value rhs =
+      UnwrapScalarTensorWrapper(op->getOperand(1), &combiner_block, visited);
+  if (!((lhs == arg0 && rhs == arg1) || (lhs == arg1 && rhs == arg0))) {
+    return std::nullopt;
+  }
+  for (mlir::Operation& body_op : combiner_block.without_terminator()) {
+    if (!visited.contains(&body_op)) {
+      return std::nullopt;
+    }
+  }
+  mlir::Type elem_type = mlir::getElementTypeOrSelf(op->getResult(0).getType());
+  if (mlir::isa<arith::AddFOp>(op)) {
+    if (elem_type.isF16() || elem_type.isBF16() || elem_type.isF32() ||
+        elem_type.isF64()) {
+      return ttir::RMWOp::FADD;
+    }
+    return std::nullopt;
+  }
+  // Triton's NVIDIA lowering (`AtomicPTXBuilder`) only supports 32/64-bit
+  // integer atomics (i8 hits llvm_unreachable and i16 emits invalid PTX).
+  if (!elem_type.isInteger(32) && !elem_type.isInteger(64)) {
+    return std::nullopt;
+  }
+  if (mlir::isa<arith::AddIOp>(op)) {
+    return ttir::RMWOp::ADD;
+  }
+  // Do not map float max/min (`arith.maximumf`, `maxnumf`, `minimumf`,
+  // `minnumf`) to `RMWOp::MAX`/`MIN`: Triton's NVIDIA lowering emits
+  // signed-integer `.s<bits>` PTX (`AtomicPTXBuilder`), which compares float
+  // bit patterns as signed ints and emits invalid PTX for 16-bit floats.
+  if (mlir::isa<arith::MaxSIOp>(op)) {
+    return ttir::RMWOp::MAX;
+  }
+  if (mlir::isa<arith::MinSIOp>(op)) {
+    return ttir::RMWOp::MIN;
+  }
+  if (mlir::isa<arith::MaxUIOp>(op)) {
+    return ttir::RMWOp::UMAX;
+  }
+  if (mlir::isa<arith::MinUIOp>(op)) {
+    return ttir::RMWOp::UMIN;
+  }
+  if (mlir::isa<arith::AndIOp>(op)) {
+    return ttir::RMWOp::AND;
+  }
+  if (mlir::isa<arith::OrIOp>(op)) {
+    return ttir::RMWOp::OR;
+  }
+  if (mlir::isa<arith::XOrIOp>(op)) {
+    return ttir::RMWOp::XOR;
+  }
+  return std::nullopt;
+}
+
+bool IsScalarOr0DTensor(mlir::Type type) {
+  if (auto tt = mlir::dyn_cast<mlir::RankedTensorType>(type)) {
+    return tt.getRank() == 0 && tt.getElementType().isSignlessIntOrFloat();
+  }
+  return type.isSignlessIntOrFloat();
+}
+
+std::optional<mlir::DenseElementsAttr> TryGetSplatConstantAttr(
+    mlir::Operation& op, llvm::ArrayRef<int64_t> shape) {
+  mlir::Attribute attr;
+  if (!op.hasTrait<mlir::OpTrait::ConstantLike>() || op.getNumOperands() != 0 ||
+      op.getNumResults() != 1 || op.getNumRegions() != 0 ||
+      !IsScalarOr0DTensor(op.getResult(0).getType()) ||
+      !mlir::matchPattern(&op, mlir::m_Constant(&attr))) {
+    return std::nullopt;
+  }
+  mlir::Type elem_type = mlir::getElementTypeOrSelf(op.getResult(0).getType());
+  auto splat_type = mlir::RankedTensorType::get(shape, elem_type);
+  if (auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+    if (!dense.isSplat()) {
+      return std::nullopt;
+    }
+    return mlir::DenseElementsAttr::get(splat_type,
+                                        dense.getSplatValue<mlir::Attribute>());
+  }
+  if (mlir::isa<mlir::IntegerAttr, mlir::FloatAttr>(attr) &&
+      mlir::cast<mlir::TypedAttr>(attr).getType() == elem_type) {
+    return mlir::DenseElementsAttr::get(splat_type, attr);
+  }
+  return std::nullopt;
+}
+
+bool CanInlineCombinerOnTensors(mlir::Block& combiner_block,
+                                size_t num_results) {
+  for (mlir::Operation& op : combiner_block.without_terminator()) {
+    if (auto extract = mlir::dyn_cast<mlir::tensor::ExtractOp>(&op);
+        extract && extract.getIndices().empty() &&
+        IsScalarOr0DTensor(extract.getTensor().getType())) {
+      continue;
+    }
+    if (auto from_elems = mlir::dyn_cast<mlir::tensor::FromElementsOp>(&op);
+        from_elems && from_elems.getType().getRank() == 0 &&
+        from_elems.getElements().size() == 1 &&
+        IsScalarOr0DTensor(from_elems.getElements().front().getType())) {
+      continue;
+    }
+    if (TryGetSplatConstantAttr(op, {}).has_value()) {
+      continue;
+    }
+    bool is_elementwise =
+        mlir::isa<arith::CmpIOp, arith::CmpFOp, arith::SelectOp,
+                  mlir::stablehlo::SelectOp>(&op) ||
+        (op.hasTrait<mlir::OpTrait::Elementwise>() &&
+         (op.hasTrait<mlir::OpTrait::Tensorizable>() ||
+          llvm::all_of(op.getOperandTypes(),
+                       llvm::IsaPred<mlir::RankedTensorType>)));
+    if (op.getNumRegions() != 0 || op.getNumResults() == 0 ||
+        !mlir::isMemoryEffectFree(&op) || !is_elementwise ||
+        !llvm::all_of(op.getOperandTypes(), IsScalarOr0DTensor) ||
+        !llvm::all_of(op.getResultTypes(), IsScalarOr0DTensor)) {
+      return false;
+    }
+  }
+  auto yield_op =
+      mlir::dyn_cast<xtile::YieldOp>(combiner_block.getTerminator());
+  return yield_op && yield_op.getResults().size() == num_results &&
+         llvm::all_of(yield_op.getResults(), [](mlir::Value v) {
+           return IsScalarOr0DTensor(v.getType());
+         });
+}
+
+// Clones a validated elementwise combiner block over full tensors
+// `(currents..., updates...)`. Requires `CanInlineCombinerOnTensors`.
+SmallVector<mlir::Value> InlineCombinerOnTensors(
+    mlir::PatternRewriter& rewriter, mlir::Location loc,
+    mlir::Block& combiner_block, llvm::ArrayRef<mlir::Value> currents,
+    mlir::ValueRange updates) {
+  llvm::ArrayRef<int64_t> tensor_shape =
+      mlir::cast<mlir::RankedTensorType>(currents.front().getType()).getShape();
+  mlir::IRMapping mapping;
+  const size_t num_operands = currents.size();
+  for (size_t i = 0; i < num_operands; ++i) {
+    mapping.map(combiner_block.getArgument(i), currents[i]);
+    mapping.map(combiner_block.getArgument(num_operands + i), updates[i]);
+  }
+
+  auto get_or_splat = [&](mlir::Value value) -> mlir::Value {
+    if (mlir::Value mapped = mapping.lookupOrNull(value)) {
+      return mapped;
+    }
+    mlir::Value scalar = value;
+    if (mlir::isa<mlir::RankedTensorType>(value.getType())) {
+      scalar = mlir::tensor::ExtractOp::create(rewriter, loc, value);
+    }
+    auto splat_type =
+        mlir::RankedTensorType::get(tensor_shape, scalar.getType());
+    mlir::Value splatted =
+        ttir::SplatOp::create(rewriter, loc, splat_type, scalar);
+    mapping.map(value, splatted);
+    return splatted;
+  };
+
+  for (mlir::Operation& op : combiner_block.without_terminator()) {
+    if (auto extract = mlir::dyn_cast<mlir::tensor::ExtractOp>(&op);
+        extract && extract.getIndices().empty()) {
+      mapping.map(extract.getResult(), get_or_splat(extract.getTensor()));
+      continue;
+    }
+    if (auto from_elems = mlir::dyn_cast<mlir::tensor::FromElementsOp>(&op);
+        from_elems && from_elems.getType().getRank() == 0 &&
+        from_elems.getElements().size() == 1) {
+      mapping.map(from_elems.getResult(),
+                  get_or_splat(from_elems.getElements().front()));
+      continue;
+    }
+    if (std::optional<mlir::DenseElementsAttr> splat_attr =
+            TryGetSplatConstantAttr(op, tensor_shape)) {
+      mapping.map(
+          op.getResult(0),
+          arith::ConstantOp::create(rewriter, loc, *splat_attr).getResult());
+      continue;
+    }
+    for (mlir::Value operand : op.getOperands()) {
+      get_or_splat(operand);
+    }
+    mlir::Operation* cloned = rewriter.clone(op, mapping);
+    for (mlir::Value res : cloned->getResults()) {
+      mlir::Type res_elem = mlir::getElementTypeOrSelf(res.getType());
+      res.setType(mlir::RankedTensorType::get(tensor_shape, res_elem));
+    }
+  }
+  auto yield_op = mlir::cast<xtile::YieldOp>(combiner_block.getTerminator());
+  SmallVector<mlir::Value> results;
+  results.reserve(num_operands);
+  for (mlir::Value res : yield_op.getResults()) {
+    results.push_back(get_or_splat(res));
+  }
+  return results;
+}
+
+// Lowers `xtile.scatter` via pointer-tensor arithmetic:
+// - empty combiner + unique: `tt.store`
+// - empty combiner + !unique: `tt.atomic_store`
+// - non-empty combiner + unique: `tt.load` -> inline combiner -> `tt.store`
+// - non-empty combiner + !unique: `tt.atomic_rmw`
+class XTileScatterToTriton : public mlir::OpRewritePattern<xtile::ScatterOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      xtile::ScatterOp op, mlir::PatternRewriter& rewriter) const override {
+    mlir::Location loc = op.getLoc();
+    mlir::ValueRange sources = op.getSources();
+    mlir::ValueRange destinations = op.getDestinations();
+    const size_t num_operands = sources.size();
+    if (num_operands > 1 && !op.getUnique()) {
+      return rewriter.notifyMatchFailure(
+          op, "variadic xtile.scatter requires unique indices");
+    }
+    SmallVector<SmallVector<int64_t>> minor_to_majors;
+    minor_to_majors.reserve(num_operands);
+    for (mlir::Value dest : destinations) {
+      absl::StatusOr<SmallVector<int64_t>> minor_to_major =
+          xtile::GetPermutationMinorToMajor(
+              mlir::cast<mlir::MemRefType>(dest.getType()));
+      if (!minor_to_major.ok()) {
+        return rewriter.notifyMatchFailure(op,
+                                           minor_to_major.status().ToString());
+      }
+      minor_to_majors.push_back(std::move(*minor_to_major));
+    }
+    std::optional<ttir::RMWOp> rmw_op;
+    if (!op.getCombiner().empty()) {
+      mlir::Block& combiner_block = op.getCombiner().front();
+      if (op.getUnique()) {
+        if (!CanInlineCombinerOnTensors(combiner_block, num_operands)) {
+          return rewriter.notifyMatchFailure(
+              op, "unsupported combiner for unique xtile.scatter");
+        }
+      } else {
+        rmw_op = MatchAtomicRMWOp(combiner_block);
+        if (!rmw_op.has_value()) {
+          return rewriter.notifyMatchFailure(
+              op, "unsupported atomic combiner in xtile.scatter");
+        }
+      }
+    }
+
+    llvm::ArrayRef<int64_t> result_shape =
+        mlir::cast<mlir::RankedTensorType>(sources.front().getType())
+            .getShape();
+    SmallVector<std::pair<llvm::ArrayRef<int64_t>, ScatterOffsetsAndMask>>
+        cached_offsets;
+    SmallVector<mlir::Value> ptrs;
+    ptrs.reserve(num_operands);
+    for (size_t i = 0; i < num_operands; ++i) {
+      const ScatterOffsetsAndMask* addr = nullptr;
+      for (const auto& [layout, offsets] : cached_offsets) {
+        if (layout == llvm::ArrayRef<int64_t>(minor_to_majors[i])) {
+          addr = &offsets;
+          break;
+        }
+      }
+      if (addr == nullptr) {
+        std::optional<ScatterOffsetsAndMask> computed =
+            ComputeScatterOffsetsAndMask(rewriter, op, minor_to_majors[i]);
+        if (!computed.has_value()) {
+          rewriter.eraseOp(op);
+          return mlir::success();
+        }
+        cached_offsets.emplace_back(minor_to_majors[i], *computed);
+        addr = &cached_offsets.back().second;
+      }
+      ptrs.push_back(BuildScatterPointers(rewriter, loc, destinations[i],
+                                          result_shape, *addr));
+    }
+    // Validity masks depend only on destination shape and offsets, not layout.
+    mlir::Value combined_mask = cached_offsets.front().second.mask;
+
+    if (op.getCombiner().empty()) {
+      if (op.getUnique()) {
+        for (size_t i = 0; i < num_operands; ++i) {
+          ttir::StoreOp::create(rewriter, loc, ptrs[i], sources[i],
+                                combined_mask);
+        }
+      } else {
+        ttir::AtomicStoreOp::create(
+            rewriter, loc, ptrs.front(), sources.front(), combined_mask,
+            ttir::MemSemantic::RELAXED, ttir::MemSyncScope::GPU);
+      }
+    } else if (op.getUnique()) {
+      SmallVector<mlir::Value> loaded;
+      loaded.reserve(num_operands);
+      for (size_t i = 0; i < num_operands; ++i) {
+        auto val_type =
+            mlir::cast<mlir::RankedTensorType>(sources[i].getType());
+        mlir::Value zero_other =
+            combined_mask ? arith::ConstantOp::create(
+                                rewriter, loc, rewriter.getZeroAttr(val_type))
+                                .getResult()
+                          : mlir::Value();
+        loaded.push_back(ttir::LoadOp::create(
+            rewriter, loc, val_type, ptrs[i], combined_mask, zero_other,
+            /*cachePolicy=*/nullptr, /*isVolatile=*/false));
+      }
+      SmallVector<mlir::Value> combined = InlineCombinerOnTensors(
+          rewriter, loc, op.getCombiner().front(), loaded, sources);
+      for (size_t i = 0; i < num_operands; ++i) {
+        ttir::StoreOp::create(rewriter, loc, ptrs[i], combined[i],
+                              combined_mask);
+      }
+    } else {
+      auto val_type =
+          mlir::cast<mlir::RankedTensorType>(sources.front().getType());
+      ttir::AtomicRMWOp::create(
+          rewriter, loc, val_type, *rmw_op, ptrs.front(), sources.front(),
+          combined_mask, ttir::MemSemantic::RELAXED, ttir::MemSyncScope::GPU);
+    }
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+};
 // Rewrite a xtile insert to a triton_xla insert.
 class XTileInsertToTriton : public mlir::OpRewritePattern<xtile::InsertTileOp> {
  public:
@@ -429,6 +1583,11 @@ class XTileInsertToTriton : public mlir::OpRewritePattern<xtile::InsertTileOp> {
         CreateMemrefToPtr(rewriter, insert_op.getDestination());
 
     if (source_type.getRank() == 0) {
+      if (!insert_op.getUpperBounds().empty()) {
+        return rewriter.notifyMatchFailure(
+            insert_op,
+            "Rank-0 xtile.insert with dynamic upper_bounds is not supported.");
+      }
       mlir::Value scalar_value = mlir::tensor::ExtractOp::create(
           rewriter, insert_op->getLoc(), insert_op.getSource());
 
@@ -447,7 +1606,8 @@ class XTileInsertToTriton : public mlir::OpRewritePattern<xtile::InsertTileOp> {
     auto triton_insert_op = InsertOp::create(
         rewriter, insert_op.getLoc(), insert_op.getSource(), memref_to_ptr,
         insert_op.getOffsets(), insert_op.getFullTileShape(),
-        insert_op.getStrides(), destination_type.getShape(), minor_to_major);
+        insert_op.getStrides(), destination_type.getShape(), minor_to_major,
+        insert_op.getUpperBounds());
 
     rewriter.replaceOp(insert_op, triton_insert_op);
 
@@ -671,7 +1831,8 @@ class TritonXLALowerXTilePass
     // arguments (pid, rank, buffers). Then rewrite the entry function itself.
     if (mlir::failed(
             ApplyPatterns<XTileSelectBufferToTriton, XTileExtractToTriton,
-                          XTileInsertToTriton, XTileMaskToTriton,
+                          XTileGatherToTriton, XTileInsertToTriton,
+                          XTileScatterToTriton, XTileMaskToTriton,
                           XTilePhaseToScfIf, FoldIntoMemrefToPtr>(module)) ||
         mlir::failed(
             ApplyPatterns<XTileKernelEpochToTriton, XTileBarrierToTriton>(

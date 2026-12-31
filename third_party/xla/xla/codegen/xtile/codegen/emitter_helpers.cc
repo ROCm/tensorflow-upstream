@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -58,17 +59,20 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
-#include "xla/codegen/tiling/reshape_analysis.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/comparison_util.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/reshape_analysis.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -82,7 +86,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -91,7 +95,6 @@ namespace xla::xtile {
 
 using ::llvm::SmallVector;
 using ::mlir::ArrayRef;
-using ::mlir::MLIRContext;
 using ::mlir::ShapedType;
 using ::mlir::Type;
 using ::mlir::Value;
@@ -100,7 +103,6 @@ using ::stream_executor::GpuComputeCapability;
 
 namespace ma = ::mlir::arith;
 namespace mh = ::mlir::mhlo;
-namespace gpu = ::xla::gpu;
 namespace mm = ::mlir::math;
 
 namespace {
@@ -272,16 +274,6 @@ Value MaybeBroadcastScalarToShape(mlir::ImplicitLocOpBuilder& b, Value input,
 
 }  // namespace
 
-SmallVector<int64_t> GetPaddedTileSizes(ArrayRef<int64_t> tile_sizes) {
-  SmallVector<int64_t> result;
-  result.reserve(tile_sizes.size());
-  for (int64_t value : tile_sizes) {
-    // If tile size is 0, treat it as 1 to avoid crash and empty tensors.
-    result.push_back(value == 0 ? 1 : llvm::PowerOf2Ceil(value));
-  }
-  return result;
-}
-
 bool IsAdditiveScanCombiner(const HloComputation& combiner) {
   const HloInstruction* root = combiner.root_instruction();
   // LowerScan derives the carry from the output, so both tuple elements must
@@ -434,20 +426,21 @@ Value EmitClampedRTVar(mlir::ImplicitLocOpBuilder& b,
                        const Interval& bounds) {
   mlir::OpBuilder::InsertionGuard guard(b);
   b.setInsertionPointAfterValue(tensor_value);
-  Value scalar_value;
+  Value scalar_tensor = tensor_value;
   auto ranked_type = tensor_value.getType();
-  if (ranked_type.getRank() == 0) {
-    // Rank-0 tensor (scalar): extract with no indices (existing behaviour).
-    scalar_value = mlir::tensor::ExtractOp::create(b, tensor_value);
-  } else {
+  if (ranked_type.getRank() > 0) {
     // Rank-N tensor (N >= 1): the tile has been narrowed to exactly one
-    // element per dimension (e.g. group_sizes[g] with tile_G=1, or
-    // group_sizes[b, g] with tile_B=1 and tile_G=1).
-    // Extract element [0, 0, ..., 0].
-    Value zero = CreateConst(b, b.getIndexType(), 0);
-    llvm::SmallVector<mlir::Value> indices(ranked_type.getRank(), zero);
-    scalar_value = mlir::tensor::ExtractOp::create(b, tensor_value, indices);
+    // element per dimension (e.g. scalar gather `s32[1]`, `group_sizes[g]`
+    // with tile_G=1, or `group_sizes[b, g]` with tile_B=1 and tile_G=1).
+    // VerifyLegalXTileOpsPass only permits rank-0 `tensor.extract`, so reshape
+    // to rank 0 first (matching `ExtractGroupSizeScalar`).
+    CHECK_EQ(ranked_type.getNumElements(), 1);
+    auto scalar_type =
+        mlir::RankedTensorType::get({}, ranked_type.getElementType());
+    scalar_tensor =
+        mlir::stablehlo::ReshapeOp::create(b, scalar_type, tensor_value);
   }
+  Value scalar_value = mlir::tensor::ExtractOp::create(b, scalar_tensor);
   Value clamped_index =
       EmitClampedIndex(b, scalar_value, bounds.lower, bounds.upper);
   return Cast(b, clamped_index, b.getIndexType());
@@ -466,8 +459,12 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
   // Note that sequential dimensions are moved from dimensions to symbols.
   // Then plug in pid, sequential and runtime values.
 
-  MLIRContext* mlir_context = tiled_computation_.GetMLIRContext();
-  const gpu::TilingSpace& tiling_space = tiled_computation_.tiling_space();
+  SymbolicExprContext* symbolic_expr_context =
+      tiled_computation_.GetSymbolicExprContext();
+  TF_RET_CHECK(symbolic_expr_context != nullptr);
+  TF_RET_CHECK(symbolic_expr_context ==
+               GetSymbolicExprContext(b_.getContext()));
+  const TilingSpace& tiling_space = tiled_computation_.tiling_space();
   int64_t num_dimensions = tiling_space.num_dimensions();
   int64_t num_parallel_dimensions = tiling_space.num_parallel_dimensions();
   // Get all dimension and symbol IDs from all of the expressions and
@@ -489,8 +486,8 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
       IndexingMap::Variable(0, num_tiles_per_pid - 1, "tid")};
   SmallVector<std::pair<SymbolicExpr, Interval>> constraints;
   if (num_tiles_per_pid > 1) {
-    SymbolicExpr pid_expr = CreateDimExpr(0, mlir_context);
-    SymbolicExpr tid_expr = CreateDimExpr(1, mlir_context);
+    SymbolicExpr pid_expr = CreateDimExpr(0, symbolic_expr_context);
+    SymbolicExpr tid_expr = CreateDimExpr(1, symbolic_expr_context);
     SymbolicExpr global_tile_id_expr = pid_expr * num_tiles_per_pid + tid_expr;
     constraints.push_back(std::make_pair(global_tile_id_expr,
                                          Interval{0, schedule_.num_tiles - 1}));
@@ -504,7 +501,8 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
 
   // While the default replacement is not strictly necessary, it helps to avoid
   // errors when trying to print uninitialized SymbolicExprs.
-  SymbolicExpr default_replacement = CreateSymbolicConstant(-1, mlir_context);
+  SymbolicExpr default_replacement =
+      CreateSymbolicConstant(-1, symbolic_expr_context);
 
   // Create replacements for all tiling space dims, but replace only ones that
   // are used in the expressions.
@@ -512,14 +510,15 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
                                              default_replacement);
   for (const int64_t dim : dim_ids) {
     switch (tiling_space.dimensions()[dim].type) {
-      case gpu::TilingSpace::DimensionSemantics::kParallel:
-      case gpu::TilingSpace::DimensionSemantics::kReplica:
+      case TilingSpace::DimensionSemantics::kParallel:
+      case TilingSpace::DimensionSemantics::kReplica:
         dim_replacements[dim] = schedule_.GetPidExpr(dim);
         break;
-      case gpu::TilingSpace::DimensionSemantics::kSequential: {
+      case TilingSpace::DimensionSemantics::kSequential:
+      case TilingSpace::DimensionSemantics::kWindowIndex: {
         dim_replacements[dim] =
-            CreateSymbolExpr(symbol_count++, dim_values.size(), mlir_context);
-        auto [value, range] = GetSequentialDimValue(gpu::TiledDimId(dim));
+            CreateSymbolExpr(symbol_count++, symbolic_expr_context);
+        auto [value, range] = GetSequentialDimValue(TiledDimId(dim));
         symbol_values.push_back(value);
         symbol_variables.push_back(IndexingMap::Variable{
             range, absl::StrCat("k_", dim - num_parallel_dimensions)});
@@ -537,13 +536,23 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
     const auto& rt_symbol_to_tiled_hlo =
         tiled_computation_.rt_symbol_to_tiled_hlo();
     for (const int64_t symbol_id : symbol_ids) {
-      auto it = rt_symbol_to_tiled_hlo.find(symbol_id);
-      TF_RET_CHECK(it != rt_symbol_to_tiled_hlo.end());
-      const auto& [tiled_hlo, bounds] = it->second;
-      TensorValue tensor_value = TiledHloToTensorValue(*tiled_hlo);
-      symbol_values.push_back(EmitClampedRTVar(b_, tensor_value, bounds));
+      Interval bounds;
+      if (auto scalar_it = scalar_rt_var_map_.find(symbol_id);
+          scalar_it != scalar_rt_var_map_.end()) {
+        auto [scalar_value, scalar_bounds] = scalar_it->second;
+        bounds = scalar_bounds;
+        symbol_values.push_back(
+            EmitClampedIndex(b_, scalar_value, bounds.lower, bounds.upper));
+      } else {
+        auto it = rt_symbol_to_tiled_hlo.find(symbol_id);
+        TF_RET_CHECK(it != rt_symbol_to_tiled_hlo.end());
+        const auto& [tiled_hlo, rt_bounds] = it->second;
+        bounds = rt_bounds;
+        TensorValue tensor_value = TiledHloToTensorValue(*tiled_hlo);
+        symbol_values.push_back(EmitClampedRTVar(b_, tensor_value, bounds));
+      }
       symbol_replacements[symbol_id] =
-          CreateSymbolExpr(symbol_count++, dim_values.size(), mlir_context);
+          CreateSymbolExpr(symbol_count++, symbolic_expr_context);
       symbol_variables.push_back(
           IndexingMap::Variable{bounds, absl::StrCat("rt_", symbol_id)});
     }
@@ -554,18 +563,18 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
   updated_exprs.reserve(exprs.size());
   for (const SymbolicExpr& expr : exprs) {
     updated_exprs.push_back(
-        expr.ReplaceDimsAndSymbols(dim_replacements, symbol_replacements));
+        ReplaceDimsAndSymbols(expr, dim_replacements, symbol_replacements));
   }
   IndexingMap offset_indexing_map(
-      SymbolicMap::Get(mlir_context, dim_values.size(), symbol_count,
+      SymbolicMap::Get(symbolic_expr_context, dim_values.size(), symbol_count,
                        updated_exprs),
       std::move(dim_variables), std::move(symbol_variables), /*rt_vars=*/{},
       constraints);
 
   for (const auto& [constraint_expr, interval] : tile_constraints) {
     offset_indexing_map.AddConstraint(
-        constraint_expr.ReplaceDimsAndSymbols(dim_replacements,
-                                              symbol_replacements),
+        ReplaceDimsAndSymbols(constraint_expr, dim_replacements,
+                              symbol_replacements),
         interval);
   }
   offset_indexing_map.Simplify();
@@ -701,6 +710,17 @@ bool HasUnlegalizedI1Storage(mlir::Operation* op) {
   if (auto tiled = mlir::dyn_cast<TiledBufferInterface>(op)) {
     return tiled.getBuffer().getType().getElementType().isInteger(1) ||
            tiled.getTile().getType().getElementType().isInteger(1);
+  }
+  if (auto gather = mlir::dyn_cast<GatherOp>(op)) {
+    return IsI1MemRef(gather.getSource().getType()) ||
+           gather.getType().getElementType().isInteger(1);
+  }
+  if (auto scatter = mlir::dyn_cast<ScatterOp>(op)) {
+    return llvm::any_of(scatter.getDestinations(),
+                        [](Value d) { return IsI1MemRef(d.getType()); }) ||
+           llvm::any_of(scatter.getSources(), [](Value s) {
+             return mlir::getElementTypeOrSelf(s.getType()).isInteger(1);
+           });
   }
   return false;
 }
@@ -993,11 +1013,10 @@ Value Bitcast(mlir::ImplicitLocOpBuilder& b, Value value, Type type) {
 }
 
 /*static */ absl::StatusOr<TileInfo> TileInfo::Construct(
-    EmitterContext& emitter_ctx, const gpu::TiledHloInstruction& tiled_hlo,
+    EmitterContext& emitter_ctx, const TiledHloInstruction& tiled_hlo,
     int64_t output_index) {
-  const Shape& logical_shape =
-      gpu::GetFirstShape(tiled_hlo.hlo(), output_index);
-  const gpu::Tile& tile = tiled_hlo.tile(output_index);
+  const Shape& logical_shape = GetFirstShape(tiled_hlo.hlo(), output_index);
+  const OpTile& tile = tiled_hlo.tile(output_index);
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> logical_tile_strides,
                    tile.GetStaticTileStrides());
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> storage_tile_strides,
@@ -1222,17 +1241,15 @@ absl::StatusOr<Type> GetMlirType(
 }
 
 std::optional<RootPeerBufferInfo> GetRootPeerBufferInfo(
-    const gpu::TilingSpace& tiling_space, const HloInstruction& root_hlo) {
+    const TilingSpace& tiling_space, const HloInstruction& root_hlo) {
   for (int64_t dim = 0;
-       dim <
-       static_cast<int64_t>(gpu::GetFirstShape(&root_hlo).dimensions().size());
+       dim < static_cast<int64_t>(GetFirstShape(&root_hlo).dimensions().size());
        ++dim) {
-    const gpu::TilingSpace::DimensionInfo& dim_info =
+    const TilingSpace::DimensionInfo& dim_info =
         tiling_space.GetDimensionInfo(root_hlo, dim);
     if (dim_info.peer_dim.has_value() &&
-        dim_info.peer_dim->mode ==
-            gpu::TilingSpace::PeerIndexing::kPerPeerBuffer) {
-      gpu::TiledDimId replica_dim_id = dim_info.peer_dim->dim_id;
+        dim_info.peer_dim->mode == TilingSpace::PeerIndexing::kPerPeerBuffer) {
+      TiledDimId replica_dim_id = dim_info.peer_dim->dim_id;
       return RootPeerBufferInfo{
           dim, replica_dim_id,
           tiling_space.dimensions()[replica_dim_id.value()].dimension_size};
@@ -1304,7 +1321,7 @@ absl::StatusOr<TensorValue> EmitTiledBroadcastedReshape(
   SmallVector<int64_t> padded_output_tile_sizes =
       GetPaddedTileSizes(output_tile_sizes);
   SmallVector<int64_t> dim_positions =
-      gpu::PositionsOfNonTrivialDims(output_shape.dimensions());
+      PositionsOfNonTrivialDims(output_shape.dimensions());
   // If all output dimensions are non-trivial, no broadcast expansion is needed.
   if (dim_positions.size() == padded_output_tile_sizes.size()) {
     return EmitTiledReshape(b, padded_output_tile_sizes, input);
@@ -1375,48 +1392,86 @@ bool CombinerResultsUseAccumulatorAndInput(const HloComputation& combiner) {
              : uses_both(root);
 }
 
-absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
-                                   const HloComputation* reduction_computation,
-                                   mlir::Operation* reduction) {
-  mlir::Location loc = b.getLoc();
+absl::Status EmitScalarComputationRegion(
+    mlir::ImplicitLocOpBuilder& b, const HloComputation* computation,
+    mlir::Operation* op,
+    absl::FunctionRef<void(mlir::ImplicitLocOpBuilder&, mlir::ValueRange)>
+        emit_terminator) {
   SmallVector<Type> argument_types;
+  argument_types.reserve(computation->num_parameters());
   for (const HloInstruction* parameter :
-       reduction_computation->parameter_instructions()) {
+       computation->parameter_instructions()) {
     ABSL_ASSIGN_OR_RETURN(
         Type element_type,
         PrimitiveTypeToMlirType(b, parameter->shape().element_type()));
     argument_types.push_back(mlir::RankedTensorType::get({}, element_type));
   }
-  mlir::Block* reducer =
-      b.createBlock(&reduction->getRegion(0), {}, argument_types,
-                    SmallVector<mlir::Location>(argument_types.size(), loc));
-  b.setInsertionPointToStart(reducer);
+  mlir::OpBuilder::InsertionGuard guard(b);
+  mlir::Block* body = b.createBlock(
+      &op->getRegion(0), {}, argument_types,
+      SmallVector<mlir::Location>(argument_types.size(), b.getLoc()));
+  b.setInsertionPointToStart(body);
 
   std::vector<const HloInstruction*> to_emit;
   absl::flat_hash_map<const HloInstruction*, TensorValue> region_values;
-  for (const HloInstruction* instr :
-       reduction_computation->MakeInstructionPostOrder()) {
+  for (const HloInstruction* instr : computation->MakeInstructionPostOrder()) {
     if (instr->opcode() == HloOpcode::kParameter) {
-      auto argument = mlir::cast<mlir::TypedValue<mlir::RankedTensorType>>(
-          reducer->getArgument(instr->parameter_number()));
-
-      if (!argument) {
-        return Internal("Expected reducer argument to be a tensor.");
-      }
-
+      auto argument =
+          mlir::cast<TensorValue>(body->getArgument(instr->parameter_number()));
       TF_RET_CHECK(region_values.insert({instr, argument}).second);
     } else {
       to_emit.push_back(instr);
     }
   }
-
   TF_RET_CHECK(!to_emit.empty());
-
   ABSL_RETURN_IF_ERROR(EmitScope(b, to_emit, region_values).status());
-  mlir::stablehlo::ReturnOp::create(
-      b, GetComputationResults(*reduction_computation, region_values));
-  b.setInsertionPointAfter(reduction);
+  emit_terminator(b, GetComputationResults(*computation, region_values));
   return absl::OkStatus();
+}
+
+absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
+                                   const HloComputation* reduction_computation,
+                                   mlir::Operation* reduction) {
+  return EmitScalarComputationRegion(
+      b, reduction_computation, reduction,
+      [](mlir::ImplicitLocOpBuilder& builder, mlir::ValueRange results) {
+        mlir::stablehlo::ReturnOp::create(builder, results);
+      });
+}
+
+mlir::Value EmitterContext::GetBuffer(BufferKind kind, int64_t index) const {
+  return buffers_.Get(kind, index);
+}
+
+KernelBuffers::KernelBuffers(xtile::EntryFuncOp fn, int64_t num_inputs)
+    : fn_(fn), num_inputs_(num_inputs) {
+  CHECK(fn) << "KernelBuffers requires a non-null entry function";
+  CHECK_GE(num_inputs, 0) << "num_inputs must be non-negative";
+  CHECK_LE(num_inputs, static_cast<int64_t>(fn.getInputOutputBuffers().size()))
+      << "num_inputs exceeds the entry function's input/output buffers";
+}
+
+int64_t KernelBuffers::num_outputs() const {
+  xtile::EntryFuncOp fn = fn_;
+  return static_cast<int64_t>(fn.getInputOutputBuffers().size()) - num_inputs_;
+}
+
+mlir::Value KernelBuffers::Get(BufferKind kind, int64_t index) const {
+  xtile::EntryFuncOp fn = fn_;
+  llvm::ArrayRef<mlir::BlockArgument> io_buffers = fn.getInputOutputBuffers();
+  auto select_buffers = [&]() -> llvm::ArrayRef<mlir::BlockArgument> {
+    switch (kind) {
+      case BufferKind::kInput:
+        return io_buffers.take_front(num_inputs_);
+      case BufferKind::kOutput:
+        return io_buffers.drop_front(num_inputs_);
+    }
+    LOG(FATAL) << "Unexpected BufferKind: " << static_cast<int>(kind);
+  };
+  llvm::ArrayRef<mlir::BlockArgument> buffers = select_buffers();
+  CHECK_GE(index, 0);
+  CHECK_LT(index, static_cast<int64_t>(buffers.size()));
+  return buffers[index];
 }
 
 }  // namespace xla::xtile

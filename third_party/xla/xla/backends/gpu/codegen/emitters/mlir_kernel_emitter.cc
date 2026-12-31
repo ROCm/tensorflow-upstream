@@ -95,6 +95,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/target_util.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
@@ -111,6 +112,7 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/emitters/transforms/pass_pipelines.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
@@ -118,9 +120,9 @@ limitations under the License.
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/frontend_attributes.h"
 #include "xla/future.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -131,13 +133,13 @@ limitations under the License.
 #include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
@@ -256,10 +258,12 @@ std::unique_ptr<mlir::MLIRContext> CreateMlirContext() {
 absl::StatusOr<MlirKernelSource> MlirKernelEmitter::Emit(
     mlir::MLIRContext* mlir_context, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
-    const BufferAssignment* buffer_assignment) const {
-  ABSL_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> module,
-                   CreateMLIRModule(*mlir_context, fusion, entry_function_name,
-                                    buffer_assignment));
+    const BufferAssignment* buffer_assignment,
+    emitters::KernelArguments::Options kernel_arguments_options) const {
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      CreateMLIRModule(*mlir_context, fusion, entry_function_name,
+                       buffer_assignment, kernel_arguments_options));
   return MlirKernelSource(nullptr, std::move(module));
 }
 
@@ -299,6 +303,19 @@ MlirKernelEmitter::MaybeSplitGridDimensionX(uint64_t num_threads_x,
   VLOG(1) << num_blocks_x << " splitting as: " << dimx << "x" << dimy
           << " wasted blocks: " << (dimx * dimy - num_blocks_x);
   return {dimx, dimy};
+}
+
+/* static */ LaunchDimensions MlirKernelEmitter::MaybeSplitLaunchDimensionsX(
+    const LaunchDimensions& dims, const se::DeviceDescription& info) {
+  const se::BlockDim& blocks = dims.block_counts();
+  std::array<uint64_t, 2> split_x = MaybeSplitGridDimensionX(
+      dims.thread_counts_per_block().x, blocks.x, info);
+  if (split_x[0] == blocks.x) {
+    return dims;
+  }
+  CHECK_EQ(blocks.z, 1) << "Unable to split launch dimensions";
+  return LaunchDimensions(se::BlockDim(split_x[0], split_x[1], blocks.y),
+                          dims.thread_counts_per_block());
 }
 
 Value MlirKernelEmitter::EmitWorkGroupId(mlir::ImplicitLocOpBuilder& builder,
@@ -405,13 +422,24 @@ AsyncThunkSequence MlirKernelFusion::Emit(
     ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   VLOG(4) << "Fusion: " << fusion.fused_instructions_computation()->ToString();
+  const bool use_pdl =
+      IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   thunk_emitter_context.gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments args,
                    emitters::KernelArguments::Create(
                        thunk_emitter_context.buffer_assignment(),
-                       GetDefaultBufferAlignment(), &fusion));
+                       GetDefaultBufferAlignment(), &fusion, arg_options));
+  std::string discriminator = "MlirKernelFusion";
+  if (frontend::DoesPdlLaunch(fusion)) {
+    absl::StrAppend(&discriminator, ",pdl_launch");
+  }
   // The hints depend on which operands other instructions read, which the
   // fused computation and the arguments do not capture.
-  std::string discriminator = "MlirKernelFusion";
   if (NontemporalHintsEnabled(fusion,
                               thunk_emitter_context.gpu_device_info())) {
     absl::StrAppend(&discriminator, ",nontemporal_hints,read_elsewhere=");
@@ -437,9 +465,6 @@ AsyncThunkSequence MlirKernelFusion::Emit(
                                kernel_name,
                                &thunk_emitter_context.buffer_assignment(),
                                **borrowed_context));
-            bool use_pdl =
-                IsPdlEnabled(fusion.GetModule()->config().debug_options(),
-                             thunk_emitter_context.gpu_compute_capability());
             GpuKernelSpec spec(kernel_name, launch_dimensions(), args,
                                /*scratch_bytes=*/std::nullopt, use_pdl);
             MlirKernelDefinition kernel_def(spec, std::move(source));
@@ -547,20 +572,22 @@ void AnnotatePiecewiseReads(mlir::ModuleOp module,
       fusion.fused_instructions(), HloPredicateIsOp<HloOpcode::kScatter>);
   std::vector<const HloInstruction*> operands(fusion.operands().begin(),
                                               fusion.operands().end());
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
   llvm::SmallVector<IndexingMap, 4> logical_to_linearized =
-      MapLogicalToLinearizedPhysicalShape(operands, mlir_context);
+      MapLogicalToLinearizedPhysicalShape(operands, symbolic_expr_context);
   GroupedByOpIndexingMap thread_id_to_operand;
   const int64_t num_roots =
       analysis != nullptr && !has_scatter ? analysis->fusion_root_count() : 0;
   for (int64_t root = 0; root < num_roots; ++root) {
     const std::optional<std::vector<IndexingMap>> hero_maps =
-        emitter.ComputeThreadIdToInputIndexing(root, mlir_context);
+        emitter.ComputeThreadIdToInputIndexing(root, symbolic_expr_context);
     if (!hero_maps.has_value()) {
       continue;
     }
     GetThreadIdToInputMemoryLayoutsMaps(
         analysis->fusion(), *hero_maps, analysis->fusion_hero(root), operands,
-        logical_to_linearized, mlir_context, thread_id_to_operand);
+        logical_to_linearized, symbolic_expr_context, thread_id_to_operand);
   }
   mlir::Builder builder(mlir_context);
   const int64_t num_args = entry.getNumArguments();
@@ -611,9 +638,16 @@ absl::StatusOr<MlirKernelSource> MlirKernelFusion::EmitMlirSource(
   mlir_context.appendDialectRegistry(MlirKernelEmitter::GetDialectRegistry());
   mlir_context.loadAllAvailableDialects();
 
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance =
+          IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                       device.gpu_compute_capability())};
   ABSL_ASSIGN_OR_RETURN(MlirKernelSource source,
                    emitter_->Emit(&mlir_context, fusion, entry_function_name,
-                                  buffer_assignment));
+                                  buffer_assignment, arg_options));
 
   if (frontend::DoesPdlLaunch(fusion)) {
     source.module()->setAttr(frontend::kXlaPdlLaunch,
@@ -641,14 +675,16 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
 MlirKernelEmitter::CreateMLIRModule(
     MLIRContext& mlir_context, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
-    const BufferAssignment* buffer_assignment) const {
+    const BufferAssignment* buffer_assignment,
+    emitters::KernelArguments::Options kernel_arguments_options) const {
   mlir::OwningOpRef<mlir::ModuleOp> module = llvm_ir::CreateMlirModuleOp(
       emitters::GetInstructionLocation(fusion, &mlir_context));
 
-  ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
-                   emitters::EmitKernelApi(*module, fusion, buffer_assignment,
-                                           GetDefaultBufferAlignment(),
-                                           entry_function_name));
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::func::FuncOp entry_func,
+      emitters::EmitKernelApi(*module, fusion, buffer_assignment,
+                              GetDefaultBufferAlignment(), entry_function_name,
+                              kernel_arguments_options));
   SetBackendKind(&mlir_context, entry_func, BackendKind::kGpu);
 
   ABSL_RETURN_IF_ERROR(EmitMlir(module.get(), entry_func, fusion, mlir_context));
@@ -673,10 +709,12 @@ emitters::EpilogueSpecification MlirKernelEmitter::GetEpilogueForOutputIndexing(
     root_to_index[&root.instruction()] = root_to_index.size();
   }
 
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
   result.root_indexing.reserve(roots.size());
   for (auto* root : roots) {
-    auto indexing =
-        ComputeThreadIdToOutputIndexing(root_to_index[root], mlir_context);
+    auto indexing = ComputeThreadIdToOutputIndexing(root_to_index[root],
+                                                    symbolic_expr_context);
     if (result.index_ranges.empty()) {
       result.index_ranges.reserve(indexing->GetDimensionCount() +
                                   indexing->GetSymbolCount());
@@ -689,7 +727,8 @@ emitters::EpilogueSpecification MlirKernelEmitter::GetEpilogueForOutputIndexing(
     }
     auto* hero = root_to_hero[root];
     auto epilogue_indexing = ComputeEpilogueInputToOutputIndexing(
-        {*hero, &analysis.fusion()}, {*root, &analysis.fusion()}, mlir_context);
+        {*hero, &analysis.fusion()}, {*root, &analysis.fusion()},
+        symbolic_expr_context);
     result.root_indexing.push_back(
         ComposeIndexingMaps(*indexing, epilogue_indexing));
   }
@@ -735,21 +774,22 @@ absl::Status MlirKernelEmitter::EmitMlir(mlir::ModuleOp module,
 
 IndexingMap MlirKernelEmitter::GetDefaultThreadIdIndexingMap(
     const LaunchDimensions& launch_dims, int unroll_factor, const Shape& shape,
-    mlir::MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   WorkDimensions work_dimensions = launch_dims.AsWorkDimensions();
   work_dimensions.work_tile_size.dimensions.push_back(unroll_factor);
   return emitters::GetDefaultWorkItemIndexingMap(work_dimensions, shape,
-                                                 mlir_context);
+                                                 symbolic_expr_context);
 }
 
 void AddLoopTransformationPasses(mlir::OpPassManager& pm,
                                  const se::DeviceDescription& device,
                                  int max_unroll_factor) {
   pm.addNestedPass<FuncOp>(createLowerXlaSharedPass());
-  emitters::LowerXlaToScfPassOptions lower_xla_to_scf_options;
-  lower_xla_to_scf_options.warp_size = device.threads_per_warp();
+  pm.addNestedPass<FuncOp>(emitters::createLowerXlaToScfPass());
+  LowerShuffleReducePassOptions lower_shuffle_reduce_options;
+  lower_shuffle_reduce_options.warp_size_ = device.threads_per_warp();
   pm.addNestedPass<FuncOp>(
-      emitters::createLowerXlaToScfPass(lower_xla_to_scf_options));
+      createLowerShuffleReducePass(lower_shuffle_reduce_options));
   pm.addPass(mlir::createInlinerPass({}, [&](mlir::OpPassManager& pm) {
     // CSE after inlining because inlining can introduce duplicates.
     pm.addPass(mlir::createCSEPass());
@@ -760,7 +800,7 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
   pm.addNestedPass<FuncOp>(emitters::createLowerXlaLoopsToScfPass());
   pm.addPass(mlir::stablehlo::createStablehloConvertToSignlessPass());
   pm.addPass(emitters::createPropagateSliceIndicesPass());
-  pm.addPass(emitters::createFlattenTensorsPass());
+  pm.addPass(createFlattenTensorsPass());
   // We need LICM before unswitching loops, because our loop unswitcher only
   // detects for loops with a single if inside them.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());
@@ -804,18 +844,13 @@ void AddLoweringPasses(mlir::OpPassManager& pm,
   // simplify-affine has maximally folded expressions to work with.
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
-  // LLVM SPIR-V backend does not use nan-propagiting float minimum/maximum
+  // LLVM SPIR-V backend does not use nan-propagating float minimum/maximum
   // (IEEE 754-2019) semantics, so we need to use explicit NaN propagation for
-  // min/max operations on oneAPI platform. This condition is exercised only if
-  // fast_min_max is false.
-  bool use_explicit_nan_propagation =
-      device.gpu_compute_capability().IsOneAPI();
-  emitters::SimplifyArithPassOptions simplify_arith_options;
-  simplify_arith_options.fast_min_max_ = false;
+  // min/max operations on oneAPI platform.
+  SimplifyArithPassOptions simplify_arith_options;
   simplify_arith_options.explicit_nan_propagation_ =
-      use_explicit_nan_propagation;
-  pm.addNestedPass<FuncOp>(
-      emitters::createSimplifyArithPass(simplify_arith_options));
+      device.gpu_compute_capability().IsOneAPI();
+  pm.addNestedPass<FuncOp>(createSimplifyArithPass(simplify_arith_options));
   pm.addPass(emitters::createSimplifyAffinePass());
   pm.addPass(createConvertIndexTypePass());
   // simplify-affine lowers most affine.apply ops, but if it can't prove a

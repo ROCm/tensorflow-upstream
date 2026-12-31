@@ -19,9 +19,9 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -39,9 +39,8 @@ namespace xla::gpu {
 class ConvertTritonGemmConfig : public HloModulePass {
  public:
   explicit ConvertTritonGemmConfig(
-      const se::DeviceDescription& device_description,
-      mlir::MLIRContext* mlir_context)
-      : device_description_(device_description), mlir_context_(mlir_context) {}
+      const se::DeviceDescription& device_description)
+      : device_description_(device_description) {}
 
   absl::string_view name() const override {
     return "convert_triton_gemm_config";
@@ -54,7 +53,6 @@ class ConvertTritonGemmConfig : public HloModulePass {
 
  private:
   const se::DeviceDescription device_description_;
-  mlir::MLIRContext* mlir_context_;
 };
 
 // Returns block level parameters based on tile sizes for the root of the
@@ -63,7 +61,7 @@ class ConvertTritonGemmConfig : public HloModulePass {
 // of the dot.
 absl::StatusOr<xla::xtile::BlockLevelParameters> FindBlockLevelParameters(
     const HloInstruction* dot, const TritonGemmConfig& config,
-    mlir::MLIRContext* mlir_context,
+    SymbolicExprContext* symbolic_expr_context,
     const se::DeviceDescription& device_description);
 
 // Same as above, but always uses the experimental TilingSpace propagation
@@ -72,8 +70,9 @@ absl::StatusOr<xla::xtile::BlockLevelParameters> FindBlockLevelParameters(
 // yet, e.g. a producer-consumer fusion adaptor.
 absl::StatusOr<xla::xtile::BlockLevelParameters> FindBlockLevelParameters(
     const HloFusionAdaptor& fusion_adaptor, const HloInstruction* dot,
-    const TritonGemmConfig& config, mlir::MLIRContext* mlir_context,
+    const TritonGemmConfig& config, SymbolicExprContext* symbolic_expr_context,
     const se::DeviceDescription& device_description);
+
 
 }  // namespace xla::gpu
 

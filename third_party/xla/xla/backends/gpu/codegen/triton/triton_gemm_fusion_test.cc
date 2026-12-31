@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/test_utils.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/backends/gpu/tests/gpu_pjrt_codegen_test.h"
@@ -49,7 +50,6 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/layout_util.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -122,9 +122,9 @@ class TritonTest : public HloInterpreterReferenceMixin<GpuPjRtCodegenTest> {
   GetModuleAndNestedFusionMetadata(absl::string_view hlo_text) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
                      ParseAndReturnVerifiedModule(hlo_text));
-    ABSL_ASSIGN_OR_RETURN(bool converted, ConvertTritonGemmConfig(
-                                         device_description(), &mlir_context_)
-                                         .Run(module.get()));
+    ABSL_ASSIGN_OR_RETURN(
+        bool converted,
+        ConvertTritonGemmConfig(device_description()).Run(module.get()));
     if (!converted) {
       return absl::InternalError("Failed to convert the GEMM fusion.");
     }
@@ -1395,9 +1395,9 @@ ENTRY e {
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  ASSERT_OK_AND_ASSIGN(bool converted, ConvertTritonGemmConfig(
-                                           device_description(), &mlir_context_)
-                                           .Run(module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool converted,
+      ConvertTritonGemmConfig(device_description()).Run(module.get()));
   EXPECT_TRUE(converted);
   EXPECT_TRUE(RunAndCompareNoHloPasses(
       std::move(module), ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));

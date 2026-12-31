@@ -69,6 +69,16 @@ filegroup(
 )
 
 cc_library(
+    name = "parallel_for_runner",
+    hdrs = ["parallel_for_runner.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_google_absl//absl/functional:function_ref",
+        "@tsl//tsl/platform:denormal",
+    ],
+)
+
+cc_library(
     name = "buffer_allocations",
     hdrs = ["buffer_allocations.h"],
     deps = [
@@ -119,6 +129,7 @@ cc_library(
     hdrs = ["kernel.h"],
     deps = [
         ":kernel_c_api",
+        ":parallel_for_runner",
         ":work_queue",
         "//xla:util",
         "//xla/runtime:work_group",
@@ -128,6 +139,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
     ],
@@ -162,6 +174,7 @@ cc_library(
         ":kernel_c_api",
         "//xla/tsl/lib/gtl:int_type",
         "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
@@ -192,6 +205,104 @@ xla_cc_test(
     ],
 )
 
+cc_library(
+    name = "shared_object_function_library_linux",
+    srcs = [
+        "shared_object_function_library.cc",
+        "shared_object_function_library_linux.cc",
+    ],
+    hdrs = ["shared_object_function_library.h"],
+    tags = if_google(["avoid_dep"]),
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":function_library",
+        "//xla/backends/cpu/codegen:builtin_symbols",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:any_span",
+    ],
+)
+
+cc_library(
+    name = "shared_object_function_library_unsupported",
+    srcs = [
+        "shared_object_function_library.cc",
+        "shared_object_function_library_unsupported.cc",
+    ],
+    hdrs = ["shared_object_function_library.h"],
+    tags = if_google(["avoid_dep"]),
+    visibility = ["//visibility:private"],
+    deps = [
+        ":function_library",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:any_span",
+    ],
+)
+
+# Must not depend on LLVM: it's the loader for runtimes that can't link LLVM.
+cc_library(
+    name = "shared_object_function_library",
+    hdrs = ["shared_object_function_library.h"],
+    deps = [
+        ":function_library",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:any_span",
+    ] + select({
+        "@platforms//os:linux": [
+            ":shared_object_function_library_linux",  # keep: implements shared_object_function_library.h
+        ],
+        "//conditions:default": [
+            ":shared_object_function_library_unsupported",  # keep: implements shared_object_function_library.h
+        ],
+    }),
+)
+
+xla_cc_test(
+    name = "shared_object_function_library_test",
+    srcs = ["shared_object_function_library_test.cc"],
+    tags = [
+        # Shared objects can only be linked and loaded on Linux.
+        "no_mac",
+        "no_windows",
+        # The loaded shared objects aren't MSan-instrumented.
+        "nomsan",
+    ],
+    deps = [
+        ":function_library",
+        ":kernel_c_api",
+        ":shared_object_function_library",
+        "//xla/backends/cpu/codegen:builtin_symbols",
+        "//xla/backends/cpu/codegen:shared_object_linker",
+        "//xla/backends/cpu/codegen:shared_object_test_util",
+        "//xla/service/cpu:executable_proto_cc",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
 tf_proto_library(
     name = "thunk_proto",
     srcs = ["thunk.proto"],
@@ -202,10 +313,10 @@ tf_proto_library(
         "//xla:xla_data_proto",
         "//xla/backends/cpu:xnn_fusion_options_proto",
         "//xla/backends/cpu:ynn_fusion_options_proto",
+        "//xla/backends/cpu/libraries/onednn:onednn_config_proto",
         "//xla/service:buffer_assignment_proto",
         "//xla/service:hlo_proto",
         "//xla/service:shaped_slice_proto",
-        "//xla/service/cpu:onednn_config_proto",
     ],
 )
 
@@ -216,6 +327,8 @@ cc_library(
     deps = [
         ":buffer_allocations",
         ":function_library",
+        ":parallel_for_runner",
+        ":work_queue",
         ":xfeed_manager",
         "//xla:executable_run_options",
         "//xla/backends/cpu/collectives:cpu_collectives",
@@ -241,6 +354,7 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@eigen_archive//:eigen3",
         "@tsl//tsl/platform",
         "@tsl//tsl/profiler/lib:traceme_encode",
     ],
@@ -698,7 +812,6 @@ cc_library(
     deps = [
         ":buffer_allocations",
         ":thunk",
-        ":work_queue",
         "//xla:shape_util",
         "//xla:util",
         "//xla/pjrt:transpose",
@@ -727,8 +840,10 @@ xla_cc_test(
     deps = [
         ":buffer_allocations",
         ":copy_thunk",
+        ":parallel_for_runner",
         ":thunk",
         ":thunk_testlib",
+        "//xla:literal",
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
@@ -736,6 +851,7 @@ xla_cc_test(
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -794,6 +910,9 @@ xla_cc_test(
         "//xla:custom_options",
         "//xla:executable_run_options",
         "//xla/ffi",
+        "//xla/ffi:execution_context",
+        "//xla/runtime:device_id",
+        "//xla/service:device_assignment",
         "//xla/service:hlo_proto_cc",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -1059,7 +1178,9 @@ cc_library(
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
@@ -1085,18 +1206,23 @@ xla_cc_test(
         ":function_library",
         ":kernel_c_api",
         ":kernel_thunk",
+        ":parallel_for_runner",
         ":thunk",
         ":thunk_testlib",
         "//xla:literal_util",
         "//xla/runtime:work_group",
         "//xla/service:buffer_allocation",
         "//xla/tsl/concurrency:async_value",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
+        "@com_google_absl//absl/base:config",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
+        "@eigen_archive//:eigen3",
         "@tsl//tsl/platform",
     ],
 )
@@ -1226,7 +1352,6 @@ cc_library(
         ":function_library",
         ":sort_lib",
         ":thunk",
-        ":work_queue",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",

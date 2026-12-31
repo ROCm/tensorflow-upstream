@@ -21,7 +21,6 @@ limitations under the License.
 #include <deque>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -49,8 +48,10 @@ limitations under the License.
 #include "riegeli/bytes/writer.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/collectives/gpu_clique_key.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/annotation.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
@@ -66,6 +67,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 #include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
+#include "xla/backends/gpu/runtime/ffi_kernel_registry.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
 #include "xla/backends/gpu/runtime/gpu_executable_run_options.h"
 #include "xla/backends/gpu/runtime/gpu_module_globals.h"
@@ -88,13 +90,12 @@ limitations under the License.
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/hang_watchdog.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/dump.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
@@ -120,17 +121,19 @@ limitations under the License.
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/event_based_timer.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/kernel_stats.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_id.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
-#include "xla/tsl/platform/env_time.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/logging.h"
-#include "xla/tsl/util/sorted_range.h"
+#include "xla/tuple_tree.h"
 #include "xla/util.h"
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
 #include "xla/util/split_proto/split_gpu_executable_writer.h"
@@ -141,6 +144,23 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
+
+bool DeviceMatchesTargetDevice(
+    const se::DeviceGpuComputeCapability& device_cc,
+    const se::TargetGpuComputeCapability& target_cc) {
+  if (const se::TargetCudaComputeCapability* target_cuda =
+          target_cc.cuda_compute_capability()) {
+    const se::DeviceCudaComputeCapability* device_cuda =
+        device_cc.cuda_compute_capability();
+    // Compare (major, minor) explicitly rather than operator== while
+    // DeviceCudaComputeCapability aliases legacy CudaComputeCapability
+    // carrying feature_extension (b/592571332).
+    return device_cuda != nullptr &&
+           device_cuda->major == target_cuda->major_version() &&
+           device_cuda->minor == target_cuda->minor_version();
+  }
+  return target_cc.device_capability() == device_cc;
+}
 
 std::optional<absl::flat_hash_map<std::string, const HloInstruction*>>
 MakeConstantsMap(HloModule* absl_nullable debug_module) {
@@ -501,8 +521,7 @@ static absl::Status RunThunkPasses(
 // ThunkBufferDebugPass rejects tuple slices.
 static absl::StatusOr<std::vector<ShapedSlice>> GetModuleOutputSlices(
     const ProgramShape& program_shape,
-    const absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>&
-        output_info,
+    const TupleTree<std::optional<GpuExecutable::OutputInfo>>& output_info,
     absl::Span<const BufferAllocation> allocations) {
   std::vector<ShapedSlice> output_slices;
 
@@ -517,10 +536,10 @@ static absl::StatusOr<std::vector<ShapedSlice>> GetModuleOutputSlices(
           return absl::OkStatus();
         }
         auto it = output_info.find(index);
-        if (it == output_info.end()) {
+        if (it == output_info.end() || !it->second.has_value()) {
           return absl::InternalError("No output info for index");
         }
-        const GpuExecutable::OutputInfo& output_info = it->second;
+        const GpuExecutable::OutputInfo& output_info = *it->second;
 
         TF_RET_CHECK(output_info.allocation_index < allocations.size())
             << "Output allocation index out of bounds: "
@@ -652,10 +671,24 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
                      ShouldCollectiveUseMinimalResource(*params.debug_module));
   }
 
+  se::TargetGpuComputeCapability target_compute_capability;
+  if (params.target_compute_capability.has_value()) {
+    target_compute_capability = *params.target_compute_capability;
+  } else if (params.gpu_topology.has_value() &&
+             params.gpu_topology->has_gpu_target_config()) {
+    target_compute_capability =
+        params.gpu_topology->gpu_target_config().target_compute_capability;
+  } else {
+    ABSL_ASSIGN_OR_RETURN(target_compute_capability,
+                     se::TargetGpuComputeCapability::FromLegacy(
+                         params.device_description.gpu_compute_capability()));
+  }
+
   return std::unique_ptr<GpuExecutable>(new GpuExecutable(
       std::move(params.debug_module), std::move(params.binary),
       std::move(params.dnn_compiled_graphs),
-      std::move(params.device_description), std::move(executor),
+      std::move(params.device_description),
+      std::move(target_compute_capability), std::move(executor),
       std::move(params.module_name), std::move(params.program_shape),
       std::move(params.allocations), std::move(allocator.MutableAllocations()),
       std::move(params.alias_info), std::move(params.debug_options),
@@ -675,12 +708,13 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
 GpuExecutable::GpuExecutable(
     std::shared_ptr<HloModule> debug_module, std::vector<uint8_t> binary,
     BinaryMap dnn_compiled_graphs, se::DeviceDescription device_description,
+    se::TargetGpuComputeCapability target_compute_capability,
     std::unique_ptr<ThunkExecutor> executable, std::string module_name,
     ProgramShape program_shape, std::vector<BufferAllocation> allocations,
     std::deque<BufferAllocation> thunk_pass_allocations,
     std::unique_ptr<GpuAliasInfo> alias_info, DebugOptions debug_options,
     std::vector<ConstantInfo> constants,
-    absl::flat_hash_map<ShapeIndex, OutputInfo> output_info,
+    TupleTree<std::optional<OutputInfo>> output_info,
     bool enable_debug_info_manager, ModuleStats module_stats,
     absl::StatusOr<std::vector<ThunkProto>> thunk_sequence_proto,
     se::ExecutableAbiVersion executable_abi_version,
@@ -694,7 +728,7 @@ GpuExecutable::GpuExecutable(
     : HloModuleExecutable(std::move(debug_module)),
       binary_(std::move(binary)),
       dnn_compiled_graphs_(std::move(dnn_compiled_graphs)),
-      gpu_version_(device_description.gpu_compute_capability()),
+      gpu_version_(std::move(target_compute_capability)),
       locality_domain_count_(device_description.locality_domain_count()),
       ffi_kernel_registry_(
           gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0),
@@ -767,19 +801,28 @@ absl::Status GpuExecutable::CheckCompatibilityWithServiceExecutableRunOptions(
   if (platform_id == se::rocm::kROCmPlatformId) {
     auto cc = main_stream->GetRocmComputeCapability();
     std::string stream_arch = cc.gcn_arch_name();
-    std::string gpu_exec_arch =
-        gpu_version_.rocm_compute_capability()->gcn_arch_name();
-    TF_RET_CHECK(stream_arch == gpu_exec_arch)
-        << "AMDGPU GCN ISA version mismatch; expected {" << gpu_exec_arch
-        << ", but was " << stream_arch;
+    const se::RocmComputeCapability* exec_cc =
+        gpu_version_.rocm_compute_capability();
+    TF_RET_CHECK(exec_cc != nullptr && stream_arch == exec_cc->gcn_arch_name())
+        << "AMDGPU GCN ISA version mismatch; expected {"
+        << gpu_version_.ToString() << ", but was " << stream_arch;
   } else if (platform_id == se::cuda::kCudaPlatformId) {
-    se::CudaComputeCapability cc = main_stream->GetCudaComputeCapability();
-    TF_RET_CHECK(cc == *gpu_version_.cuda_compute_capability())
+    se::DeviceCudaComputeCapability cc =
+        main_stream->GetCudaComputeCapability();
+    const se::TargetCudaComputeCapability* exec_cc =
+        gpu_version_.cuda_compute_capability();
+    // Compare (major, minor) explicitly rather than operator== while
+    // DeviceCudaComputeCapability aliases legacy CudaComputeCapability
+    // carrying feature_extension (b/592571332).
+    TF_RET_CHECK(exec_cc != nullptr && cc.major == exec_cc->major_version() &&
+                 cc.minor == exec_cc->minor_version())
         << "Compute capability mismatch; expected {" << gpu_version_.ToString()
         << "}, but was {" << cc.ToString() << "}";
   } else if (platform_id == se::sycl::kSyclPlatformId) {
     se::OneAPIComputeCapability cc = main_stream->GetOneAPIComputeCapability();
-    TF_RET_CHECK(cc == *gpu_version_.oneapi_compute_capability())
+    const se::OneAPIComputeCapability* exec_cc =
+        gpu_version_.oneapi_compute_capability();
+    TF_RET_CHECK(exec_cc != nullptr && cc == *exec_cc)
         << "Compute capability mismatch; expected {" << gpu_version_.ToString()
         << "}, but was {" << cc.ToString() << "}";
   } else {
@@ -924,8 +967,16 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
   int64_t p2p_max_nchannels = debug_options.xla_gpu_nccl_p2p_max_nchannels();
   bool use_highest_priority_for_async_stream =
       debug_options.xla_gpu_enable_highest_priority_async_stream();
-  bool nccl_window_symmetric =
-      debug_options.xla_gpu_experimental_nccl_window_symmetric();
+  // A symmetric window can hold default memory, where offsets differ by rank.
+  bool all_collectives_use_symmetric_memory =
+      // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
+      debug_options.xla_gpu_experimental_enable_nccl_symmetric_buffers() ||
+      absl::c_any_of(
+          SymmetricMemoryFilters(debug_options),
+          [](const DebugOptions::CollectiveFilter& filter) {
+            return filter.collective() == DebugOptions::ALLCOLLECTIVES &&
+                   !filter.has_max_size_bytes() && !filter.has_op_type();
+          });
 
   se::Stream* main_stream = run_options->stream();
   se::StreamExecutor* executor = main_stream->parent();
@@ -1113,8 +1164,14 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
                    CollectiveParams::Create(
                        *run_options, communication_streams.streams,
                        LocalDeviceId(device_ordinal), collective_max_nchannels,
-                       p2p_max_nchannels, collective_use_minimal_resource,
-                       nccl_window_symmetric));
+                       p2p_max_nchannels, collective_use_minimal_resource));
+  // NCCL has known issues related to symmetric memory below 2.32.6.
+  collective_params.nccl_window_symmetric =
+      debug_options.has_xla_gpu_experimental_nccl_window_symmetric()
+          ? debug_options.xla_gpu_experimental_nccl_window_symmetric()
+          : all_collectives_use_symmetric_memory &&
+                collective_params.collectives->LinkedVersion() >= 23206 &&
+                collective_params.collectives->CompilerVersion() >= 23206;
   collective_params.cache_nccl_window_in_communicator =
       debug_options.xla_gpu_experimental_cache_nccl_window_in_communicator();
 
@@ -1592,14 +1649,16 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
   XLA_VLOG_DEVICE(3, device_ordinal) << buffer_allocations.ToString();
   absl::Span<const BufferAllocation* const> allocations = GetAllocations();
 
-  std::set<se::DeviceAddressBase> buffers_in_result;
+  absl::flat_hash_set<se::DeviceAddressBase> buffers_in_result;
+  buffers_in_result.reserve(output_info_.size());
 
   const bool is_entire_tuple_contents_aliased = [&] {
     for (auto& p : result.MutableResult()->buffers().leaves()) {
-      if (!output_info_.contains(p.first)) {
+      auto it = output_info_.find(p.first);
+      if (it == output_info_.end() || !it->second.has_value()) {
         continue;
       }
-      const OutputInfo& output_info = output_info_.at(p.first);
+      const OutputInfo& output_info = *it->second;
       if (!output_info.alias_config.has_value()) {
         return false;
       }
@@ -1609,10 +1668,11 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
 
   for (auto& p : result.MutableResult()->buffers()) {
     const ShapeIndex& index = p.first;
-    if (!output_info_.contains(index)) {
+    auto it = output_info_.find(index);
+    if (it == output_info_.end() || !it->second.has_value()) {
       continue;
     }
-    const OutputInfo& output_info = output_info_.at(index);
+    const OutputInfo& output_info = *it->second;
     const BufferAllocation* allocation =
         allocations[output_info.allocation_index];
     se::DeviceAddressBase& result_buffer = p.second;
@@ -1812,7 +1872,7 @@ int64_t GpuExecutable::SizeOfGeneratedCodeInBytes() const {
   return size;
 }
 
-absl::StatusOr<absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>>
+absl::StatusOr<TupleTree<std::optional<GpuExecutable::OutputInfo>>>
 GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
   const HloInstruction* root =
       hlo_module.entry_computation()->root_instruction();
@@ -1824,12 +1884,10 @@ GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
     return Unimplemented("Points-to set of root instruction is ambiguous");
   }
 
-  using OutputInfoMap =
-      absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>;
-  OutputInfoMap output;
-  ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
-      root->shape(),
-      [&](const Shape& /*sub_shape*/, const ShapeIndex& index) -> absl::Status {
+  TupleTree<std::optional<GpuExecutable::OutputInfo>> output(root->shape());
+  ABSL_RETURN_IF_ERROR(output.ForEachMutableElementWithStatus(
+      [&](const ShapeIndex& index,
+          std::optional<GpuExecutable::OutputInfo>* info_slot) -> absl::Status {
         const auto& sources = root_value_set.element(index);
         // The points-to set is unambiguous so the set should be a
         // singleton. That is, we know exactly which instruction
@@ -1837,7 +1895,7 @@ GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
         CHECK_EQ(1, sources.values().size());
         HloInstruction* src_hlo = sources.values()[0]->instruction();
 
-        GpuExecutable::OutputInfo& info = output[index];
+        GpuExecutable::OutputInfo& info = info_slot->emplace();
         info.passthrough = src_hlo->opcode() == HloOpcode::kParameter;
         ABSL_ASSIGN_OR_RETURN(
             const BufferAllocation::Slice slice,
@@ -1845,7 +1903,7 @@ GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
         CHECK_EQ(slice.offset(), 0) << "Outputs should get its own slice";
         info.allocation_index = slice.index();
 
-        output[index].alias_config =
+        info.alias_config =
             hlo_module.input_output_alias_config().GetAliasedParameter(index);
 
         return absl::OkStatus();
@@ -1942,11 +2000,13 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
   }
 
   proto.mutable_output_info_map()->Reserve(output_info_.size());
-  for (const auto& [shape_index, output_info] :
-       tsl::KeySortedRange(output_info_)) {
+  for (const auto& [shape_index, output_info] : output_info_) {
+    if (!output_info.has_value()) {
+      continue;
+    }
     auto map_entry = proto.add_output_info_map();
     *map_entry->mutable_shape_index() = shape_index.ToProto();
-    *map_entry->mutable_output_info() = output_info.ToProto();
+    *map_entry->mutable_output_info() = output_info->ToProto();
   }
 
   proto.mutable_constants()->Reserve(constants_.size());
@@ -2070,19 +2130,21 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
     params.dnn_compiled_graphs.emplace(key, value);
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      se::GpuComputeCapability gpu_compute_capability,
-      se::GpuComputeCapability::FromProto(proto.gpu_compute_capability()));
+  ABSL_ASSIGN_OR_RETURN(se::TargetGpuComputeCapability target_compute_capability,
+                   se::TargetGpuComputeCapability::FromProto(
+                       proto.gpu_compute_capability()));
 
-  if (gpu_compute_capability != device_description.gpu_compute_capability()) {
+  if (!DeviceMatchesTargetDevice(device_description.gpu_compute_capability(),
+                                 target_compute_capability)) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "GPU compute capability of serialized executable doesn't match target "
         "device capability. (serialized: %s, target: %s)",
-        gpu_compute_capability.ToString(),
+        target_compute_capability.ToString(),
         device_description.gpu_compute_capability().ToString()));
   }
 
   params.device_description = device_description;
+  params.target_compute_capability = target_compute_capability;
 
   if (proto.has_cpu_target_machine_options()) {
     ABSL_ASSIGN_OR_RETURN(params.cpu_target_machine_options,
@@ -2104,11 +2166,11 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
   *thunk_sequence_proto.mutable_thunks() = proto.thunks();
   ABSL_ASSIGN_OR_RETURN(
       ThunkSequence thunk_sequence,
-      DeserializeThunkSequenceProto(thunk_sequence_proto, params.allocations,
-                                    params.debug_module.get(), platform_name,
-                                    gpu_compute_capability, params.gpu_topology,
-                                    params.debug_options, symbol_resolver,
-                                    params.cpu_target_machine_options));
+      DeserializeThunkSequenceProto(
+          thunk_sequence_proto, params.allocations, params.debug_module.get(),
+          platform_name, target_compute_capability, params.gpu_topology,
+          params.debug_options, symbol_resolver,
+          params.cpu_target_machine_options));
 
   params.executable =
       std::make_unique<ThunkExecutor>(std::move(thunk_sequence));
@@ -2125,18 +2187,25 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
                                                     : nullptr));
   }
 
-  params.output_info.reserve(proto.output_info_map().size());
+  params.module_name = proto.module_name();
+  ABSL_ASSIGN_OR_RETURN(params.program_shape,
+                   ProgramShape::FromProto(proto.program_shape()));
+
+  params.output_info =
+      TupleTree<std::optional<OutputInfo>>(params.program_shape.result());
   for (const auto& output_info_proto : proto.output_info_map()) {
     ShapeIndex shape_index =
         ShapeIndex::FromProto(output_info_proto.shape_index());
     ABSL_ASSIGN_OR_RETURN(OutputInfo output_info,
                      OutputInfo::FromProto(output_info_proto.output_info()));
-    params.output_info.emplace(std::move(shape_index), std::move(output_info));
+    auto it = params.output_info.find(shape_index);
+    if (it == params.output_info.end()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Output info index %s is out of bounds for result shape %s",
+          shape_index.ToString(), params.program_shape.result().ToString()));
+    }
+    it->second = std::move(output_info);
   }
-
-  params.module_name = proto.module_name();
-  ABSL_ASSIGN_OR_RETURN(params.program_shape,
-                   ProgramShape::FromProto(proto.program_shape()));
 
   ABSL_ASSIGN_OR_RETURN(
       params.executable_abi_version,
