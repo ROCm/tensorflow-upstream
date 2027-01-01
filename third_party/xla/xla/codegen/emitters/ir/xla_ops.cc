@@ -63,6 +63,8 @@ limitations under the License.
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Support/WalkResult.h"
 #include "xla/codegen/emitters/ir/xla_dialect.cc.inc"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
@@ -176,6 +178,9 @@ std::optional<Interval> GetIVRange(mlir::Value iv) {
   }
   auto parent = bbarg.getParentBlock()->getParentOp();
   if (auto for_op = mlir::dyn_cast<mlir::scf::ForOp>(parent)) {
+    if (bbarg != for_op.getInductionVar()) {
+      return std::nullopt;
+    }
     llvm::APInt lb, ub;
     if (mlir::matchPattern(for_op.getLowerBound(), mlir::m_ConstantInt(&lb)) &&
         mlir::matchPattern(for_op.getUpperBound(), mlir::m_ConstantInt(&ub))) {
@@ -355,7 +360,8 @@ struct IndexingMapWithAdditions {
 absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
     IndexingMap indexing_map,
     SmallVector<std::pair<int, ApplyIndexingOp>, 2> apply_indexing_ops,
-    mlir::DenseMap<Value, SymbolicExpr> operand_exprs, MLIRContext* ctx) {
+    mlir::DenseMap<Value, SymbolicExpr> operand_exprs) {
+  SymbolicExprContext* ctx = indexing_map.GetSymbolicExprContext();
   int num_dims = indexing_map.GetDimensionCount();
 
   SmallVector<Value> added_dim_args;
@@ -392,10 +398,10 @@ absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
     replacements[operand_exprs[producer_result]] =
         producer.getSymbolicMap()
             .GetResult(producer_result_id)
-            .ReplaceDimsAndSymbols(producer_dim_replacements);
+            .ReplaceVariables(producer_dim_replacements);
     for (const auto& [expr, range] : producer_map.GetSymbolicConstraints()) {
       added_constraints.push_back(
-          {expr.ReplaceDimsAndSymbols(producer_dim_replacements), range});
+          {expr.ReplaceVariables(producer_dim_replacements), range});
     }
   }
 
@@ -405,10 +411,7 @@ absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
                               .Replace(replacements);
   SmallVector<std::pair<SymbolicExpr, Interval>> new_constraints;
   for (const auto& [expr, range] : indexing_map.GetSymbolicConstraints()) {
-    new_constraints.push_back(
-        {expr.ReplaceDimsAndSymbols({}, {}, num_dims, new_num_dims)
-             .Replace(replacements),
-         range});
+    new_constraints.push_back({expr.Replace(replacements), range});
   }
   new_constraints.append(added_constraints.begin(), added_constraints.end());
   IndexingMap new_indexing_map(new_symbolic_map, new_dim_vars,
@@ -517,16 +520,15 @@ struct FoldApplyIndexingSequence
       return rewriter.notifyMatchFailure(indexing_op,
                                          "IndexingMap has unused variables");
     }
-    MLIRContext* ctx = indexing_op.getContext();
+    SymbolicExprContext* ctx = indexing_map.GetSymbolicExprContext();
     mlir::DenseMap<Value, SymbolicExpr> operand_exprs;
     for (auto& operand : indexing_op->getOpOperands().take_front(num_dims)) {
       int operand_number = operand.getOperandNumber();
       operand_exprs[operand.get()] = CreateDimExpr(operand_number, ctx);
     }
 
-    // TODO(b/446856303): Get MLIRContext from IndexingMap.
     auto replacement = GetNewIndexingMapAfterFoldingSequence(
-        indexing_map, apply_indexing_ops, operand_exprs, ctx);
+        indexing_map, apply_indexing_ops, operand_exprs);
 
     if (!replacement.ok()) {
       return rewriter.notifyMatchFailure(indexing_op,
@@ -566,7 +568,7 @@ struct FoldApplyIndexingOperands
     IndexingMap indexing_map = indexing_op.getIndexingMap();
     SymbolicMap symbolic_map = indexing_map.GetSymbolicMap();
 
-    MLIRContext* ctx = symbolic_map.GetContext();
+    SymbolicExprContext* ctx = symbolic_map.GetSymbolicExprContext();
     unsigned num_operands = indexing_op->getNumOperands();
     unsigned num_dims = symbolic_map.GetNumDims();
     unsigned num_symbols = symbolic_map.GetNumSymbols();
@@ -618,9 +620,7 @@ struct FoldApplyIndexingOperands
     new_constraints.reserve(indexing_map.GetSymbolicConstraints().size());
     for (const auto& [expr, interval] : indexing_map.GetSymbolicConstraints()) {
       new_constraints.push_back(
-          {expr.ReplaceDimsAndSymbols(dim_replacements, {}, num_dims,
-                                      new_num_dims),
-           interval});
+          {expr.ReplaceVariables(dim_replacements), interval});
     }
     IndexingMap new_indexing_map(symbolic_map.ReplaceDimsAndSymbols(
                                      dim_replacements, {}, new_num_dims, 0),
@@ -631,6 +631,12 @@ struct FoldApplyIndexingOperands
     return success();
   }
 };
+
+int64_t GetOperandIndex(SymbolicExpr expr, int64_t num_dims) {
+  return IsDimension(expr, num_dims)
+             ? GetDimensionIndex(expr, num_dims)
+             : num_dims + GetSymbolIndex(expr, num_dims);
+}
 
 // Folds constant and dim/symbol expression results.
 struct FoldApplyIndexingResults
@@ -665,7 +671,8 @@ struct FoldApplyIndexingResults
         continue;
       }
       if (result_expr.GetType() == SymbolicExprType::kVariable) {
-        Value operand = indexing_op.getOperand(result_expr.GetValue());
+        Value operand = indexing_op.getOperand(
+            GetOperandIndex(result_expr, symbolic_map.GetNumDims()));
         if (CanFoldVariableResult(indexing_op, operand)) {
           new_values.push_back(operand);
           continue;
@@ -678,9 +685,9 @@ struct FoldApplyIndexingResults
       return rewriter.notifyMatchFailure(
           indexing_op, "No constant or dim/symbol expression found");
     }
-    SymbolicMap new_symbolic_map =
-        SymbolicMap::Get(symbolic_map.GetContext(), symbolic_map.GetNumDims(),
-                         symbolic_map.GetNumSymbols(), std::move(new_exprs));
+    SymbolicMap new_symbolic_map = SymbolicMap::Get(
+        symbolic_map.GetSymbolicExprContext(), symbolic_map.GetNumDims(),
+        symbolic_map.GetNumSymbols(), std::move(new_exprs));
     IndexingMap new_indexing_map(new_symbolic_map, indexing_map.GetDimVars(),
                                  indexing_map.GetRangeVars(),
                                  indexing_map.GetRTVars(),
@@ -713,7 +720,7 @@ mlir::LogicalResult ApplyIndexingOp::fold(
   mlir::ImplicitLocOpBuilder builder(getLoc(), getContext());
   for (auto expr : map.GetResults()) {
     if (expr.GetType() == SymbolicExprType::kVariable) {
-      Value operand = getOperand(expr.GetValue());
+      Value operand = getOperand(GetOperandIndex(expr, map.GetNumDims()));
       if (!CanFoldVariableResult(*this, operand)) {
         results.clear();
         return failure();
@@ -1260,8 +1267,7 @@ struct SimplifyLoopOfApplyIndexing : public mlir::OpRewritePattern<LoopOp> {
   LogicalResult matchAndRewrite(LoopOp loop_op,
                                 PatternRewriter& rewriter) const override {
     auto loop_indexing_map = loop_op.getIndexingMap();
-    MLIRContext* mlir_context = loop_op.getContext();
-    // TODO(b/446856303): Get context from IndexingMap instead.
+    SymbolicExprContext* ctx = loop_indexing_map.GetSymbolicExprContext();
     int num_dims = loop_indexing_map.GetDimVarsCount();
 
     SmallVector<std::pair<int, ApplyIndexingOp>, 2> apply_indexing_ops;
@@ -1289,12 +1295,11 @@ struct SimplifyLoopOfApplyIndexing : public mlir::OpRewritePattern<LoopOp> {
     mlir::DenseMap<Value, SymbolicExpr> operand_exprs;
     for (auto& operand : loop_op->getOpOperands().take_front(num_dims)) {
       int operand_number = operand.getOperandNumber();
-      operand_exprs[operand.get()] =
-          CreateDimExpr(operand_number, mlir_context);
+      operand_exprs[operand.get()] = CreateDimExpr(operand_number, ctx);
     }
 
     auto replacement = GetNewIndexingMapAfterFoldingSequence(
-        loop_indexing_map, apply_indexing_ops, operand_exprs, mlir_context);
+        loop_indexing_map, apply_indexing_ops, operand_exprs);
 
     if (!replacement.ok()) {
       return rewriter.notifyMatchFailure(loop_op,
@@ -1346,7 +1351,7 @@ struct FoldConstantDimensions : public mlir::OpRewritePattern<LoopOp> {
   LogicalResult matchAndRewrite(LoopOp loop_op,
                                 PatternRewriter& rewriter) const override {
     auto loop_indexing_map = loop_op.getIndexingMap();
-    auto ctx = loop_op.getContext();
+    SymbolicExprContext* ctx = loop_indexing_map.GetSymbolicExprContext();
     int num_dims = loop_indexing_map.GetDimVarsCount();
 
     SmallVector<Value, 4> used_operands;
@@ -1383,8 +1388,7 @@ struct FoldConstantDimensions : public mlir::OpRewritePattern<LoopOp> {
 
     llvm::MapVector<SymbolicExpr, Interval> new_constraints;
     for (auto [expr, interval] : loop_indexing_map.GetSymbolicConstraints()) {
-      new_constraints[expr.ReplaceDimsAndSymbols(
-          dim_replacements, {}, num_dims, used_dim_vars.size())] = interval;
+      new_constraints[expr.ReplaceVariables(dim_replacements)] = interval;
     }
 
     IndexingMap new_indexing_map(new_symbolic_map, std::move(used_dim_vars),
@@ -1443,7 +1447,8 @@ std::optional<IndexingMap> parseChainOfStringsAsIndexingMap(
   while (parser.parseOptionalAttribute(indexing_map_attr).has_value()) {
     indexing_map_str.append(indexing_map_attr.getValue());
   }
-  return ParseIndexingMap(indexing_map_str, parser.getContext());
+  return ParseIndexingMap(indexing_map_str,
+                          GetSymbolicExprContext(parser.getContext()));
 }
 
 void LoopOp::getCanonicalizationPatterns(mlir::RewritePatternSet& results,

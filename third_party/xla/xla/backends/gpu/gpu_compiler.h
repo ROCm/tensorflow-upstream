@@ -32,12 +32,13 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional_ref.h"
 #include "llvm/IR/Module.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/autotune_results.pb.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
@@ -48,7 +49,6 @@ limitations under the License.
 #include "xla/service/compiler.h"
 #include "xla/service/decision.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -132,9 +132,9 @@ class GpuCompiler : public LLVMCompiler {
     return false;
   }
 
-  // Whether a ragged dot that RaggedDotRewriter would leave for the cuDNN
-  // fusion can actually be lowered by cuDNN on the target. `stream_exec` is
-  // null for deviceless (AOT) compilation. Backends without a cuDNN probe
+  // Whether a ragged dot that RaggedDotBackendSelector would leave for the
+  // cuDNN fusion can actually be lowered by cuDNN on the target. `stream_exec`
+  // is null for deviceless (AOT) compilation. Backends without a cuDNN probe
   // cannot verify cuDNN support and therefore reject every ragged dot.
   virtual Decision IsRaggedDotSupportedByCuDnn(
       const HloInstruction* instr, const GpuTargetConfig& gpu_target_config,
@@ -179,7 +179,7 @@ class GpuCompiler : public LLVMCompiler {
       HloModule* hlo_module, se::StreamExecutor* stream_exec,
       const CompileOptions& options, const GpuTopology& gpu_topology,
       const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
-      CompilationStats* compilation_stats, mlir::MLIRContext* mlir_context);
+      CompilationStats* compilation_stats);
 
   virtual absl::Status AddConfigAssignerPass(
       HloPassPipeline* pipeline, HloModule* hlo_module,
@@ -187,7 +187,6 @@ class GpuCompiler : public LLVMCompiler {
       const CompileOptions& options, tsl::thread::ThreadPool* thread_pool,
       stream_executor::StreamExecutor* stream_executor,
       const GpuTargetConfig* target_config, const AliasInfo* alias_info,
-      mlir::MLIRContext* mlir_context,
       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
       const MultiProcessKeyValueStore& key_value_store);
 
@@ -198,6 +197,8 @@ class GpuCompiler : public LLVMCompiler {
       BinaryMap* dnn_compiled_graphs) {
     return absl::OkStatus();
   }
+
+  MlirContextPool& mlir_context_pool() { return mlir_context_pool_; }
 
  private:
   struct CompileResultWithMetadata {
@@ -210,7 +211,11 @@ class GpuCompiler : public LLVMCompiler {
       HloModule* module, llvm::LLVMContext* llvm_context,
       const GpuTopology& gpu_topology, const CompileOptions& options,
       se::StreamExecutor* absl_nullable stream_exec,
-      mlir::MLIRContext* mlir_context);
+      bool use_shared_kernel_cache);
+
+  absl::StatusOr<std::unique_ptr<Executable>> RunBackendWithKernelCache(
+      std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
+      const CompileOptions& options, bool use_shared_kernel_cache);
 
   absl::StatusOr<BackendCompileResult> CompileSingleModule(
       const HloModuleConfig& module_config,
@@ -226,7 +231,7 @@ class GpuCompiler : public LLVMCompiler {
 
   absl::Status RunPreSchedulingPasses(
       HloModule* module, const se::DeviceDescription& gpu_device_info,
-      const GpuAliasInfo* alias_info, mlir::MLIRContext* mlir_context);
+      const GpuAliasInfo* alias_info);
   absl::Status RunCollectiveScheduleLinearizerPasses(
       HloModule* hlo_module, se::StreamExecutor* stream_exec,
       CompilationStats* compilation_stats);
@@ -299,6 +304,14 @@ class GpuCompiler : public LLVMCompiler {
   AsmModuleHook user_asm_hook_ ABSL_GUARDED_BY(user_asm_hook_m_);
 
   MlirContextPool mlir_context_pool_;
+  // Reused across AOT compilations that opt in via GpuAotCompilationOptions.
+  SharedKernelCache shared_kernel_cache_{/*max_entries=*/4096};
+
+  // Tracks active config-assigner invocations and serializes check-and-clear on
+  // `mlir_context_pool_` so a newly entering invocation cannot race with the
+  // previous last exiter calling Clear().
+  absl::Mutex active_config_assigners_mu_;
+  int active_config_assigners_ ABSL_GUARDED_BY(active_config_assigners_mu_) = 0;
 };
 
 }  // namespace gpu

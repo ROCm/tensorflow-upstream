@@ -23,19 +23,20 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
@@ -47,12 +48,9 @@ using ::absl_testing::IsOkAndHolds;
 
 class HoistFusionBoundaryBitcastsTest : public HloHardwareIndependentTestBase {
  protected:
-  HoistFusionBoundaryBitcastsTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
 };
 
 TEST_F(HoistFusionBoundaryBitcastsTest,
@@ -76,11 +74,11 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
   ASSERT_TRUE(module->has_schedule());
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
   EXPECT_THAT(module->schedule().Verify(), IsOk());
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
@@ -116,11 +114,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
 
   const HloInstruction* fusion =
       module->entry_computation()->root_instruction()->operand(0);
@@ -153,11 +151,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
   EXPECT_EQ(root->opcode(), HloOpcode::kAdd);
@@ -200,11 +198,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(false));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
 }
 
 TEST_F(HoistFusionBoundaryBitcastsTest,
@@ -240,11 +238,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
@@ -288,11 +286,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(false));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
 }
 
 TEST_F(HoistFusionBoundaryBitcastsTest,
@@ -313,11 +311,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
 
   const HloInstruction* fusion =
       module->entry_computation()->root_instruction();
@@ -352,11 +350,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
 
   const HloInstruction* fusion =
       module->entry_computation()->GetInstructionWithName("fusion");
@@ -404,11 +402,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText, config));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
   EXPECT_THAT(module->schedule().Verify(), IsOk());
 
   const HloInstruction* fusion =
@@ -452,11 +450,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(true));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(true));
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
   const HloInstruction* f0 = root->operand(0);
@@ -488,11 +486,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(false));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
 }
 
 TEST_F(HoistFusionBoundaryBitcastsTest,
@@ -518,11 +516,11 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(false));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
 }
 
 TEST_F(HoistFusionBoundaryBitcastsTest,
@@ -547,11 +545,61 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
 
-  EXPECT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      IsOkAndHolds(false));
+  EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
+}
+
+TEST_F(HoistFusionBoundaryBitcastsTest,
+       ParallelTilingSearchMatchesSequentialTilingSearch) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule m, is_scheduled=true
+
+fused_transpose {
+  p0 = f32[9011200]{0} parameter(0)
+  bc = f32[5,1408,1280]{2,1,0} bitcast(p0)
+  neg = f32[5,1408,1280]{2,1,0} negate(bc)
+  t0 = f32[1280,5,1408]{2,1,0} transpose(neg), dimensions={2,0,1}
+  abs_val = f32[5,1408,1280]{2,1,0} abs(bc)
+  t1 = f32[1280,5,1408]{2,1,0} transpose(abs_val), dimensions={2,0,1}
+  ROOT out = (f32[1280,5,1408]{2,1,0}, f32[1280,5,1408]{2,1,0}) tuple(t0, t1)
+}
+
+ENTRY main {
+  p0 = f32[9011200]{0} parameter(0)
+  fusion = (f32[1280,5,1408]{2,1,0}, f32[1280,5,1408]{2,1,0}) fusion(p0),
+    kind=kCustom, calls=fused_transpose,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"num_warps":"4","output_tiles":[{"sizes":["1","1","512"]},{"sizes":["1","1","512"]}],"num_ctas":1,"num_stages":1}}}
+  gte0 = f32[1280,5,1408]{2,1,0} get-tuple-element(fusion), index=0
+  gte1 = f32[1280,5,1408]{2,1,0} get-tuple-element(fusion), index=1
+  ROOT sum = f32[1280,5,1408]{2,1,0} add(gte0, gte1)
+})hlo";
+
+  HloModuleConfig config;
+  config.set_debug_options(GetDebugOptionsForTest());
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> seq_module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  ASSERT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(seq_module.get()),
+              IsOkAndHolds(true));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> parallel_module,
+                       ParseAndReturnVerifiedModule(kHloText, config));
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
+  ASSERT_THAT(HoistFusionBoundaryBitcasts(
+                  device_info_, HloCostAnalysis::DefaultShapeSize,
+                  &symbolic_expr_context_pool_, &thread_pool)
+                  .Run(parallel_module.get()),
+              IsOkAndHolds(true));
+
+  EXPECT_EQ(parallel_module->ToString(), seq_module->ToString());
 }
 
 }  // namespace

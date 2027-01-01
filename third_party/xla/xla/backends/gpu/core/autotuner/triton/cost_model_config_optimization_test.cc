@@ -27,11 +27,10 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/status_matchers.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
 #include "google/protobuf/map.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -60,10 +59,6 @@ class CostModelConfigOptimizationHloTest
     std::unique_ptr<HloModule> module;
     const HloDotInstruction* dot = nullptr;
   };
-
-  CostModelConfigOptimizationHloTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
 
   ParsedModuleAndDot GetHloModuleAndDot_F32_1024_1024_1024() {
     const char kHlo[] = R"(
@@ -94,7 +89,8 @@ class CostModelConfigOptimizationHloTest
     return {std::move(module), dot};
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
 };
 
 TEST(CostModelConfigOptimizationTest,
@@ -312,7 +308,7 @@ TEST_F(CostModelConfigOptimizationHloTest,
   ASSERT_OK_AND_ASSIGN(std::vector<TritonGemmConfig> optimized,
                        OptimizeConfigsWithCostModel(
                            dot, all_configs, all_configs, h100_device_info,
-                           debug_options, &mlir_context_));
+                           debug_options, &symbolic_expr_context_pool_));
 
   EXPECT_THAT(optimized,
               ElementsAre(TritonGemmConfig(128, 128, 128, 1, 4, 1, false),
@@ -336,10 +332,11 @@ TEST_F(CostModelConfigOptimizationHloTest, MixinKeepsInvalidConfigs) {
   (*debug_options.mutable_xla_gpu_experimental_cost_model_gemm_tiling_options())
       ["mixin"] = "1";
 
-  ASSERT_OK_AND_ASSIGN(std::vector<TritonGemmConfig> optimized,
-                       OptimizeConfigsWithCostModel(
-                           dot, all_configs, optimized_configs,
-                           h100_device_info, debug_options, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<TritonGemmConfig> optimized,
+      OptimizeConfigsWithCostModel(dot, all_configs, optimized_configs,
+                                   h100_device_info, debug_options,
+                                   &symbolic_expr_context_pool_));
 
   EXPECT_THAT(optimized, UnorderedElementsAre(valid_config, invalid_config));
 }
@@ -361,10 +358,11 @@ TEST_F(CostModelConfigOptimizationHloTest, FilterRemovesInvalidConfigs) {
   (*debug_options.mutable_xla_gpu_experimental_cost_model_gemm_tiling_options())
       ["filter"] = "1.0";
 
-  ASSERT_OK_AND_ASSIGN(std::vector<TritonGemmConfig> optimized,
-                       OptimizeConfigsWithCostModel(
-                           dot, all_configs, optimized_configs,
-                           h100_device_info, debug_options, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<TritonGemmConfig> optimized,
+      OptimizeConfigsWithCostModel(dot, all_configs, optimized_configs,
+                                   h100_device_info, debug_options,
+                                   &symbolic_expr_context_pool_));
 
   EXPECT_THAT(optimized, UnorderedElementsAre(valid_config));
 }
@@ -384,7 +382,7 @@ TEST_F(CostModelConfigOptimizationHloTest,
       auto estimates_map,
       EstimateConfigsWithCostModel(
           dot, {config_32, config_64, config_128}, h100_device_info,
-          module->config().debug_options(), &mlir_context_));
+          module->config().debug_options(), &symbolic_expr_context_pool_));
 
   ASSERT_THAT(estimates_map,
               UnorderedElementsAre(Pair(config_32, Gt(absl::ZeroDuration())),
@@ -409,7 +407,7 @@ TEST_F(CostModelConfigOptimizationHloTest,
       auto estimates_map,
       EstimateConfigsWithCostModel(
           dot, {valid_config, invalid_config}, h100_device_info,
-          module->config().debug_options(), &mlir_context_));
+          module->config().debug_options(), &symbolic_expr_context_pool_));
 
   EXPECT_THAT(estimates_map, UnorderedElementsAre(
                                  Pair(valid_config, Gt(absl::ZeroDuration()))));

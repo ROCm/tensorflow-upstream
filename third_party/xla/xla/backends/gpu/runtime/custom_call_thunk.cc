@@ -79,6 +79,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/kernel_spec.h"
 #include "xla/stream_executor/stream.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/util/unique_any.h"
 #include "xla/util.h"
 
@@ -418,6 +419,11 @@ InvokeContext CustomCallThunk::BuildInvokeContext(
     }
   }
 
+  const auto* device_placement =
+      collective_params && collective_params->device_placement
+          ? &*collective_params->device_placement
+          : nullptr;
+
   // `called_computation_` is forwarded to the FFI handler both for direct
   // ExecuteOnStream and for TracedCommand::Record (which traces ExecuteOnStream
   // onto a command-buffer trace stream). The old CustomCallCmd path hard-coded
@@ -439,7 +445,9 @@ InvokeContext CustomCallThunk::BuildInvokeContext(
                                   initialize_state},
       called_computation_,
       execution_context,
-      custom_options};
+      custom_options,
+      /*extension_start=*/nullptr,
+      device_placement};
 }
 
 absl::Status CustomCallThunk::ExecuteFfiHandler(
@@ -833,7 +841,7 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> CustomCallThunk::FromProto(
     ThunkInfo thunk_info, const CustomCallThunkProto& proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     const HloModule* absl_nullable hlo_module, absl::string_view platform_name,
-    const se::GpuComputeCapability& gpu_compute_capability,
+    const se::TargetGpuComputeCapability& target_compute_capability,
     std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options) {
   if (hlo_module == nullptr && proto.has_called_computation()) {
     return absl::InvalidArgumentError(
@@ -876,18 +884,24 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> CustomCallThunk::FromProto(
       execution_state =
           std::make_unique<ffi::ExecutionState>(std::move(state.value()));
     } else {
-      LOG(WARNING)
-          << "Failed to deserialize the custom call execution state. Falling "
-             "back to runtime instantiation of the execution state. Reason: "
+      LOG(ERROR)
+          << "Failed to deserialize the custom call execution state for the "
+             "custom call with target name: "
+          << proto.target_name()
+          << ". Falling back to runtime instantiation of the execution state. "
+             "Reason: "
           << state.status();
     }
   }
 
+  // TODO(b/592571332): Pass target_compute_capability directly once
+  // CustomCallThunk::Create and XLA FFI migrate to TargetGpuComputeCapability.
   return CustomCallThunk::Create(
       std::move(thunk_info), proto.target_name(), std::move(operands),
       std::move(results), std::move(attributes), called_computation,
-      platform_name, gpu_compute_capability, std::move(execution_state),
-      std::move(cpu_target_machine_options), proto.use_pdl());
+      platform_name, target_compute_capability.ToLegacy(),
+      std::move(execution_state), std::move(cpu_target_machine_options),
+      proto.use_pdl());
 }
 
 }  // namespace xla::gpu

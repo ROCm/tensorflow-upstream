@@ -55,6 +55,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/transforms/collectives/collective_permute_cycle.h"
@@ -341,21 +342,53 @@ absl::Status ShapeVerifier::VerifySparsityAndBlockScaling(
     ABSL_RETURN_IF_ERROR(
         check_idx(hlo->sparsity_config().rhs().idx(), "Sparsity idx for rhs"));
   }
-  if (hlo->block_scaling_config().has_lhs()) {
-    ABSL_RETURN_IF_ERROR(check_idx(hlo->block_scaling_config().lhs().scale_idx(),
-                              "Block scaling scale_idx for lhs"));
-    if (hlo->block_scaling_config().lhs().has_zero_idx()) {
-      ABSL_RETURN_IF_ERROR(check_idx(hlo->block_scaling_config().lhs().zero_idx(),
-                                "Block scaling zero_idx for lhs"));
+  const bool is_convolution = hlo->opcode() == HloOpcode::kConvolution;
+  const BlockScalingConfig& block_scaling = hlo->block_scaling_config();
+  const auto check_scaling_side =
+      [&](const BlockScalingConfig::TensorBlockScalingConfig& side_config,
+          absl::string_view side_name) -> absl::Status {
+    if (side_config.has_quantization_config()) {
+      if (!is_convolution) {
+        return InvalidArgument(
+            "Block scaling quantization_config for %s is only supported on "
+            "convolution in %s",
+            side_name, hlo->ToString());
+      }
+      if (side_config.has_scale_idx()) {
+        return InvalidArgument(
+            "Block scaling scale_idx for %s must not be set when "
+            "quantization_config is set in %s",
+            side_name, hlo->ToString());
+      }
+      if (side_config.has_zero_idx()) {
+        return InvalidArgument(
+            "Block scaling zero_idx for %s is not supported with "
+            "quantization_config in %s",
+            side_name, hlo->ToString());
+      }
+      return absl::OkStatus();
     }
+    if (!side_config.has_scale_idx()) {
+      return InvalidArgument(
+          "Block scaling for %s requires scale_idx or quantization_config in "
+          "%s",
+          side_name, hlo->ToString());
+    }
+    ABSL_RETURN_IF_ERROR(
+        check_idx(side_config.scale_idx(),
+                  absl::StrCat("Block scaling scale_idx for ", side_name)));
+    if (side_config.has_zero_idx()) {
+      ABSL_RETURN_IF_ERROR(
+          check_idx(side_config.zero_idx(),
+                    absl::StrCat("Block scaling zero_idx for ", side_name)));
+    }
+    return absl::OkStatus();
+  };
+  if (block_scaling.has_lhs()) {
+    ABSL_RETURN_IF_ERROR(check_scaling_side(block_scaling.lhs(), "lhs"));
   }
-  if (hlo->block_scaling_config().has_rhs()) {
-    ABSL_RETURN_IF_ERROR(check_idx(hlo->block_scaling_config().rhs().scale_idx(),
-                              "Block scaling scale_idx for rhs"));
-    if (hlo->block_scaling_config().rhs().has_zero_idx()) {
-      ABSL_RETURN_IF_ERROR(check_idx(hlo->block_scaling_config().rhs().zero_idx(),
-                                "Block scaling zero_idx for rhs"));
-    }
+  if (block_scaling.has_rhs()) {
+    ABSL_RETURN_IF_ERROR(check_scaling_side(block_scaling.rhs(), "rhs"));
   }
   if (seen_count != hlo->operand_count() - 2) {
     return InvalidArgument(
@@ -364,25 +397,125 @@ absl::Status ShapeVerifier::VerifySparsityAndBlockScaling(
         hlo->operand_count() - 2, seen_count);
   }
   // Indices are validated above, so the scale operands can be inspected.
-  const BlockScalingConfig& block_scaling = hlo->block_scaling_config();
   const BlockScalingConfig::TensorBlockScalingConfig* sides[] = {
       block_scaling.has_lhs() ? &block_scaling.lhs() : nullptr,
       block_scaling.has_rhs() ? &block_scaling.rhs() : nullptr};
+  std::vector<char> seen_computations(hlo->called_computations().size(), false);
+  int64_t seen_computation_count = 0;
   for (int64_t values_idx = 0; values_idx < 2; ++values_idx) {
     if (sides[values_idx] == nullptr) {
       continue;
     }
-    const BlockScalingConfig::TensorBlockScalingConfig& config =
+    const BlockScalingConfig::TensorBlockScalingConfig& side_config =
         *sides[values_idx];
-    ABSL_RETURN_IF_ERROR(VerifyBlockScaleShape(hlo, values_idx, config));
-    if (config.has_zero_idx() &&
-        !ShapeUtil::SameDimensions(hlo->operand(config.zero_idx())->shape(),
-                                   hlo->operand(config.scale_idx())->shape())) {
+    if (side_config.has_quantization_config()) {
+      const BlockScalingConfig::BlockQuantizationConfig& quant_config =
+          side_config.quantization_config();
+      const Shape& operand_shape = hlo->operand(values_idx)->shape();
+      if (!operand_shape.IsArray()) {
+        return InvalidArgument(
+            "Expected array operand %d for block quantization, got %s in %s",
+            values_idx, ShapeUtil::HumanString(operand_shape), hlo->ToString());
+      }
+      const int64_t operand_rank = operand_shape.dimensions().size();
+      if (side_config.block_sizes().size() != operand_rank) {
+        return InvalidArgument(
+            "Block quantization for operand %d requires block_sizes with %d "
+            "entries, got %d in %s",
+            values_idx, operand_rank, side_config.block_sizes().size(),
+            hlo->ToString());
+      }
+      for (int64_t dim = 0; dim < operand_rank; ++dim) {
+        const int64_t block_size = side_config.block_sizes(dim);
+        if (block_size <= 0 ||
+            (block_size > 1 && operand_shape.is_dynamic_dimension(dim)) ||
+            operand_shape.dimensions(dim) % block_size != 0) {
+          return InvalidArgument(
+              "Block quantization block_size %d must be positive, static when "
+              "> 1, and evenly divide operand %d dimension %d (size %d) in %s",
+              block_size, values_idx, dim, operand_shape.dimensions(dim),
+              hlo->ToString());
+        }
+      }
+      if (!primitive_util::IsArrayType(quant_config.scales_type()) ||
+          !primitive_util::IsArrayType(quant_config.values_type())) {
+        return InvalidArgument(
+            "Block quantization for operand %d requires valid array "
+            "scales_type and values_type in %s",
+            values_idx, hlo->ToString());
+      }
+      if (!quant_config.has_computation_idx()) {
+        return InvalidArgument(
+            "Block quantization for operand %d requires scale_fn "
+            "(computation_idx) in %s",
+            values_idx, hlo->ToString());
+      }
+      const int32_t computation_idx = quant_config.computation_idx();
+      if (computation_idx < 0 ||
+          computation_idx >=
+              static_cast<int32_t>(hlo->called_computations().size())) {
+        return InvalidArgument(
+            "Block quantization computation_idx %d for operand %d out of "
+            "bounds (called_computations size %d) in %s",
+            computation_idx, values_idx, hlo->called_computations().size(),
+            hlo->ToString());
+      }
+      if (!seen_computations[computation_idx]) {
+        seen_computations[computation_idx] = true;
+        ++seen_computation_count;
+      }
+      const HloComputation* scale_computation =
+          hlo->called_computations()[computation_idx];
+      const Shape expected_input_scalar =
+          ShapeUtil::MakeScalarShape(operand_shape.element_type());
+      const Shape expected_f32_scalar = ShapeUtil::MakeScalarShape(F32);
+      const bool allow_f32_root = quant_config.scales_type() == F32 &&
+                                  operand_shape.element_type() != F32;
+      const bool valid_root_shape =
+          ShapeUtil::Compatible(scale_computation->root_instruction()->shape(),
+                                expected_input_scalar) ||
+          (allow_f32_root &&
+           ShapeUtil::Compatible(scale_computation->root_instruction()->shape(),
+                                 expected_f32_scalar));
+      if (scale_computation->num_parameters() != 1 ||
+          !ShapeUtil::Compatible(
+              scale_computation->parameter_instruction(0)->shape(),
+              expected_input_scalar) ||
+          !valid_root_shape) {
+        const std::string expected_return_str =
+            allow_f32_root
+                ? absl::StrCat(ShapeUtil::HumanString(expected_input_scalar),
+                               " or ",
+                               ShapeUtil::HumanString(expected_f32_scalar))
+                : ShapeUtil::HumanString(expected_input_scalar);
+        return InvalidArgument(
+            "Block quantization computation %s for operand %d must take one "
+            "%s scalar and return a %s scalar in %s",
+            scale_computation->name(), values_idx,
+            ShapeUtil::HumanString(expected_input_scalar), expected_return_str,
+            hlo->ToString());
+      }
+      continue;
+    }
+    ABSL_RETURN_IF_ERROR(VerifyBlockScaleShape(hlo, values_idx, side_config));
+    if (side_config.has_zero_idx() &&
+        !ShapeUtil::SameDimensions(
+            hlo->operand(side_config.zero_idx())->shape(),
+            hlo->operand(side_config.scale_idx())->shape())) {
       return InvalidArgument(
           "Block scaling zero point and scale for operand %d must have the "
           "same dimensions in %s",
           values_idx, hlo->ToString());
     }
+  }
+  if (is_convolution &&
+      seen_computation_count !=
+          static_cast<int64_t>(hlo->called_computations().size())) {
+    return InvalidArgument(
+        "Expected all %d called_computations on convolution to be referenced "
+        "by quantization_config, but %d were referenced in %s",
+        hlo->called_computations().size(), seen_computation_count,
+        hlo->ToString());
   }
   return absl::OkStatus();
 }
@@ -3944,6 +4077,22 @@ absl::Status VerifyOriginalValue(const HloModule& module) {
   return absl::OkStatus();
 }
 
+// Verifies that each CrossProgramPrefetch references a valid entry computation
+// parameter and a valid non-tuple subshape index.
+absl::Status VerifyCrossProgramPrefetches(const HloModule& module) {
+  const HloComputation* entry = module.entry_computation();
+  if (entry == nullptr) {
+    return InvalidArgument("Module %s has no entry computation.",
+                           module.name());
+  }
+  for (const auto& [parameter, index, alt_memory_offset] :
+       module.CrossProgramPrefetches()) {
+    ABSL_RETURN_IF_ERROR(
+        HloModule::ValidateCrossProgramPrefetch(*entry, parameter, index));
+  }
+  return absl::OkStatus();
+}
+
 // Checks various invariants of channel instructions (send/recv and
 // collectives).
 absl::Status VerifyChannels(const HloModule& module,
@@ -5024,6 +5173,14 @@ absl::Status InstructionVerifier::HandleCustomCall(HloInstruction* hlo) {
   return absl::OkStatus();
 }
 
+absl::Status InstructionVerifier::HandleConvolution(HloInstruction* hlo) {
+  if (opts_.verify_call_nested_computation_thread_name &&
+      !hlo->called_computations().empty()) {
+    return CheckCallableInstructionThreadName(hlo);
+  }
+  return absl::OkStatus();
+}
+
 absl::Status InstructionVerifier::HandleScatter(HloInstruction* scatter) {
   int64_t rank = scatter->operand(0)->shape().dimensions().size();
   for (int64_t operand_dim :
@@ -5138,7 +5295,12 @@ absl::Status InstructionVerifier::VerifyConsistentSharding(
 
 absl::Status InstructionVerifier::HostOffloadInstructionCanChangeMemorySpace(
     const HloInstruction* instruction, const int64_t operand_memory_space,
-    const int64_t result_memory_space) {
+    const int64_t result_memory_space) const {
+  if (instruction->opcode() == HloOpcode::kCopy &&
+      opts_.copy_can_change_memory_space) {
+    return opts_.copy_can_change_memory_space(instruction, operand_memory_space,
+                                              result_memory_space);
+  }
   TF_RET_CHECK(!(operand_memory_space == Layout::kGenericFastMemorySpace &&
                  result_memory_space != Layout::kGenericFastMemorySpace) ||
                (operand_memory_space != Layout::kGenericFastMemorySpace &&
@@ -5258,6 +5420,7 @@ absl::StatusOr<bool> HloVerifier::RunImpl(
     ABSL_RETURN_IF_ERROR(module->buffer_donor_config().Verify(*module));
     ABSL_RETURN_IF_ERROR(VerifyLayoutConstrainedAllReduce(*module));
     ABSL_RETURN_IF_ERROR(VerifyOriginalValue(*module));
+    ABSL_RETURN_IF_ERROR(VerifyCrossProgramPrefetches(*module));
     return false;
   }();
   if (status_or_changed.ok()) {

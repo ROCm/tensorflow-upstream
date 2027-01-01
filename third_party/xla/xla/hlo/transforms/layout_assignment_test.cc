@@ -1660,6 +1660,86 @@ ENTRY %PreserveMemorySpaceOnlyLayout {
             Layout::kHostMemorySpace);
 }
 
+TEST_F(LayoutAssignmentTest, PreserveMemorySpaceOnlyAutoLayoutWithAliasing) {
+  const char* module_str = R"(
+HloModule test_module,
+  entry_computation_layout={(f32[16,1024,2,1]{:S(16)}, f32[16,1024,2,1]{:S(18)}, f32[16,1024,2,1]{3,2,1,0})->(f32[16,1024,2,1]{:S(17)}, f32[16,2,1024,1]{3,2,1,0})},
+  input_output_alias={ {0}: (0, {}, may-alias) }
+
+ENTRY %main {
+  %p0 = f32[16,1024,2,1] parameter(0)
+  %p1 = f32[16,1024,2,1] parameter(1)
+  %p2 = f32[16,1024,2,1] parameter(2)
+  %add = f32[16,1024,2,1] add(%p0, %p2)
+  %t0 = f32[16,2,1024,1] transpose(%add), dimensions={0,2,1,3}
+  %cc0 = f32[16,2,1024,1]{3,2,1,0} custom-call(%t0),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  %out0 = f32[16,1024,2,1] transpose(%cc0), dimensions={0,2,1,3}
+  %t1 = f32[16,2,1024,1] transpose(%p1), dimensions={0,2,1,3}
+  %cc1 = f32[16,2,1024,1]{3,2,1,0} custom-call(%t1),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  ROOT %root = (f32[16,1024,2,1], f32[16,2,1024,1]) tuple(%out0, %cc1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> m,
+      ParseAndReturnVerifiedModule(module_str, GetModuleConfigForTest()));
+  ASSERT_OK(AssignLayoutsAndVerifyHlo(m.get(),
+                                      m->mutable_entry_computation_layout()));
+
+  // Both the aliased parameter/output pair (p0 -> out0) and the read-only AUTO
+  // parameter (p1) must resolve to {3,1,2,0} while preserving each entry's
+  // distinct memory space (16, 17, 18).
+  const Shape& p0_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  const Shape& p1_shape =
+      m->entry_computation_layout().parameter_layout(1).shape();
+  const Shape& out0_shape =
+      m->entry_computation_layout().result_layout().shape().tuple_shapes(0);
+
+  EXPECT_THAT(p0_shape.layout().minor_to_major(), ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(p0_shape.layout().memory_space(), 16);
+  EXPECT_THAT(out0_shape.layout().minor_to_major(), ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(out0_shape.layout().memory_space(), 17);
+  EXPECT_THAT(p1_shape.layout().minor_to_major(), ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(p1_shape.layout().memory_space(), 18);
+}
+
+TEST_F(LayoutAssignmentTest, MixedTupleMemorySpaceOnlyAutoAndFixedLayouts) {
+  const char* module_str = R"(
+HloModule test_module,
+  entry_computation_layout={((f32[16,1024,2,1]{:S(16)}, f32[16,1024,2,1]{3,2,1,0}))->(f32[16,2,1024,1]{3,2,1,0}, f32[16,1024,2,1]{3,2,1,0})}
+
+ENTRY %main {
+  %p = (f32[16,1024,2,1], f32[16,1024,2,1]) parameter(0)
+  %g0 = f32[16,1024,2,1] get-tuple-element(%p), index=0
+  %g1 = f32[16,1024,2,1] get-tuple-element(%p), index=1
+  %t0 = f32[16,2,1024,1] transpose(%g0), dimensions={0,2,1,3}
+  %cc0 = f32[16,2,1024,1]{3,2,1,0} custom-call(%t0),
+    custom_call_target="fixed_call",
+    operand_layout_constraints={f32[16,2,1024,1]{3,2,1,0}}
+  ROOT %root = (f32[16,2,1024,1], f32[16,1024,2,1]) tuple(%cc0, %g1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> m,
+      ParseAndReturnVerifiedModule(module_str, GetModuleConfigForTest()));
+  ASSERT_OK(AssignLayoutsAndVerifyHlo(m.get(),
+                                      m->mutable_entry_computation_layout()));
+
+  const Shape& p_shape =
+      m->entry_computation_layout().parameter_layout(0).shape();
+  EXPECT_THAT(p_shape.tuple_shapes(0).layout().minor_to_major(),
+              ElementsAre(3, 1, 2, 0));
+  EXPECT_EQ(p_shape.tuple_shapes(0).layout().memory_space(), 16);
+  EXPECT_THAT(p_shape.tuple_shapes(1).layout().minor_to_major(),
+              ElementsAre(3, 2, 1, 0));
+  EXPECT_EQ(p_shape.tuple_shapes(1).layout().memory_space(),
+            Layout::kDefaultMemorySpace);
+}
+
 TEST_F(LayoutAssignmentTest, OverwriteDiamondShapedConstraintsX) {
   // Check that we handle a diamond-shaped graph correctly.
   //      transpose
@@ -4293,87 +4373,6 @@ ENTRY %main (x: f32[256,3,1], y: f32[256,3,1,3]) -> f32[256,3,1,4] {
   ExpectLayoutIs(concat->operand(1)->shape(), {3, 2, 1, 0});
 }
 
-class NegotiatingLayoutAssignment : public LayoutAssignment {
- public:
-  explicit NegotiatingLayoutAssignment(
-      ComputationLayout* entry_computation_layout)
-      : LayoutAssignment(entry_computation_layout) {}
-
-  bool NegotiateLayout(const HloInstruction* instruction,
-                       const Layout& new_layout, const Layout& existing_layout,
-                       const HloInstruction* user,
-                       const HloInstruction* from_user) override {
-    if (instruction->opcode() == HloOpcode::kAdd &&
-        Layout::Equal().MinorToMajorOnly()(new_layout,
-                                           LayoutUtil::MakeLayout({0, 1}))) {
-      return true;
-    }
-    return false;
-  }
-
-  Layout GetUnconstrainedLayout(const HloValue& buffer) override {
-    if (buffer.shape().dimensions().size() == 2) {
-      return LayoutUtil::MakeLayout({0, 1});
-    }
-    return LayoutAssignment::GetUnconstrainedLayout(buffer);
-  }
-};
-
-TEST_F(LayoutAssignmentTest,
-       NegotiatedOutputLayoutUpdatesHigherPriorityElementwiseOperands) {
-  const char* module_str = R"hlo(
-HloModule NegotiatedOutputLayoutUpdatesHigherPriorityElementwiseOperands
-
-%callee (p0: f32[1024,32], p1: f32[1024,32], v: f32[1024]) -> (f32[1024,96], f32[1024,32], f32[1024,32]) {
-  %p0 = f32[1024,32] parameter(0)
-  %p1 = f32[1024,32] parameter(1)
-  %v = f32[1024] parameter(2)
-  %neg0 = f32[1024,32] negate(%p0)
-  %neg1 = f32[1024,32] negate(%p1)
-  %hint0 = f32[1024,32]{0,1} custom-call(%neg0), custom_call_target="Hint",
-    operand_layout_constraints={f32[1024,32]{0,1}}
-  %hint1 = f32[1024,32]{0,1} custom-call(%neg1), custom_call_target="Hint",
-    operand_layout_constraints={f32[1024,32]{0,1}}
-  %add = f32[1024,32] add(%p0, %p1)
-  %big = f32[1024,64] broadcast(%v), dimensions={0}
-  %concat = f32[1024,96] concatenate(%add, %big), dimensions={1}
-  ROOT %out = (f32[1024,96], f32[1024,32], f32[1024,32]) tuple(%concat, %hint0, %hint1)
-}
-
-ENTRY %main (x: f32[1024,32], y: f32[1024,32], v: f32[1024]) -> (f32[1024,96], f32[1024,32], f32[1024,32]) {
-  %x = f32[1024,32]{1,0} parameter(0)
-  %y = f32[1024,32]{1,0} parameter(1)
-  %v = f32[1024]{0} parameter(2)
-  %pinned_x = f32[1024,32]{1,0} custom-call(%x), custom_call_target="Pinned",
-    operand_layout_constraints={f32[1024,32]{1,0}}
-  %pinned_y = f32[1024,32]{1,0} custom-call(%y), custom_call_target="Pinned",
-    operand_layout_constraints={f32[1024,32]{1,0}}
-  ROOT %call = (f32[1024,96], f32[1024,32], f32[1024,32]) call(%pinned_x, %pinned_y, %v), to_apply=%callee
-}
-)hlo";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
-                       ParseAndReturnVerifiedModule(module_str));
-  ComputationLayout computation_layout(
-      m->entry_computation()->ComputeProgramShape(), /*ignore_layouts=*/true);
-  *computation_layout.mutable_parameter_layout(0) =
-      ShapeLayout(ShapeUtil::MakeShapeWithDenseLayout(F32, {1024, 32}, {1, 0}));
-  *computation_layout.mutable_parameter_layout(1) =
-      ShapeLayout(ShapeUtil::MakeShapeWithDenseLayout(F32, {1024, 32}, {1, 0}));
-  *computation_layout.mutable_parameter_layout(2) =
-      ShapeLayout(ShapeUtil::MakeShapeWithDenseLayout(F32, {1024}, {0}));
-
-  NegotiatingLayoutAssignment layout_assignment(&computation_layout);
-  EXPECT_THAT(
-      layout_assignment.Run(m.get(), {HloInstruction::kMainExecutionThread}),
-      absl_testing::IsOk());
-  const HloInstruction* add = FindInstruction(m.get(), "add");
-  ASSERT_NE(add, nullptr);
-  ExpectLayoutIs(add->shape(), {0, 1});
-  ExpectLayoutIs(add->operand(0)->shape(), {0, 1});
-  ExpectLayoutIs(add->operand(1)->shape(), {0, 1});
-}
-
 TEST_F(LayoutAssignmentTest,
        BroadcastOutputLayoutUpdatesHigherPriorityOperandConstraint) {
   constexpr absl::string_view kModuleStr = R"hlo(
@@ -4422,82 +4421,6 @@ ENTRY %main (x: f32[3,64,17]) -> (f32[], f32[3,64,17]) {
   ExpectLayoutIs(bcast->operand(0)->shape(), {2, 1, 0});
 }
 
-class MandatoryTransposeLayoutAssignment : public LayoutAssignment {
- public:
-  explicit MandatoryTransposeLayoutAssignment(
-      ComputationLayout* entry_computation_layout)
-      : LayoutAssignment(entry_computation_layout) {}
-
-  bool OutputLayoutAlwaysPropagateToOperands(
-      const HloInstruction* user) override {
-    if (user->opcode() == HloOpcode::kTranspose) {
-      return true;
-    }
-    return LayoutAssignment::OutputLayoutAlwaysPropagateToOperands(user);
-  }
-
-  bool NegotiateLayout(const HloInstruction* instruction,
-                       const Layout& new_layout, const Layout& existing_layout,
-                       const HloInstruction* user,
-                       const HloInstruction* from_user) override {
-    if (instruction->opcode() == HloOpcode::kCall &&
-        Layout::Equal().MinorToMajorOnly()(new_layout,
-                                           LayoutUtil::MakeLayout({0, 1}))) {
-      return true;
-    }
-    if (instruction->opcode() == HloOpcode::kTranspose &&
-        Layout::Equal().MinorToMajorOnly()(new_layout,
-                                           LayoutUtil::MakeLayout({1, 0}))) {
-      return true;
-    }
-    return false;
-  }
-};
-
-TEST_F(LayoutAssignmentTest,
-       MandatoryOutputLayoutPropagationUpdatesHigherPriorityOperandConstraint) {
-  constexpr absl::string_view kModuleStr = R"hlo(
-HloModule MandatoryOutputLayoutPropagationUpdatesHigherPriorityOperandConstraint
-
-%producer (u: f32[8,128]) -> f32[8,128] {
-  %u = f32[8,128] parameter(0)
-  ROOT %pinned = f32[8,128]{1,0} custom-call(%u), custom_call_target="Pinned",
-    operand_layout_constraints={f32[8,128]{1,0}}
-}
-
-ENTRY %main (x: f32[8,128], v: f32[128]) -> (f32[128,24], f32[8,128], f32[128,8]) {
-  %x = f32[8,128]{1,0} parameter(0)
-  %v = f32[128]{0} parameter(1)
-  %p = f32[8,128] call(%x), to_apply=%producer
-  %hint_p = f32[8,128]{0,1} custom-call(%p), custom_call_target="HintP",
-    operand_layout_constraints={f32[8,128]{0,1}}
-  %t = f32[128,8] transpose(%p), dimensions={1,0}
-  %hint_t = f32[128,8]{0,1} custom-call(%t), custom_call_target="HintT",
-    operand_layout_constraints={f32[128,8]{0,1}}
-  %big = f32[128,16] broadcast(%v), dimensions={0}
-  %concat = f32[128,24] concatenate(%t, %big), dimensions={1}
-  ROOT %out = (f32[128,24], f32[8,128], f32[128,8]) tuple(%concat, %hint_p, %hint_t)
-}
-)hlo";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
-                       ParseAndReturnVerifiedModule(kModuleStr));
-  ComputationLayout computation_layout(
-      m->entry_computation()->ComputeProgramShape(), /*ignore_layouts=*/true);
-  computation_layout.mutable_result_layout()->Clear();
-
-  MandatoryTransposeLayoutAssignment layout_assignment(&computation_layout);
-  EXPECT_THAT(
-      layout_assignment.Run(m.get(), {HloInstruction::kMainExecutionThread}),
-      absl_testing::IsOk());
-  const HloInstruction* t = FindInstruction(m.get(), "t");
-  ASSERT_NE(t, nullptr);
-  ExpectLayoutIs(t->shape(), {1, 0});
-  ExpectLayoutIs(t->operand(0)->shape(), {0, 1});
-  EXPECT_TRUE(ShapeUtil::TransposeIsBitcast(t->operand(0)->shape(), t->shape(),
-                                            {1, 0}));
-}
-
 TEST_F(LayoutAssignmentTest, BroadcastDoesNotLaunderNonMandatoryHintPriority) {
   constexpr absl::string_view kModuleStr = R"hlo(
 HloModule BroadcastDoesNotLaunderNonMandatoryHintPriority
@@ -4518,7 +4441,7 @@ ENTRY %main (x: f32[4,8]) -> (f32[4,8,2], f32[4,8]) {
       ShapeLayout(ShapeUtil::MakeShapeWithDenseLayout(F32, {4, 8}, {0, 1}));
   computation_layout.mutable_result_layout()->Clear();
 
-  MandatoryTransposeLayoutAssignment layout_assignment(&computation_layout);
+  LayoutAssignment layout_assignment(&computation_layout);
   EXPECT_THAT(
       layout_assignment.Run(m.get(), {HloInstruction::kMainExecutionThread}),
       absl_testing::IsOk());

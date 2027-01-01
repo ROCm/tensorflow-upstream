@@ -26,10 +26,20 @@ package(default_visibility = ["//visibility:public"])
 
 cc_library(
     name = "mori_cco",
+<<<<<<< HEAD
     srcs = ["cco_init.cpp"],
     copts = [
         "-std=c++17",
         "-Wno-error=unused-result"],
+=======
+    srcs = [
+        "cco_init.cpp",
+        "cco_lsa_grouping.hpp",
+        "cco_proxy_engine.hpp",
+        "cco_proxy_engine_stub.cpp",
+    ],
+    copts = ["-std=c++17"],
+>>>>>>> tf-upstream/master
     # PUBLIC BUILD_CCO_SDMA=1 mirrors src/cco/CMakeLists.txt: it must match the
     # value every dependent that includes mori/cco/cco.hpp compiles with.
     defines = ["BUILD_CCO_SDMA=1"],

@@ -25,16 +25,16 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/transforms/simplifiers/hlo_cse.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/status_macros.h"
 
 namespace xla {
@@ -47,11 +47,11 @@ using SequentialDim = std::pair<int64_t, int64_t>;
 
 // Returns the sequential dimensions of `fusion`'s tiling space, in order.
 absl::StatusOr<std::vector<SequentialDim>> GetSequentialDims(
-    const HloInstruction& fusion, mlir::MLIRContext* mlir_context) {
+    const HloInstruction& fusion, SymbolicExprContext* symbolic_expr_context) {
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(&fusion),
-                          mlir_context));
+                          symbolic_expr_context));
   std::vector<SequentialDim> dims;
   for (const TilingSpace::DimensionInfo& dim : tiling_space->dimensions()) {
     if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
@@ -72,6 +72,9 @@ absl::StatusOr<bool> ConfigAwareCSE::RunImpl(
   // IDs, which are unique in the module.
   absl::flat_hash_map<SequentialDim, int64_t> tile_sizes;
   std::vector<std::pair<HloInstruction*, int64_t>> instruction_counts;
+  ABSL_ASSIGN_OR_RETURN(
+      SymbolicExprContextPool::BorrowedObject symbolic_expr_context,
+      symbolic_expr_context_pool_->GetOrCreate());
   for (HloComputation* computation :
        module->MakeNonfusionComputations(execution_threads)) {
     for (HloInstruction* instr : computation->instructions()) {
@@ -87,7 +90,7 @@ absl::StatusOr<bool> ConfigAwareCSE::RunImpl(
         continue;
       }
       ABSL_ASSIGN_OR_RETURN(std::vector<SequentialDim> dims,
-                       GetSequentialDims(*instr, mlir_context_));
+                       GetSequentialDims(*instr, symbolic_expr_context->get()));
       TF_RET_CHECK(dims.size() == sizes.size());
       instruction_counts.push_back(
           {instr,
@@ -114,7 +117,7 @@ absl::StatusOr<bool> ConfigAwareCSE::RunImpl(
       continue;
     }
     ABSL_ASSIGN_OR_RETURN(std::vector<SequentialDim> dims,
-                     GetSequentialDims(*fusion, mlir_context_));
+                     GetSequentialDims(*fusion, symbolic_expr_context->get()));
     ABSL_ASSIGN_OR_RETURN(GpuBackendConfig config,
                      fusion->backend_config<GpuBackendConfig>());
     auto* sizes = config.mutable_fusion_backend_config()

@@ -47,11 +47,13 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/peer_ops_emitter.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/shape.h"
@@ -122,9 +124,10 @@ class PeerScratchOffsetTestBase : public ::testing::Test {
   }
 
   int64_t Eval(mlir::Value offset, llvm::ArrayRef<int64_t> values) {
+    SymbolicExprContext* symbolic_expr_context = GetSymbolicExprContext(&ctx_);
     llvm::SmallVector<SymbolicExpr> dims;
     for (int64_t v : values) {
-      dims.push_back(CreateSymbolicConstant(v, &ctx_));
+      dims.push_back(CreateSymbolicConstant(v, symbolic_expr_context));
     }
     return offset.getDefiningOp<xla::ApplyIndexingOp>()
         .getIndexingMap()

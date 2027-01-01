@@ -31,7 +31,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
-#include "xla/backends/core/mlir_context_pool.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -42,16 +41,20 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_send_recv_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/llvm_kernel_source.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/future.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/call_graph.h"
@@ -61,6 +64,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/tuple_tree.h"
 
 namespace xla::gpu {
 
@@ -325,7 +329,7 @@ class ThunkEmitter {
 
   absl::StatusOr<ThunkSequence> EmitRngSeed(const HloInstruction* instr);
 
-  Future<ThunkSequence> EmitRngGetAndUpdateState(
+  absl::StatusOr<ThunkSequence> EmitRngGetAndUpdateState(
       const HloRngGetAndUpdateStateInstruction* instr);
 
   Future<ThunkSequence> EmitSliceToDynamic(
@@ -364,6 +368,11 @@ class ThunkEmitter {
 
   // Completion events shared by host-transfer send/recv start and done thunks.
   std::shared_ptr<HostSendRecvAsyncEvents> send_recv_events_;
+
+  // Host counter shared by all RngGetAndUpdateStateThunk instances emitted for
+  // the executable. Created lazily on the first rng-get-and-update-state op
+  // during synchronous HLO traversal.
+  std::shared_ptr<RngState> rng_state_;
 
   // Maps async-start instructions to their AsyncExecution so that the
   // corresponding async-done can emit an AsyncDoneThunk sharing the same
@@ -417,14 +426,24 @@ struct CompileModuleResults {
   std::unique_ptr<ExecutionStreamAssignment> execution_stream_assignment;
   std::unique_ptr<SequentialThunk> executable;
   std::vector<GpuExecutable::ConstantInfo> constants;
-  absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo> output_info;
+  TupleTree<std::optional<GpuExecutable::OutputInfo>> output_info;
   Shape output_shape;
   std::string module_name;
 };
 
-absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
+absl::Status LoadCache(KernelReuseCache& kernel_cache,
+                       ThunkEmitterContext& thunk_emitter_context,
                        absl::string_view cache_file_path);
 
+// Compiles hlo_module to thunks, reusing kernels from kernel_cache if given.
+//
+// Example:
+//
+//   kernel_cache = std::nullopt                  -> reuse within this module
+//   kernel_cache = shared.MakeView(mod, device)  -> reuse across modules
+//   xla_gpu_kernel_cache_file is set             -> disk cache wins
+//
+// The cache behind kernel_cache must outlive this call.
 absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
     const HloModule* hlo_module, llvm::LLVMContext* llvm_context,
     const std::string& target_triple, const std::string& data_layout,
@@ -434,7 +453,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
     llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
     KernelCompiler* compiler,
     xla::cpu::TargetMachineOptions cpu_target_machine_options,
-    MlirContextPool* mlir_context_pool);
+    MlirContextPool* mlir_context_pool,
+    std::optional<KernelCacheView> kernel_cache);
 
 }  // namespace xla::gpu
 

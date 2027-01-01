@@ -32,21 +32,20 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
-#include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/LLVM.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
-#include "xla/codegen/tiling/tile.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout.h"
@@ -116,7 +115,7 @@ bool IsReadCoalescedHeuristic(HloFusionAnalysis::EmitterFusionKind fusion_kind,
 double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
     const TiledHloInstruction& hbm_access_instr,
     const se::DeviceDescription& device_info, int64_t output_index) {
-  const Tile& tile = hbm_access_instr.tile(output_index);
+  const OpTile& tile = hbm_access_instr.tile(output_index);
   const Shape& shape = GetFirstShape(hbm_access_instr.hlo(), output_index);
 
   absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
@@ -166,8 +165,6 @@ double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
 
 namespace {
 
-using ::mlir::MLIRContext;
-
 // Approximately estimate the number of memory transactions needed to load all
 // elements in every range and compare it with the "ideal" number of memory
 // transactions, i.e. total number of elements in all ranges / WarpSize().
@@ -202,16 +199,15 @@ void AssignValuesToOuterLoopIVs(IndexingMap* indexing_map) {
   if (indexing_map->GetRangeVarsCount() <= 1) {
     return;
   }
-  MLIRContext* mlir_context = indexing_map->GetMLIRContext();
+  SymbolicExprContext* context = indexing_map->GetSymbolicExprContext();
   llvm::SmallVector<SymbolicExpr, 2> symbol_replacements;
   for (int64_t symbol_id = 0; symbol_id < indexing_map->GetRangeVarsCount() - 1;
        ++symbol_id) {
     symbol_replacements.push_back(CreateSymbolicConstant(
-        indexing_map->GetRangeVar(symbol_id).bounds.lower, mlir_context));
+        indexing_map->GetRangeVar(symbol_id).bounds.lower, context));
   }
   int64_t num_dim_vars = indexing_map->GetDimVarsCount();
-  symbol_replacements.push_back(
-      CreateSymbolExpr(0, num_dim_vars, mlir_context));
+  symbol_replacements.push_back(CreateSymbolExpr(0, context));
 
   SymbolicMap thread_x_to_input_no_dim_symbols =
       indexing_map->GetSymbolicMap().ReplaceDimsAndSymbols(
@@ -226,8 +222,8 @@ void AssignValuesToOuterLoopIVs(IndexingMap* indexing_map) {
 
 // Result of partitioning of SymbolicExpr f(d0) + g(s0) into the summands.
 struct PartitionedExpr {
-  explicit PartitionedExpr(MLIRContext* mlir_context) {
-    SymbolicExpr zero = CreateSymbolicConstant(0, mlir_context);
+  explicit PartitionedExpr(SymbolicExprContext* context) {
+    SymbolicExpr zero = CreateSymbolicConstant(0, context);
     func_of_d0 = zero;
     func_of_s0 = zero;
   }
@@ -237,8 +233,8 @@ struct PartitionedExpr {
 
 // Given a SymbolicExpr that depends on d0 and s0, attempts to split it into
 // f(d0) + g(s0). If it is not possible, returns std::nullopt.
-std::optional<PartitionedExpr> Partition(SymbolicExpr expr, int64_t num_dims) {
-  PartitionedExpr result(expr.GetContext());
+std::optional<PartitionedExpr> Partition(SymbolicExpr expr) {
+  PartitionedExpr result(expr.GetSymbolicExprContext());
 
   std::stack<SymbolicExpr> dfs;
   dfs.push(expr);
@@ -251,8 +247,7 @@ std::optional<PartitionedExpr> Partition(SymbolicExpr expr, int64_t num_dims) {
       continue;
     }
     bool depends_on_thread_x = top.IsFunctionOfVariable(0);
-    int64_t s0_index = num_dims;
-    bool depends_on_range = top.IsFunctionOfVariable(s0_index);
+    bool depends_on_range = top.IsFunctionOfVariable(GetSymbolVariableId(0));
 
     if (depends_on_thread_x && depends_on_range) {
       return std::nullopt;
@@ -304,9 +299,7 @@ void FindAllIndices(SymbolicExpr expr, int dim_id, int symbol_id,
     }
     return;
   }
-  std::vector<int64_t> variables = *dimensions;
-  variables.insert(variables.end(), symbols->begin(), symbols->end());
-  indices->push_back(expr.Evaluate(variables));
+  indices->push_back(EvaluateSymbolicExpr(expr, *dimensions, *symbols));
 }
 
 // Computes contiguous intervals of accessed elements.
@@ -366,10 +359,9 @@ std::vector<Interval> ExtendIntervals(const std::vector<Interval>& intervals,
 std::vector<Interval> FindContiguousIntervals(
     const PartitionedExpr& partitioned_expr, const IndexingMap& indexing_map,
     int64_t num_threads_per_warp) {
-  MLIRContext* mlir_context = indexing_map.GetMLIRContext();
-  SymbolicExpr thread_x = CreateDimExpr(0, mlir_context);
-  SymbolicExpr range = CreateSymbolExpr(
-      0, /*num_dims=*/indexing_map.GetDimVarsCount(), mlir_context);
+  SymbolicExprContext* context = indexing_map.GetSymbolicExprContext();
+  SymbolicExpr thread_x = CreateDimExpr(0, context);
+  SymbolicExpr range = CreateSymbolExpr(0, context);
 
   // Case 1: f(thread_x) = thread_x * multiplier.
   // Case 1.1: multiplier == 1.
@@ -441,12 +433,13 @@ bool IsIndexingCoalesced(IndexingMap& thread_x_to_linearized_input,
 
   // Compute the indexing map for the threads of the first warp. This should be
   // extended to sampling several warps.
-  MLIRContext* mlir_context = thread_x_to_linearized_input.GetMLIRContext();
-  SymbolicExpr thread_x_dim = CreateDimExpr(
-      MlirKernelFusion::kIndexingMapThreadIdxDims[0], mlir_context);
-  SymbolicExpr c0 = CreateSymbolicConstant(0, mlir_context);
+  SymbolicExprContext* context =
+      thread_x_to_linearized_input.GetSymbolicExprContext();
+  SymbolicExpr thread_x_dim =
+      CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0], context);
+  SymbolicExpr c0 = CreateSymbolicConstant(0, context);
   IndexingMap thread_x_first_warp{
-      SymbolicMap::Get(mlir_context, 1, 0, {thread_x_dim, c0, c0, c0, c0, c0}),
+      SymbolicMap::Get(context, 1, 0, {thread_x_dim, c0, c0, c0, c0, c0}),
       {IndexingMap::Variable{{0, num_threads_per_warp - 1}}},
       /*range_vars=*/{},
       /*rt_vars=*/{}};
@@ -462,10 +455,9 @@ bool IsIndexingCoalesced(IndexingMap& thread_x_to_linearized_input,
     return true;
   }
   AssignValuesToOuterLoopIVs(&thread_x_to_input_sample);
-  int64_t sample_num_dims = thread_x_to_input_sample.GetDimVarsCount();
   SymbolicExpr map_result_expr =
       thread_x_to_input_sample.GetSymbolicMap().GetResult(0);
-  auto partitioned_expr = Partition(map_result_expr, sample_num_dims);
+  auto partitioned_expr = Partition(map_result_expr);
   if (!partitioned_expr.has_value()) {
     return false;
   }
@@ -495,7 +487,7 @@ bool IsIndexingCoalesced(IndexingMap& thread_x_to_linearized_input,
 std::optional<CoalescingMap> ComputeCoalescingForAllOperands(
     const HloFusionAnalysis& fusion_analysis,
     absl::Span<const HloInstruction* const> operands,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   auto emitter =
       GetFusionEmitter(PreBufferAssignmentFusionInfo{fusion_analysis});
   const auto* fusion_interface =
@@ -504,23 +496,24 @@ std::optional<CoalescingMap> ComputeCoalescingForAllOperands(
   if (fusion_interface == nullptr) {
     return std::nullopt;
   }
+  CHECK(symbolic_expr_context != nullptr);
   llvm::SmallVector<IndexingMap, 4>
       operand_logical_to_linearized_physical_maps =
-          MapLogicalToLinearizedPhysicalShape(operands, mlir_context);
+          MapLogicalToLinearizedPhysicalShape(operands, symbolic_expr_context);
   GroupedByOpIndexingMap thread_id_to_input_memory_layouts;
   for (const auto& [root_index, hero] :
        llvm::enumerate(fusion_analysis.fusion_heroes())) {
     // Compute thread ID -> hero operand indexing maps.
     std::optional<std::vector<IndexingMap>> hero_indexing_maps =
         fusion_interface->ComputeThreadIdToInputIndexing(root_index,
-                                                         mlir_context);
+                                                         symbolic_expr_context);
     if (!hero_indexing_maps.has_value()) {
       return std::nullopt;
     }
     GetThreadIdToInputMemoryLayoutsMaps(
         fusion_analysis.fusion(), *hero_indexing_maps,
         fusion_analysis.fusion_hero(root_index), operands,
-        operand_logical_to_linearized_physical_maps, mlir_context,
+        operand_logical_to_linearized_physical_maps, symbolic_expr_context,
         thread_id_to_input_memory_layouts);
   }
 
@@ -563,23 +556,23 @@ std::optional<CoalescingMap> ComputeCoalescingForAllOperands(
 CoalescingAnalysis CoalescingAnalysis::Create(
     const HloInstruction* instr,
     absl::Span<const HloInstruction* const> operands,
-    const HloFusionAnalysis& fusion_analysis, MLIRContext* mlir_context,
-    bool use_heuristic) {
+    const HloFusionAnalysis& fusion_analysis,
+    SymbolicExprContext* symbolic_expr_context, bool use_heuristic) {
   return Create(/*producer=*/instr, /*consumer=*/nullptr, operands,
-                fusion_analysis, mlir_context, use_heuristic);
+                fusion_analysis, symbolic_expr_context, use_heuristic);
 }
 
 /*static*/
 CoalescingAnalysis CoalescingAnalysis::Create(
     const HloInstruction* producer, const HloInstruction* consumer,
     absl::Span<const HloInstruction* const> operands,
-    const HloFusionAnalysis& fusion_analysis, MLIRContext* mlir_context,
-    bool use_heuristic) {
+    const HloFusionAnalysis& fusion_analysis,
+    SymbolicExprContext* symbolic_expr_context, bool use_heuristic) {
   std::optional<CoalescingMap> coalescing_per_operand;
 
   if (!use_heuristic) {
     coalescing_per_operand = ComputeCoalescingForAllOperands(
-        fusion_analysis, operands, mlir_context);
+        fusion_analysis, operands, symbolic_expr_context);
   }
 
   if (coalescing_per_operand.has_value()) {

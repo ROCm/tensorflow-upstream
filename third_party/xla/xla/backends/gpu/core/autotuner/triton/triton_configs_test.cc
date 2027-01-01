@@ -43,7 +43,7 @@ TEST(TritonConfigsTest, PlatformsReturnNonEmptyConfig) {
   EXPECT_THAT(GetTritonConfigsForPlatform(TritonConfigsPlatform::kDefaultCuda),
               SizeIs(25));
   EXPECT_THAT(GetTritonConfigsForPlatform(TritonConfigsPlatform::kDefaultRocm),
-              SizeIs(2));
+              SizeIs(3));
   EXPECT_THAT(GetTritonConfigsForPlatform(TritonConfigsPlatform::kHopper),
               SizeIs(25));
   // 33 tuned configs + 20 mfma_size=16 variants + 5 kpack=2 variants.
@@ -107,6 +107,13 @@ TEST(TritonConfigsTest, GetDefaultTritonConfigsRocm) {
   se::RocmComputeCapability mi350_cc("gfx950");
   EXPECT_EQ(GetDefaultTritonConfigs(se::GpuComputeCapability{mi350_cc}),
             GetTritonConfigsForPlatform(TritonConfigsPlatform::kMI350));
+
+  for (const char* gfx : {"gfx1250", "gfx1250-strict"}) {
+    se::RocmComputeCapability gfx1250_cc(gfx);
+    EXPECT_EQ(GetDefaultTritonConfigs(se::GpuComputeCapability{gfx1250_cc}),
+              GetTritonConfigsForPlatform(TritonConfigsPlatform::kMI350))
+        << gfx;
+  }
 
   se::RocmComputeCapability default_rocm_cc("gfx908");
   EXPECT_EQ(GetDefaultTritonConfigs(se::GpuComputeCapability{default_rocm_cc}),

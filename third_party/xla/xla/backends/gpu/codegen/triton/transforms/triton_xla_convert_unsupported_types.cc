@@ -56,6 +56,24 @@ struct GenericOpConversionPattern final : public OpConversionPattern<OpType> {
   }
 };
 
+struct ScatterOpConversionPattern final
+    : public OpConversionPattern<::xla::xtile::ScatterOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(
+      ::xla::xtile::ScatterOp op, ::xla::xtile::ScatterOp::Adaptor adaptor,
+      ConversionPatternRewriter& rewriter) const override {
+    if (!op.getCombiner().empty()) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported type conversion for xtile.scatter with combiner");
+    }
+    rewriter.replaceOpWithNewOp<::xla::xtile::ScatterOp>(
+        op, adaptor.getSources(), adaptor.getDestinations(),
+        adaptor.getOffsets(), adaptor.getMask(), op.getUniqueAttr());
+    return success();
+  }
+};
+
 struct ConstantOpConversionPattern final
     : public OpConversionPattern<arith::ConstantOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -126,6 +144,7 @@ class TritonXLAConvertUnsupportedTypesPass
         // go/keep-sorted start
         ConstantOpConversionPattern,
         GenericOpConversionPattern<::xla::xtile::ExtractTileOp>,
+        GenericOpConversionPattern<::xla::xtile::GatherOp>,
         GenericOpConversionPattern<::xla::xtile::InsertTileOp>,
         GenericOpConversionPattern<BitcastOp>,
         GenericOpConversionPattern<BroadcastOp>,
@@ -138,7 +157,8 @@ class TritonXLAConvertUnsupportedTypesPass
         GenericOpConversionPattern<arith::BitcastOp>,
         GenericOpConversionPattern<arith::SelectOp>,
         GenericOpConversionPattern<tensor::ExtractOp>,
-        GenericOpConversionPattern<tensor::FromElementsOp>
+        GenericOpConversionPattern<tensor::FromElementsOp>,
+        ScatterOpConversionPattern
         // go/keep-sorted end
         >(converter, ctx);
     scf::populateSCFStructuralTypeConversions(converter, patterns);

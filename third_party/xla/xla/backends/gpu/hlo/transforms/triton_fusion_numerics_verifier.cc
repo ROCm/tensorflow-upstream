@@ -27,14 +27,16 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/profiler.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
+#include "xla/core/autotuner/profiler.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -49,8 +51,6 @@ limitations under the License.
 #include "xla/service/compiler.h"
 #include "xla/service/dump.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/shaped_buffer.h"
@@ -68,7 +68,6 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
-using ::mlir::MLIRContext;
 
 // Returns the input instruction as a fusion instruction, if it represents a
 // Triton fusion. Otherwise, returns nullptr.
@@ -131,17 +130,18 @@ absl::Status InlineModuleFusions(HloModule* hlo_module) {
 // days instead of milliseconds).
 absl::StatusOr<std::unique_ptr<HloModule>> NewHloModuleFromFusionComputation(
     const HloFusionInstruction& fusion, const DebugOptions& debug_opts,
-    const se::DeviceDescription& gpu_device_info, const AliasInfo* alias_info,
-    MLIRContext* mlir_context) {
+    const se::DeviceDescription& gpu_device_info, const AliasInfo* alias_info) {
   std::unique_ptr<HloModule> new_module =
       ExtractComputationIntoNewModule(*fusion.fused_instructions_computation());
   new_module->mutable_config().set_debug_options(debug_opts);
   ABSL_RETURN_IF_ERROR(InlineModuleFusions(new_module.get()));
   TreeReductionRewriter tree_reduction_rewriter(gpu_device_info);
   ABSL_RETURN_IF_ERROR(tree_reduction_rewriter.Run(new_module.get()).status());
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
   PriorityFusion fusion_pass(
       /*thread_pool=*/nullptr, gpu_device_info, alias_info,
-      HloCostAnalysis::Options{}, mlir_context);
+      HloCostAnalysis::Options{}, &symbolic_expr_context_pool);
   ABSL_RETURN_IF_ERROR(fusion_pass.Run(new_module.get()).status());
 
   // If the priority fusion pass above skipped some instructions, turn them
@@ -185,13 +185,13 @@ absl::StatusOr<ScopedShapedBuffer> CompileAndRunFusion(
     GpuProfiler& profiler, const HloFusionInstruction& fusion,
     const DebugOptions& debug_opts, bool disable_triton,
     se::StreamExecutor& stream_executor, se::DeviceAddressAllocator* allocator,
-    const AliasInfo* alias_info, mlir::MLIRContext* mlir_context) {
+    const AliasInfo* alias_info) {
   auto extractor = [&](const DebugOptions& opts)
       -> absl::StatusOr<std::unique_ptr<HloModule>> {
     return disable_triton
                ? NewHloModuleFromFusionComputation(
                      fusion, opts, stream_executor.GetDeviceDescription(),
-                     alias_info, mlir_context)
+                     alias_info)
                : NewHloModuleWithTritonFromFusion(fusion, opts);
   };
   DebugOptions adjusted_debug_opts = debug_opts;
@@ -258,16 +258,16 @@ TritonFusionNumericsVerifier::FusionCacheKey CacheKeyForFusion(
 absl::Status TritonFusionNumericsVerifier::VerifyTritonFusion(
     GpuProfiler& profiler, const HloFusionInstruction& fusion,
     const DebugOptions& debug_opts) {
-  ABSL_ASSIGN_OR_RETURN(auto triton_result,
-                   triton_fusion_numerics_pass_internal::CompileAndRunFusion(
-                       profiler, fusion, debug_opts,
-                       /*disable_triton=*/false, stream_executor_, allocator_,
-                       alias_info_, mlir_context_));
-  ABSL_ASSIGN_OR_RETURN(auto emitters_result,
-                   triton_fusion_numerics_pass_internal::CompileAndRunFusion(
-                       profiler, fusion, debug_opts,
-                       /*disable_triton=*/true, stream_executor_, allocator_,
-                       alias_info_, mlir_context_));
+  ABSL_ASSIGN_OR_RETURN(
+      auto triton_result,
+      triton_fusion_numerics_pass_internal::CompileAndRunFusion(
+          profiler, fusion, debug_opts,
+          /*disable_triton=*/false, stream_executor_, allocator_, alias_info_));
+  ABSL_ASSIGN_OR_RETURN(
+      auto emitters_result,
+      triton_fusion_numerics_pass_internal::CompileAndRunFusion(
+          profiler, fusion, debug_opts,
+          /*disable_triton=*/true, stream_executor_, allocator_, alias_info_));
 
   auto status = profiler.CheckOutputBuffer(triton_result, emitters_result,
                                            debug_opts.xla_autotune_rtol());

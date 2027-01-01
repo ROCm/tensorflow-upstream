@@ -28,24 +28,24 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/mlir_context_pool.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/codegen/triton/triton_version.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
 #include "xla/service/executable.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
+#include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/xla.pb.h"
 
@@ -62,6 +62,7 @@ using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Pointee;
 using ::tsl::proto_testing::EqualsProto;
+using ::tsl::proto_testing::ParseTextProtoOrDie;
 using ::xla::xtile::BlockLevelFusionConfig;
 
 // Checks if any config has is_tma_allowed set to true.
@@ -98,12 +99,15 @@ class TritonBlockLevelFusionEmitterBackendTest
         stream_executor_(GetDefaultStreamExecutor()),
         target_config_(stream_executor_),
         backend_(&debug_options_, &compiler_,
-                 compiler_.ShapeSizeBytesFunction(), &target_config_) {}
+                 compiler_.ShapeSizeBytesFunction(), &target_config_,
+                 &symbolic_expr_context_pool_) {}
 
   DebugOptions debug_options_;
   NVPTXCompiler compiler_;
   se::StreamExecutor* stream_executor_;
   Compiler::GpuTargetConfig target_config_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
   BlockLevelEmitterBackend backend_;
 };
 
@@ -326,12 +330,9 @@ ENTRY %main {
       *module->entry_computation()->root_instruction();
 
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
-  // Same contexts as GpuCompiler pools. They are single-threaded, so the cost
-  // model must give each candidate its own context.
-  MlirContextPool mlir_context_pool(CreateMlirContext, /*preallocate=*/4);
   BlockLevelEmitterBackend parallel_backend(
       &debug_options_, &compiler_, compiler_.ShapeSizeBytesFunction(),
-      &target_config_, &thread_pool, &mlir_context_pool);
+      &target_config_, &symbolic_expr_context_pool_, &thread_pool);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> parallel_config,
                        parallel_backend.GetDefaultConfig(instr));
@@ -429,7 +430,25 @@ ENTRY main {
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest, Version) {
-  EXPECT_NE(backend_.version(), "");
+  DebugOptions disabled_options = debug_options_;
+  disabled_options
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
+  BlockLevelEmitterBackend disabled_backend(
+      &disabled_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
+      &target_config_, &symbolic_expr_context_pool_);
+
+  DebugOptions enabled_options = debug_options_;
+  enabled_options
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  BlockLevelEmitterBackend enabled_backend(
+      &enabled_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
+      &target_config_, &symbolic_expr_context_pool_);
+
+  EXPECT_NE(disabled_backend.version(), "");
+  EXPECT_NE(enabled_backend.version(), "");
+  EXPECT_NE(disabled_backend.version(), enabled_backend.version());
+  EXPECT_NE(disabled_backend.version(), GetTritonVersion());
+  EXPECT_NE(enabled_backend.version(), GetTritonVersion());
 }
 
 TEST_F(TritonBlockLevelFusionEmitterBackendTest, IsSupportedConcatenate) {
@@ -538,7 +557,7 @@ ENTRY %main {
   all_fusions_options.set_xla_gpu_experimental_all_fusions_with_triton(true);
   BlockLevelEmitterBackend all_fusions_backend(
       &all_fusions_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
-      &target_config_);
+      &target_config_, &symbolic_expr_context_pool_);
   EXPECT_FALSE(all_fusions_backend.IsSupported(fusion));
 }
 
@@ -643,6 +662,63 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest,
   EXPECT_THAT(backend_.EstimateConfigs(*unsupported_instr,
                                        {supported[0].get(), &empty_config}),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       EstimateConfigsSupportsTilingConfig) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kTritonSoftmaxWithConfigHlo, config));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+
+  const BackendConfig legacy_config = ParseTextProtoOrDie(R"pb(
+    block_level {
+      output_tiles { sizes: 1 sizes: 256 }
+      num_warps: 4
+      num_ctas: 1
+      num_stages: 1
+    }
+  )pb");
+  const BackendConfig tiling_config = ParseTextProtoOrDie(R"pb(
+    block_level {
+      tiling { anchors { instruction: "root" output: 1 output: 256 } }
+      num_warps: 4
+      num_ctas: 1
+      num_stages: 1
+    }
+  )pb");
+  BackendConfig mixed_config = tiling_config;
+  *mixed_config.mutable_block_level()->add_output_tiles() =
+      legacy_config.block_level().output_tiles(0);
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::optional<absl::Duration>> flag_off_estimates,
+      backend_.EstimateConfigs(fusion, {&legacy_config, &tiling_config}));
+  ASSERT_EQ(flag_off_estimates.size(), 2);
+  EXPECT_THAT(
+      flag_off_estimates[0],
+      Optional(AllOf(Gt(absl::ZeroDuration()), Lt(absl::InfiniteDuration()))));
+  EXPECT_EQ(flag_off_estimates[1], std::nullopt);
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::optional<absl::Duration>> estimates,
+      backend_.EstimateConfigs(
+          fusion, {&legacy_config, &tiling_config, &mixed_config}));
+  ASSERT_EQ(estimates.size(), 3);
+  EXPECT_THAT(estimates[0], Optional(AllOf(Gt(absl::ZeroDuration()),
+                                           Lt(absl::InfiniteDuration()))));
+  EXPECT_EQ(estimates[0], flag_off_estimates[0]);
+  EXPECT_EQ(estimates[1], estimates[0]);
+  EXPECT_EQ(estimates[2], std::nullopt);
 }
 
 }  // namespace gpu

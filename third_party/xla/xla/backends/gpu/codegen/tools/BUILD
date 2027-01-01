@@ -75,6 +75,8 @@ xla_cc_binary(
     visibility = [":codegen_tests"],
     deps = [
         ":test_lib",
+        "//xla/codegen/emitters:kernel_arguments",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/tools:test_lib",
         "//xla/hlo/analysis:symbolic_map",
         "@com_google_absl//absl/log:check",
@@ -134,7 +136,7 @@ xla_cc_binary(
         "//xla/codegen/tools:test_lib",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:indexing_test_utils",
-        "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/service:gpu_plugin",
         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
         "//xla/tests:hlo_pjrt_test_base",

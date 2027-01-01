@@ -187,7 +187,7 @@ common:onednn_async_aarch64 -c opt
 common:cuda_version --repo_env=HERMETIC_CUDA_VERSION="13.4.1"
 common:cuda_version --repo_env=HERMETIC_CUDNN_VERSION="9.12.0"
 common:cuda_version --repo_env=HERMETIC_NVSHMEM_VERSION="3.3.20"
-common:cuda_version --repo_env=HERMETIC_NCCL_VERSION="2.30.7"
+common:cuda_version --repo_env=HERMETIC_NCCL_VERSION="2.32.7"
 
 # CUDA: This config refers to building CUDA op kernels with nvcc.
 common:cuda --repo_env TF_NEED_CUDA=1
@@ -299,10 +299,13 @@ common:rocm_base --repo_env TF_NEED_ROCM=1
 common:rocm_base --action_env=HIPCC_COMPILE_FLAGS_APPEND="--offload-compress"
 common:rocm_base --repo_env=TF_ROCM_AMDGPU_TARGETS="gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1101,gfx1102,gfx1103,gfx1200,gfx1201,gfx1250"
 
+# ROCm with the system clang, using the ROCm toolchain from rules_ml_toolchain
 common:rocm_clang_local --config=rocm_base
 common:rocm_clang_local --config=clang_local
-common:rocm_clang_local --extra_toolchains=@local_config_rocm//crosstool:toolchain-linux-x86_64
-common:rocm_clang_local --action_env=CLANG_COMPILER_PATH="/usr/lib/llvm-18/bin/clang"
+common:rocm_clang_local --@rules_ml_toolchain//common:enable_rocm=True
+common:rocm_clang_local --@rules_ml_toolchain//common:enable_cuda=False
+common:rocm_clang_local --@rules_ml_toolchain//common:enable_sycl=False
+common:rocm_clang_local --repo_env=CLANG_COMPILER_PATH="/usr/lib/llvm-20/bin/clang"
 
 # ROCm with hermetic toolchain from rules_ml_toolchain
 common:rocm_clang_hermetic --config=rocm_base
@@ -731,6 +734,7 @@ build:pjrt_aarch64 --cpu=aarch64
 build:pjrt_aarch64 --platform_mappings=tools/toolchains/cross_compile/config/platform_mappings
 
 build:pjrt_cuda12 --config=cuda_nvcc
+build:pjrt_cuda12 --//xla/backends/gpu/codegen/triton:enable_triton=false
 build:pjrt_cuda12 --repo_env=HERMETIC_CUDA_VERSION="12.9.1"
 build:pjrt_cuda12 --repo_env=HERMETIC_CUDNN_VERSION="9.8.0"
 build:pjrt_cuda12 --repo_env=HERMETIC_NVSHMEM_VERSION="3.2.5"

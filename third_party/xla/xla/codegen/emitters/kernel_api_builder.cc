@@ -29,7 +29,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -49,6 +48,7 @@ limitations under the License.
 #include "xla/codegen/emitters/type_util.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/frontend_attributes.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -172,7 +172,7 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
     mlir::ModuleOp module, const HloInstruction& hlo_instruction,
     const BufferAssignment* buffer_assignment,
     const KernelArguments::BufferAlignment& buffer_alignment,
-    absl::string_view entry_function_name) {
+    absl::string_view entry_function_name, KernelArguments::Options options) {
   mlir::ImplicitLocOpBuilder builder(module.getLoc(), module);
   mlir::MLIRContext* context = builder.getContext();
 
@@ -182,7 +182,7 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
   if (buffer_assignment != nullptr) {
     ABSL_ASSIGN_OR_RETURN(
         args, KernelArguments::Create(*buffer_assignment, buffer_alignment,
-                                      &hlo_instruction));
+                                      &hlo_instruction, options));
   }
   // Annotate tensors with the buffer indices. This way, the buffer propagation
   // pass can clean them up later.
@@ -222,35 +222,6 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
   return entry_func;
 }
 
-mlir::func::FuncOp EmitKernelApi(mlir::ModuleOp module,
-                                 const KernelArguments& arguments,
-                                 absl::Span<const Shape> result_shapes,
-                                 absl::string_view entry_function_name) {
-  mlir::ImplicitLocOpBuilder builder(module.getLoc(), module);
-
-  llvm::SmallVector<mlir::Type> param_types;
-  llvm::SmallVector<mlir::Attribute> arg_attrs;
-  param_types.reserve(arguments.args().size());
-  arg_attrs.reserve(arguments.args().size());
-  for (const KernelArgument& arg : arguments.args()) {
-    param_types.push_back(TensorShapeToMlirType(arg.shape(), builder));
-    arg_attrs.push_back(GetKernelArgumentAttrs(builder, arg));
-  }
-  llvm::SmallVector<mlir::Type> result_types;
-  result_types.reserve(result_shapes.size());
-  for (const Shape& shape : result_shapes) {
-    result_types.push_back(TensorShapeToMlirType(shape, builder));
-  }
-
-  builder.setInsertionPointToStart(module.getBody());
-  mlir::func::FuncOp entry_func = mlir::func::FuncOp::create(
-      builder, entry_function_name,
-      builder.getFunctionType(param_types, result_types));
-  entry_func.setArgAttrsAttr(builder.getArrayAttr(arg_attrs));
-  entry_func->setAttr(kXlaEntryAttr, builder.getUnitAttr());
-  return entry_func;
-}
-
 void SetIndexDataLayout(mlir::ModuleOp module,
                         const HloInstruction& hlo_instruction,
                         bool force_64_bit) {
@@ -264,9 +235,9 @@ void SetIndexDataLayout(mlir::ModuleOp module,
       mlir::DataLayoutSpecAttr::get(module->getContext(), {index_layout}));
 }
 
-IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
-                                          const Shape& shape,
-                                          mlir::MLIRContext* mlir_context) {
+IndexingMap GetDefaultWorkItemIndexingMap(
+    const WorkDimensions& work_dimensions, const Shape& shape,
+    SymbolicExprContext* symbolic_expr_context) {
   llvm::SmallVector<SymbolicExpr> output_dims(shape.dimensions().size());
 
   const NumWorkItems& num_work_items = work_dimensions.num_work_items;
@@ -281,14 +252,13 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
       num_work_items.y * num_work_groups.y,
       num_work_items.z * num_work_groups.z};
 
-  SymbolicExpr c0 = CreateSymbolicConstant(0, mlir_context);
+  SymbolicExpr c0 = CreateSymbolicConstant(0, symbolic_expr_context);
   uint64_t stride = 1;
   SymbolicExpr linear_index = c0;
   // Reverse to get minor to major order.
   for (auto [idx, dim] : llvm::enumerate(llvm::reverse(work_tile_dimensions))) {
     uint64_t symbol_index = work_tile_dimensions.size() - idx;
-    auto tile_coord =
-        CreateSymbolExpr(symbol_index, /*num_dims=*/6, mlir_context);
+    auto tile_coord = CreateSymbolExpr(symbol_index, symbolic_expr_context);
     auto tile_component = tile_coord * stride;
 
     linear_index = linear_index + tile_component;
@@ -305,9 +275,10 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
   // loop emitter doesn't support. This is safe, since the latter CHECK fails
   // if its assumptions are not fulfilled.
   for (int i = 0; i < 3; ++i) {
-    auto coord = CreateDimExpr(kIndexingMapWorkItemDims[i], mlir_context) +
-                 CreateDimExpr(kIndexingMapWorkGroupDims[i], mlir_context) *
-                     work_item_array[i];
+    auto coord =
+        CreateDimExpr(kIndexingMapWorkItemDims[i], symbolic_expr_context) +
+        CreateDimExpr(kIndexingMapWorkGroupDims[i], symbolic_expr_context) *
+            work_item_array[i];
     auto linear_component = coord * stride;
     linear_index = linear_index + linear_component;
     stride *= total_item_array[i];
@@ -317,7 +288,7 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
   // chunk.
   uint64_t items_per_chunk = stride;
 
-  SymbolicExpr chunk_id = CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
+  SymbolicExpr chunk_id = CreateSymbolExpr(0, symbolic_expr_context);
   linear_index = chunk_id * items_per_chunk + linear_index;
 
   // See IndexUtil::LinearIndexToMultidimensionalIndex.
@@ -342,7 +313,7 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
   size_t range_vars_size = range_vars.size();
 
   IndexingMap indexing_map(
-      SymbolicMap::Get(mlir_context, /*num_dimensions=*/6,
+      SymbolicMap::Get(symbolic_expr_context, /*num_dimensions=*/6,
                        /*num_symbols=*/range_vars_size, output_dims),
       std::move(dim_vars), std::move(range_vars),
       /*rt_vars=*/{});
@@ -435,7 +406,7 @@ absl::StatusOr<KernelSpec> GetKernelSpec(
     absl::string_view entry_function_name,
     const HloInstruction& hlo_instruction,
     const BufferAssignment* buffer_assignment,
-    const WorkDimensions& work_dimensions) {
+    const WorkDimensions& work_dimensions, KernelArguments::Options options) {
   if (buffer_assignment == nullptr) {
     return KernelSpec(entry_function_name, work_dimensions,
                       KernelSpec::Buffers(), KernelSpec::Buffers(),
@@ -467,6 +438,11 @@ absl::StatusOr<KernelSpec> GetKernelSpec(
           });
       // Allow overriding invariant attribute via frontend attribute
       if (no_invariant_operands.contains(operand_index)) {
+        invariant = false;
+      }
+      if (options.require_readonly_for_invariance &&
+          (slice.allocation() == nullptr ||
+           !slice.allocation()->is_readonly())) {
         invariant = false;
       }
       if (invariant) {

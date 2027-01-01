@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/kernel_emitter.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/runtime/work_dimensions.h"
@@ -47,7 +48,8 @@ class ConcatenateFusionKernelEmitter final
       const BufferAssignment* buffer_assignment,
       KernelArguments::BufferAlignment buffer_alignment,
       WorkDimensions work_dimensions, absl::string_view entry_function_name,
-      BackendKind backend_kind);
+      BackendKind backend_kind,
+      KernelArguments::Options kernel_arguments_options = {});
 
   absl::string_view name() const final {
     return "concatenate_fusion_kernel_emitter";
@@ -57,7 +59,7 @@ class ConcatenateFusionKernelEmitter final
 
   static IndexingMap ComputeWorkItemIdToOutputIndexing(
       const WorkDimensions& work_dimensions, const Shape& largest_shape,
-      mlir::MLIRContext* ctx);
+      SymbolicExprContext* ctx);
 
   // Get the shape used for indexing.
   // For concatenate, this is the largest shape.
@@ -76,7 +78,7 @@ class ConcatenateFusionKernelEmitter final
                                  BackendKind backend_kind);
 
  private:
-  IndexingMap ComputeWorkItemIdToOutputIndexing(mlir::MLIRContext* ctx) const;
+  IndexingMap ComputeWorkItemIdToOutputIndexing(SymbolicExprContext* ctx) const;
 
   bool ShouldEmitFastCpuCopy() const;
 
@@ -104,6 +106,7 @@ class ConcatenateFusionKernelEmitter final
   Shape largest_shape_;
   std::string entry_function_name_;
   BackendKind backend_kind_;
+  KernelArguments::Options kernel_arguments_options_;
 };
 
 }  // namespace xla::emitters

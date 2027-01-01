@@ -26,6 +26,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "google/protobuf/any.pb.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
@@ -41,11 +42,13 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/analytical_latency_estimator.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profiles.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/sol_latency_estimator.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
@@ -56,6 +59,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/pgle_accuracy_checker.h"
 #include "xla/backends/gpu/hlo/transforms/scheduling_instruction_annotator.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
+#include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
@@ -75,8 +79,6 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/device_assignment.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_profiling_utils.h"
@@ -290,6 +292,8 @@ HloInstructionSequence PostprocessorToScheduleSyncCollectives(
   return result;
 }
 
+}  // namespace
+
 // Returns the costs in `profile` that apply to the module whose fingerprint
 // before scheduling is `fingerprint`, named by instruction name alone.
 //
@@ -321,6 +325,10 @@ ProfiledInstructionsProto FilterWithFingerprint(
     auto* new_cost = result.add_costs();
     new_cost->set_cost_us(cost.cost_us());
     new_cost->set_name(new_cost_name);
+    if (cost.has_platform_specific_info()) {
+      *new_cost->mutable_platform_specific_info() =
+          cost.platform_specific_info();
+    }
   }
 
   if (!merge_remat_clones) {
@@ -347,12 +355,19 @@ ProfiledInstructionsProto FilterWithFingerprint(
   struct Data {
     double accumulated_cost = 0.0;
     int64_t count = 0;
+    // The first platform-specific info of the instruction or its clones, which
+    // launch the same kernels.
+    const google::protobuf::Any* platform_specific_info = nullptr;
   };
   absl::flat_hash_map<absl::string_view, Data> costs;
   for (const auto& cost : result.costs()) {
     Data& data = costs[strip_remat_suffix(cost.name())];
     data.accumulated_cost += cost.cost_us();
     data.count++;
+    if (cost.has_platform_specific_info() &&
+        data.platform_specific_info == nullptr) {
+      data.platform_specific_info = &cost.platform_specific_info();
+    }
   }
 
   tensorflow::profiler::ProfiledInstructionsProto merged_result;
@@ -361,9 +376,21 @@ ProfiledInstructionsProto FilterWithFingerprint(
     double average = data.accumulated_cost / data.count;
     new_cost->set_cost_us(average);
     new_cost->set_name(name);
+    if (data.platform_specific_info != nullptr) {
+      *new_cost->mutable_platform_specific_info() =
+          *data.platform_specific_info;
+    }
   }
 
   return merged_result;
+}
+
+namespace {
+
+// Keep GpuInstructionKernelsProto linked so TextFormat can parse expanded
+// `google.protobuf.Any` payloads in PGLE textprotos.
+void EnsurePgleAnyDescriptorsRegistered() {
+  static_cast<void>(profiler::GpuInstructionKernelsProto::descriptor());
 }
 
 std::optional<ProfiledInstructionsProto> ProfileFromConfig(
@@ -380,6 +407,7 @@ std::optional<ProfiledInstructionsProto> ProfileFromConfig(
   }
   LOG(INFO) << "Not a binary proto, attempt to parse it as a text proto.";
   profile.Clear();
+  EnsurePgleAnyDescriptorsRegistered();
   if (tsl::protobuf::TextFormat::ParseFromString(
           std::string(from_config),  // NOLINT copybara XLA Linux ARM64 breaks
                                      // without this explicit conversion.
@@ -398,6 +426,9 @@ std::optional<ProfiledInstructionsProto> ProfileFromPath(
   tsl::Env* env = tsl::Env::Default();
   if (env->FileExists(path).ok()) {
     ProfiledInstructionsProto profile;
+    if (as_text) {
+      EnsurePgleAnyDescriptorsRegistered();
+    }
     absl::Status s = as_text ? tsl::ReadTextProto(env, path, &profile)
                              : tsl::ReadBinaryProto(env, path, &profile);
     if (s.ok()) {
@@ -608,15 +639,21 @@ class SchedulerCostSourceRecorder : public LatencyEstimator {
   std::shared_ptr<SchedulerCostSources> sources_;
 };
 
+struct SelectedLatencyEstimator {
+  std::unique_ptr<LatencyEstimator> estimator;
+  // False when the estimator or its PGLE fallback is `GpuLatencyEstimator`.
+  bool has_microsecond_cost_model = false;
+};
+
 // Returns latency estimator, key abstraction used by LHS which returns how much
 // each instruction takes. If we return a PGO based estimator then we will
 // additionally add fail-fast/warn checks to the pipeline which act in the
 // absence of instruction in the profile. See `PGLEAccuracyChecker` for details.
 // If `cost_sources` is set, record the provenance of the latency estimates.
-std::unique_ptr<LatencyEstimator> GetLatencyEstimator(
+SelectedLatencyEstimator GetLatencyEstimator(
     const HloModule& module, int pointer_size,
     const se::DeviceDescription& gpu_device_info, absl::string_view fingerprint,
-    const SchedulerConfig& config, mlir::MLIRContext* mlir_context,
+    const SchedulerConfig& config,
     std::shared_ptr<SchedulerCostSources> cost_sources) {
   const DebugOptions& options = module.config().debug_options();
 
@@ -632,11 +669,13 @@ std::unique_ptr<LatencyEstimator> GetLatencyEstimator(
   };
   // Notes the estimator that is returned, i.e. the outermost of the chain.
   auto outermost = [&](std::unique_ptr<LatencyEstimator> estimator,
-                       absl::string_view source) {
+                       absl::string_view source,
+                       bool has_microsecond_cost_model = false) {
     if (cost_sources != nullptr) {
       cost_sources->outermost = source;
     }
-    return estimator;
+    return SelectedLatencyEstimator{std::move(estimator),
+                                    has_microsecond_cost_model};
   };
   auto approximate = [&]() {
     return wrapped(std::make_unique<GpuLatencyEstimator>(pointer_size),
@@ -648,6 +687,7 @@ std::unique_ptr<LatencyEstimator> GetLatencyEstimator(
 
   if (profile.has_value()) {
     std::unique_ptr<LatencyEstimator> base_estimator;
+    bool base_is_microsecond_calibrated = false;
     if (SolLatencyEstimator::IsSupportedForModule(module, gpu_device_info)) {
       // Default op profile, device warp size.
       auto cost_analysis = std::make_unique<GpuHloCostAnalysis>(
@@ -668,6 +708,7 @@ std::unique_ptr<LatencyEstimator> GetLatencyEstimator(
             std::move(cost_analysis));
         if (sol.ok()) {
           base_estimator = wrapped(std::move(*sol), SolLatencyEstimator::kName);
+          base_is_microsecond_calibrated = true;
           VLOG(1) << "PGLE fallback: using SolLatencyEstimator";
         } else {
           base_estimator = approximate();
@@ -688,7 +729,8 @@ std::unique_ptr<LatencyEstimator> GetLatencyEstimator(
               << ", using profile guided latency estimator";
     VLOG(1) << "Profile:\n" << profile->DebugString();
     return outermost(std::move(pg_latency_estimator),
-                     ProfileGuidedLatencyEstimator::kName);
+                     ProfileGuidedLatencyEstimator::kName,
+                     base_is_microsecond_calibrated);
   }
 
   if (options.xla_gpu_enable_analytical_latency_estimator()) {
@@ -697,7 +739,8 @@ std::unique_ptr<LatencyEstimator> GetLatencyEstimator(
         std::make_unique<AnalyticalLatencyEstimator>(
             config, approximate(), gpu_device_info,
             ShapeSizeBytesFunction(pointer_size), module.entry_computation()),
-        AnalyticalLatencyEstimator::kName);
+        AnalyticalLatencyEstimator::kName,
+        /*has_microsecond_cost_model=*/true);
   }
 
   if (SolLatencyEstimator::IsSupportedForModule(module, gpu_device_info)) {
@@ -727,7 +770,8 @@ std::unique_ptr<LatencyEstimator> GetLatencyEstimator(
         std::move(cost_analysis));
     if (sol_latency_estimator.ok()) {
       return outermost(std::move(*sol_latency_estimator),
-                       SolLatencyEstimator::kName);
+                       SolLatencyEstimator::kName,
+                       /*has_microsecond_cost_model=*/true);
     }
     VLOG(1) << "Cannot construct unified latency estimator, falling back "
                "to T-shirt sizes. Reason: "
@@ -907,7 +951,7 @@ DelayMoveToHostAsyncStartCandidateCondition(
 absl::Status RunLatencyHidingSchedulerPasses(
     HloModule* module, int pointer_size, absl::string_view fingerprint,
     uint64_t memory_limit, const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context, const GpuAliasInfo* alias_info) {
+    const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("RunLatencyHidingSchedulerPasses");
   HloPassPipeline pipeline("latency-hiding-scheduler");
   const DebugOptions& options = module->config().debug_options();
@@ -935,9 +979,9 @@ absl::Status RunLatencyHidingSchedulerPasses(
   if (options.xla_gpu_collect_cost_model_stats()) {
     cost_sources = std::make_shared<SchedulerCostSources>();
   }
-  std::unique_ptr<LatencyEstimator> estimator =
+  auto [estimator, has_microsecond_cost_model] =
       GetLatencyEstimator(*module, pointer_size, gpu_device_info, fingerprint,
-                          config, mlir_context, cost_sources);
+                          config, cost_sources);
 
   if (NeedAccuracyChecker(options, *estimator)) {
     pipeline.AddPass<PGLEAccuracyChecker>(
@@ -961,8 +1005,25 @@ absl::Status RunLatencyHidingSchedulerPasses(
           module, std::move(estimator), std::move(async_tracker), alias_info,
           shape_size_in_bytes);
 
+  DefaultSchedulerCore::TargetSchedulingRule lightweight_fusion_rule;
+  if (has_microsecond_cost_model) {
+    const bool collectives_in_command_buffer = absl::c_linear_search(
+        options.xla_gpu_enable_command_buffer(), DebugOptions::COLLECTIVES);
+    // Without collectives in command buffers, overlapping a fusion with an
+    // async collective splits surrounding command buffers and incurs extra host
+    // launch and sync overhead; require 3x launch overhead so only meaningful
+    // overlap pays that cost.
+    const absl::Duration min_overlap_cost =
+        collectives_in_command_buffer
+            ? GpuPerformanceModelBase::kNcclKernelLaunchOverhead
+            : 3 * GpuPerformanceModelBase::kNcclKernelLaunchOverhead;
+    lightweight_fusion_rule =
+        CreateGpuLightweightIndependentFusionRule(*module, min_overlap_cost);
+  }
+
   auto gpu_early_scheduling_rule =
-      [&prioritize_compute_over_async_start, &config](
+      [&prioritize_compute_over_async_start, &config,
+       lightweight_fusion_rule = std::move(lightweight_fusion_rule)](
           DefaultSchedulerCore::ScheduleCandidate& a,
           DefaultSchedulerCore::ScheduleCandidate& b)
       -> std::optional<DefaultSchedulerCore::CandidateResult> {
@@ -971,6 +1032,11 @@ absl::Status RunLatencyHidingSchedulerPasses(
     // async-window heuristics.
     if (auto result = GpuD2DOverlapSchedulingRule(a, b)) {
       return result;
+    }
+    if (lightweight_fusion_rule != nullptr) {
+      if (auto result = lightweight_fusion_rule(a, b)) {
+        return result;
+      }
     }
 
     if (config.aggressive_scheduling_policies &&
@@ -1214,7 +1280,7 @@ absl::Status RunAsyncCollectivesConversionPasses(HloModule* module) {
 absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
     HloModule* module, int64_t pointer_size,
     const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context, const GpuAliasInfo* alias_info) {
+    const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("ScheduleGpuModule");
 
   // Tag the module with its 128 bit fingerprint. The fingerprint should include
@@ -1248,7 +1314,7 @@ absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
   if (enable_latency_hiding_scheduler) {
     ABSL_RETURN_IF_ERROR(RunLatencyHidingSchedulerPasses(
         module, pointer_size, fingerprint, memory_limit, gpu_device_info,
-        mlir_context, alias_info));
+        alias_info));
   }
 
   return ScheduleMetadata{memory_limit, peak_memory_bytes};

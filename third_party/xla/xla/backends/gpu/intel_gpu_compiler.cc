@@ -112,10 +112,10 @@ absl::Status IntelGpuCompiler::OptimizeHloPostLayoutAssignment(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
     const CompileOptions& options, const GpuTopology& gpu_topology,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
-    CompilationStats* compilation_stats, mlir::MLIRContext* mlir_context) {
+    CompilationStats* compilation_stats) {
   ABSL_RETURN_IF_ERROR(GpuCompiler::OptimizeHloPostLayoutAssignment(
       hlo_module, stream_exec, options, gpu_topology, alias_info, thread_pool,
-      compilation_stats, mlir_context));
+      compilation_stats));
 
   HloPassPipeline post_pipeline("Intel GPU post-layout_assignment",
                                 compilation_stats);
@@ -144,7 +144,6 @@ absl::Status IntelGpuCompiler::AddConfigAssignerPass(
     tsl::thread::ThreadPool* thread_pool,
     stream_executor::StreamExecutor* stream_executor,
     const GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     const MultiProcessKeyValueStore& key_value_store) {
   // Return OkStatus as a stub.

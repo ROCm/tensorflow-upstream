@@ -29,16 +29,14 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/alias_info.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -47,7 +45,6 @@ limitations under the License.
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/transforms/copy_insertion.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
@@ -69,8 +66,6 @@ namespace gpu {
 
 class PriorityFusionTest : public HloHardwareIndependentTestBase {
  public:
-  PriorityFusionTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   std::vector<HloFusionAnalysis::EmitterFusionKind> RunAndGetFusionKinds(
       absl::string_view hlo) {
     auto module = ParseAndReturnVerifiedModule(hlo).value();
@@ -91,15 +86,20 @@ class PriorityFusionTest : public HloHardwareIndependentTestBase {
   }
 
   se::DeviceDescription device_info_ = TestGpuDeviceInfo::RTXA6000DeviceInfo();
-  mlir::MLIRContext mlir_context_;
   AliasInfo alias_info_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
   PriorityFusion priority_fusion_ = [this] {
     GpuHloCostAnalysis::Options options;
     options.count_multiple_input_accesses = true;
     return PriorityFusion(/*thread_pool=*/nullptr, device_info_, &alias_info_,
-                          options, &mlir_context_);
+                          options, &symbolic_expr_context_pool_);
   }();
 };
+
+bool IsGenericTritonFusionInstr(const HloInstruction* instr) {
+  return IsGenericTritonFusion(*instr);
+}
 
 TEST_F(PriorityFusionTest, ParallelTilingSearchMatchesSerialTilingSearch) {
   constexpr absl::string_view kHlo = R"(
@@ -115,24 +115,27 @@ TEST_F(PriorityFusionTest, ParallelTilingSearchMatchesSerialTilingSearch) {
       ROOT %negate = f32[64,256] negate(%add)
     })";
 
+  HloModuleConfig config;
+  config.set_debug_options(GetDebugOptionsForTest());
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_enable_triton_heroless_priority_fusion(true);
+
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> serial_module,
-                       ParseAndReturnVerifiedModule(kHlo));
+                       ParseAndReturnVerifiedModule(kHlo, config));
   ASSERT_OK_AND_ASSIGN(bool serial_changed,
                        priority_fusion_.Run(serial_module.get()));
+  ASSERT_TRUE(serial_changed);
+  EXPECT_TRUE(absl::c_any_of(serial_module->entry_computation()->instructions(),
+                             IsGenericTritonFusionInstr));
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> parallel_module,
-                       ParseAndReturnVerifiedModule(kHlo));
+                       ParseAndReturnVerifiedModule(kHlo, config));
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 8);
-  // Same contexts as GpuCompiler pools. They are single-threaded, so the cost
-  // model must give each candidate its own context.
-  MlirContextPool mlir_context_pool(CreateMlirContext, /*preallocate=*/8);
-  std::unique_ptr<mlir::MLIRContext> parallel_mlir_context =
-      CreateMlirContext();
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion parallel_priority_fusion(
-      &thread_pool, device_info_, &alias_info_, options,
-      parallel_mlir_context.get(), &mlir_context_pool);
+  PriorityFusion parallel_priority_fusion(&thread_pool, device_info_,
+                                          &alias_info_, options,
+                                          &symbolic_expr_context_pool_);
   ASSERT_OK_AND_ASSIGN(bool parallel_changed,
                        parallel_priority_fusion.Run(parallel_module.get()));
 
@@ -1647,9 +1650,9 @@ TEST_F(HerolessPriorityFusionTest, MultipleMultiOutputFusionCandidates) {
   tsl::thread::ThreadPool pool(tsl::Env::Default(), "priority-fusion-test", 8);
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
-  PriorityFusion priority_fusion_with_thread_pool{/*thread_pool=*/&pool,
-                                                  device_info_, &alias_info_,
-                                                  options, &mlir_context_};
+  PriorityFusion priority_fusion_with_thread_pool{
+      /*thread_pool=*/&pool, device_info_, &alias_info_, options,
+      &symbolic_expr_context_pool_};
   module->mutable_config()
       .mutable_debug_options()
       .set_xla_gpu_unsupported_enable_triton_multi_output_fusion(true);
@@ -1707,7 +1710,7 @@ ENTRY main.4 {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   HloModuleConfig config;
   config.set_debug_options(GetDebugOptionsForTest());
   config.mutable_debug_options()
@@ -1737,18 +1740,17 @@ CHECK: ROOT %{{.*}} = (s8[2,256,512]{2,1,0}, bf16[2,256,4]{2,1,0}) tuple(%[[QUAN
 class PriorityFusionRocmMemoryBandwidthTest
     : public HloHardwareIndependentTestBase {
  public:
-  PriorityFusionRocmMemoryBandwidthTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-
   int RunAndCountFusions(absl::string_view hlo, int64_t memory_bandwidth) {
     se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI350DeviceInfo();
     device_info.set_memory_bandwidth(memory_bandwidth);
 
     GpuHloCostAnalysis::Options options;
     options.count_multiple_input_accesses = true;
+    SymbolicExprContextPool symbolic_expr_context_pool =
+        CreateSymbolicExprContextPool();
     PriorityFusion priority_fusion(/*thread_pool=*/nullptr, device_info,
-                                   &alias_info_, options, &mlir_context_);
+                                   &alias_info_, options,
+                                   &symbolic_expr_context_pool);
 
     auto module = ParseAndReturnVerifiedModule(hlo).value();
     EXPECT_THAT(priority_fusion.Run(module.get()),
@@ -1764,7 +1766,6 @@ class PriorityFusionRocmMemoryBandwidthTest
     return fusion_count;
   }
 
-  mlir::MLIRContext mlir_context_;
   AliasInfo alias_info_;
 };
 
@@ -1832,7 +1833,7 @@ ENTRY entry {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %fused_computation{{.*}} (
 CHECK: scan(
@@ -1908,7 +1909,8 @@ TEST_F(PriorityFusionTest, DoesNotRevisitCostAnalysisForUnmodifiedOperands) {
 
   internal_shape_size_calls = 0;
   PriorityFusion priority_fusion(/*thread_pool=*/nullptr, device_info_,
-                                 &alias_info_, options, &mlir_context_);
+                                 &alias_info_, options,
+                                 &symbolic_expr_context_pool_);
   EXPECT_THAT(priority_fusion.Run(module.get()),
               absl_testing::IsOkAndHolds(true));
 
@@ -1974,7 +1976,7 @@ TEST_F(HerolessPriorityFusionTest, FuseSoftmaxProducerIntoScanFusionDim128) {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(
       absl::Substitute(kSoftmaxProducerIntoScanFusionHlo, 128),
       std::move(priority_fusion), R"(
@@ -1991,7 +1993,7 @@ TEST_F(HerolessPriorityFusionTest,
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(
       absl::Substitute(kSoftmaxProducerIntoScanFusionHlo, 4096),
       std::move(priority_fusion), R"(
@@ -2041,7 +2043,7 @@ ENTRY entry {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %fused_computation (
 CHECK: iota()
@@ -2085,7 +2087,7 @@ ENTRY entry {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %scan_fusion (
 CHECK: broadcast(
@@ -2134,7 +2136,7 @@ ENTRY entry {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %fused_computation (
 CHECK: iota()
@@ -2178,7 +2180,7 @@ ENTRY entry {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   EXPECT_THAT(priority_fusion.Run(module.get()),
@@ -2229,7 +2231,7 @@ ENTRY entry {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, device_info_, &alias_info_, options,
-                                 &mlir_context_);
+                                 &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHlo, std::move(priority_fusion), R"(
 CHECK: %scan_fusion (
 CHECK: broadcast(
@@ -2345,7 +2347,7 @@ ENTRY main {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, b200_device_info, &alias_info_,
-                                 options, &mlir_context_);
+                                 options, &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion), R"(
 CHECK: ENTRY %main
 CHECK-DAG: %[[ALPHA:.*]] = bf16[4,10240]{1,0} parameter(0)
@@ -2408,7 +2410,7 @@ ENTRY main {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, b200_device_info, &alias_info_,
-                                 options, &mlir_context_);
+                                 options, &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion), R"(
 CHECK: ENTRY %main
 CHECK-DAG: %[[ALPHA:.*]] = bf16[4,10240]{1,0} parameter(0)
@@ -2569,7 +2571,7 @@ ENTRY main {
   GpuHloCostAnalysis::Options options;
   options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(nullptr, b200_device_info, &alias_info_,
-                                 options, &mlir_context_);
+                                 options, &symbolic_expr_context_pool_);
   RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion), R"(
 CHECK: ENTRY %main
 CHECK-DAG: %[[ALPHA:.*]] = bf16[4,10240]{1,0} parameter(0)
@@ -2654,11 +2656,11 @@ ENTRY main {
   // As in the fusion pipeline, hoist the fused bitcasts so the fusion operand
   // and output shapes match and the buffer can be updated in place.
   ASSERT_THAT(HloDCE().Run(module.get()), absl_testing::IsOk());
-  ASSERT_THAT(
-      HoistFusionBoundaryBitcasts(
-          device_info_, HloCostAnalysis::DefaultShapeSize, &mlir_context_)
-          .Run(module.get()),
-      absl_testing::IsOk());
+  ASSERT_THAT(HoistFusionBoundaryBitcasts(device_info_,
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
+                  .Run(module.get()),
+              absl_testing::IsOk());
   ASSERT_THAT(CopyInsertion(&alias_info_).Run(module.get()),
               absl_testing::IsOk());
   for (const HloInstruction* instr :
@@ -2842,6 +2844,311 @@ ENTRY main {
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_TRUE(IsGenericTritonFusion(*root));
   EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kShiftRightLogical);
+}
+
+TEST_F(PriorityFusionTest, DoNotFuseReductionIntoConcatenate) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(p0, zero), dimensions={0}, to_apply=add_f64
+  sum_1d = f64[1]{0} bitcast(sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  using Kind = HloFusionAnalysis::EmitterFusionKind;
+  EXPECT_THAT(RunAndGetFusionKinds(kHloText),
+              UnorderedElementsAre(Kind::kReduction, Kind::kConcatenate));
+}
+
+TEST_F(PriorityFusionTest, DoNotFuseReductionWithEpilogueIntoConcatenate) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(p0, zero), dimensions={0}, to_apply=add_f64
+  neg_sum = f64[] negate(sum)
+  sum_1d = f64[1]{0} reshape(neg_sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion_), R"(
+CHECK: ENTRY %main
+CHECK-DAG: %[[P0:.*]] = f64[10000]{0} parameter(0)
+CHECK: %[[RED:.*]] = f64[1]{0} fusion(%[[P0]]), kind=kInput
+CHECK-NOT: fusion(
+CHECK: ROOT %{{.*}} = f64[10001]{0} concatenate(%[[P0]], %[[RED]]), dimensions={0}
+  )");
+}
+
+TEST_F(PriorityFusionTest, FusesTinyElementalReductionIntoConcatenate) {
+  // Non-power-of-two size `3` uses `EmitterFusionKind::kLoop` rather than
+  // `kReduction`, so fusing it into `concatenate` does not drop the parallel
+  // reduction emitter.
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  vals = f64[3]{0} parameter(1)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(vals, zero), dimensions={0}, to_apply=add_f64
+  sum_1d = f64[1]{0} bitcast(sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  using Kind = HloFusionAnalysis::EmitterFusionKind;
+  EXPECT_THAT(RunAndGetFusionKinds(kHloText),
+              UnorderedElementsAre(Kind::kConcatenate));
+}
+
+TEST_F(PriorityFusionTest, FusesTritonProducerIntoLoopMultiOutputFusion) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  ROOT abs = f32[128,128]{1,0} abs(p0)
+}
+
+consumer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  log = f32[128,128]{1,0} log(p0)
+  neg = f32[128,128]{1,0} negate(p0)
+  ROOT out = (f32[128,128]{1,0}, f32[128,128]{1,0}) tuple(log, neg)
+}
+
+ENTRY main {
+  p0 = f32[128,128]{1,0} parameter(0)
+  producer_fusion = f32[128,128]{1,0} fusion(p0), kind=kCustom,
+    calls=producer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  ROOT consumer_fusion = (f32[128,128]{1,0}, f32[128,128]{1,0})
+    fusion(producer_fusion), kind=kLoop, calls=consumer_computation
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+  EXPECT_THAT(root->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Log(m::Abs(m::Parameter())),
+                                  m::Negate(m::Abs(m::Parameter())))));
+}
+
+TEST_F(PriorityFusionTest, DoesNotFuseIntoLoopFusionWithInteriorTuple) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  ROOT abs = f32[128,128]{1,0} abs(p0)
+}
+
+consumer_computation {
+  p0 = f32[128,128]{1,0} parameter(0)
+  a = f32[128,128]{1,0} log(p0)
+  b = f32[128,128]{1,0} negate(p0)
+  inner = (f32[128,128]{1,0}, f32[128,128]{1,0}) tuple(a, b)
+  ROOT outer = ((f32[128,128]{1,0}, f32[128,128]{1,0}), f32[128,128]{1,0})
+    tuple(inner, a)
+}
+
+ENTRY main {
+  p0 = f32[128,128]{1,0} parameter(0)
+  producer_fusion = f32[128,128]{1,0} fusion(p0), kind=kCustom,
+    calls=producer_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+  ROOT consumer_fusion =
+    ((f32[128,128]{1,0}, f32[128,128]{1,0}), f32[128,128]{1,0})
+    fusion(producer_fusion), kind=kLoop, calls=consumer_computation
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, GmockMatch(m::Fusion(m::Fusion(m::Parameter()))));
+  EXPECT_EQ(root->fusion_kind(), HloInstruction::FusionKind::kLoop);
+}
+
+TEST_F(PriorityFusionTest,
+       FusesLoopFusionWithVariadicReduceGetTupleElementIntoTriton) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+argmax {
+  acc_v = f32[] parameter(0)
+  acc_i = s32[] parameter(1)
+  v = f32[] parameter(2)
+  i = s32[] parameter(3)
+  ge = pred[] compare(acc_v, v), direction=GE
+  best_v = f32[] select(ge, acc_v, v)
+  best_i = s32[] select(ge, acc_i, i)
+  ROOT res = (f32[], s32[]) tuple(best_v, best_i)
+}
+
+producer_computation {
+  p0 = f32[64,128]{1,0} parameter(0)
+  idx = s32[64,128]{1,0} iota(), iota_dimension=1
+  lowest = f32[] constant(-inf)
+  zero = s32[] constant(0)
+  reduce = (f32[64]{0}, s32[64]{0}) reduce(p0, idx, lowest, zero),
+    dimensions={1}, to_apply=argmax
+  ROOT index = s32[64]{0} get-tuple-element(reduce), index=1
+}
+
+triton_computation {
+  p0 = s32[64]{0} parameter(0)
+  one = s32[] constant(1)
+  bcast = s32[64]{0} broadcast(one), dimensions={}
+  ROOT add = s32[64]{0} add(p0, bcast)
+}
+
+ENTRY main {
+  p0 = f32[64,128]{1,0} parameter(0)
+  producer_fusion = s32[64]{0} fusion(p0), kind=kLoop,
+    calls=producer_computation
+  ROOT triton_fusion = s32[64]{0} fusion(producer_fusion), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["64"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()), absl_testing::IsOk());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, GmockMatch(m::Fusion(m::Parameter())));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+  EXPECT_THAT(root->fused_expression_root(),
+              GmockMatch(m::Add(m::GetTupleElement(m::Reduce(), 1),
+                                m::Broadcast(m::Constant()))));
+}
+
+TEST_F(PriorityFusionTest,
+       DoesNotFuseLoopFusionWithUnalignedConcatenateIntoTriton) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[16,32]{1,0} parameter(1)
+  concat = f32[16,64]{1,0} concatenate(p0, p1), dimensions={1}
+  ROOT abs = f32[16,64]{1,0} abs(concat)
+}
+
+triton_computation {
+  p0 = f32[16,64]{1,0} parameter(0)
+  ROOT negate = f32[16,64]{1,0} negate(p0)
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[16,32]{1,0} parameter(1)
+  producer_fusion = f32[16,64]{1,0} fusion(p0, p1), kind=kLoop,
+    calls=producer_computation
+  ROOT triton_fusion = f32[16,64]{1,0} fusion(producer_fusion), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","64"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root,
+              GmockMatch(m::Fusion(m::Fusion(m::Parameter(), m::Parameter()))));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
+}
+
+// TODO(b/593322743): Remove this test once PriorityFusion can fuse shift ops
+// into Triton fusions without severely regressing compile time (verify
+// b/592705587).
+TEST_F(PriorityFusionTest, DoesNotFuseLoopFusionWithShiftOpIntoTriton) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+producer_computation {
+  p0 = u32[128,128]{1,0} parameter(0)
+  p1 = u32[128,128]{1,0} parameter(1)
+  shifted = u32[128,128]{1,0} shift-right-logical(p0, p1)
+  ROOT out = u32[128,128]{1,0} add(shifted, shifted)
+}
+
+triton_computation {
+  p0 = u32[128,128]{1,0} parameter(0)
+  ROOT out = u32[128,128]{1,0} add(p0, p0)
+}
+
+ENTRY main {
+  p0 = u32[128,128]{1,0} parameter(0)
+  p1 = u32[128,128]{1,0} parameter(1)
+  producer_fusion = u32[128,128]{1,0} fusion(p0, p1), kind=kLoop,
+    calls=producer_computation
+  ROOT triton_fusion = u32[128,128]{1,0} fusion(producer_fusion), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["1","128"]}],
+      "num_warps":"1","num_ctas":"1","num_stages":"1"}}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root,
+              GmockMatch(m::Fusion(m::Fusion(m::Parameter(), m::Parameter()))));
+  EXPECT_TRUE(IsGenericTritonFusion(*root));
 }
 }  // namespace gpu
 }  // namespace xla

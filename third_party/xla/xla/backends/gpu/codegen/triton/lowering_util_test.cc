@@ -23,6 +23,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ArithDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -42,7 +44,9 @@ limitations under the License.
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 namespace xgt = ::xla::gpu::triton;
 namespace xla::gpu {
@@ -113,6 +117,8 @@ module {
   EXPECT_THAT(tma_arg_1.element_size(), 4);
   EXPECT_EQ(tma_arg_1.swizzle(),
             stream_executor::gpu::TmaDescriptor::TmaSwizzle::k128B);
+  EXPECT_EQ(tma_arg_1.float_oob_fill(),
+            stream_executor::gpu::TmaDescriptor::TmaFloatOobFill::kNone);
 
   EXPECT_THAT(tma_arg_2.global_dims(), ElementsAre(512, 32));
   EXPECT_THAT(tma_arg_2.box_dims(), ElementsAre(32, 16));
@@ -120,6 +126,76 @@ module {
   EXPECT_THAT(tma_arg_2.element_size(), 4);
   EXPECT_EQ(tma_arg_2.swizzle(),
             stream_executor::gpu::TmaDescriptor::TmaSwizzle::k128B);
+  EXPECT_EQ(tma_arg_2.float_oob_fill(),
+            stream_executor::gpu::TmaDescriptor::TmaFloatOobFill::kNone);
+}
+
+TEST_F(EmitterHelpersTest, ExtractTmaMetadataReadsFloatOobFill) {
+  const std::string kMlirModule = R"(
+module {
+  llvm.func @fusion_impl(
+      %arg0: !llvm.ptr {tt.tma_descriptor = #triton_xla.tma_descriptor<global_shape = [123, 512], tile_shape = [32, 64], tile_strides = [1, 1], layout = [1, 0], element_byte_size = 4, swizzle_mode = "128b", float_oob_fill = "nan_request_zero_fma">},
+      %arg1: !llvm.ptr {tt.tma_descriptor = #triton_xla.tma_descriptor<global_shape = [32, 512], tile_shape = [16, 64], tile_strides = [1, 1], layout = [1, 0], element_byte_size = 4, swizzle_mode = "64b">}) {
+    llvm.return
+  }
+})";
+  using ::stream_executor::gpu::TmaDescriptor;
+  using TmaFloatOobFill = TmaDescriptor::TmaFloatOobFill;
+  using ::testing::Pair;
+  using ::testing::Property;
+  using ::testing::UnorderedElementsAre;
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = ParseModule(kMlirModule);
+  mlir::LLVM::LLVMFuncOp func_op =
+      *module->getOps<mlir::LLVM::LLVMFuncOp>().begin();
+  ASSERT_OK_AND_ASSIGN(stream_executor::gpu::TmaMetadata tma_metadata,
+                       xgt::ExtractTmaMetadata(func_op));
+
+  EXPECT_THAT(
+      tma_metadata.arg_index_to_tma_info,
+      UnorderedElementsAre(
+          Pair(0, Property("float_oob_fill", &TmaDescriptor::float_oob_fill,
+                           TmaFloatOobFill::kNanRequestZeroFma)),
+          Pair(1, Property("float_oob_fill", &TmaDescriptor::float_oob_fill,
+                           TmaFloatOobFill::kNone))));
+}
+
+TEST_F(EmitterHelpersTest,
+       ExtractTmaMetadataReturnsErrorWhenSwizzleModeIsMissing) {
+  const std::string kMlirModule = R"(
+module {
+  llvm.func @fusion_impl(
+      %arg0: !llvm.ptr {tt.tma_descriptor = #triton_xla.tma_descriptor<global_shape = [123, 512], tile_shape = [32, 64], tile_strides = [1, 1], layout = [1, 0], element_byte_size = 4, float_oob_fill = "nan_request_zero_fma">}) {
+    llvm.return
+  }
+})";
+  mlir::OwningOpRef<mlir::ModuleOp> module = ParseModule(kMlirModule);
+  mlir::LLVM::LLVMFuncOp func_op =
+      *module->getOps<mlir::LLVM::LLVMFuncOp>().begin();
+  EXPECT_THAT(xgt::ExtractTmaMetadata(func_op),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("missing swizzle_mode")));
+}
+
+TEST_F(EmitterHelpersTest,
+       TmaDescriptorAttrDefaultFloatOobFillEqualsExplicitNone) {
+  using ::mlir::triton::xla::FloatOobFill;
+  using ::mlir::triton::xla::TmaDescriptorAttr;
+
+  auto default_attr = TmaDescriptorAttr::get(
+      &context_, /*global_shape=*/{123, 512}, /*tile_shape=*/{32, 64},
+      /*tile_strides=*/{1, 1}, /*layout=*/{1, 0}, /*element_byte_size=*/4);
+  auto explicit_none_attr = TmaDescriptorAttr::get(
+      &context_, /*global_shape=*/{123, 512}, /*tile_shape=*/{32, 64},
+      /*tile_strides=*/{1, 1}, /*layout=*/{1, 0}, /*element_byte_size=*/4,
+      FloatOobFill::kNone);
+  auto full_explicit_none_attr = TmaDescriptorAttr::get(
+      &context_, /*global_shape=*/{123, 512}, /*tile_shape=*/{32, 64},
+      /*tile_strides=*/{1, 1}, /*layout=*/{1, 0}, /*element_byte_size=*/4,
+      /*swizzle_mode=*/nullptr, FloatOobFill::kNone);
+  EXPECT_EQ(default_attr, explicit_none_attr);
+  EXPECT_EQ(default_attr, full_explicit_none_attr);
+  EXPECT_EQ(default_attr.getFloatOobFill(), FloatOobFill::kNone);
 }
 
 TEST_F(EmitterHelpersTest, ExtractThreadDimsWorksCorrectlyWithValidInput) {
@@ -469,6 +545,46 @@ TEST_F(EmitterHelpersTest,
 
   ASSERT_TRUE(tile);
   EXPECT_FALSE(mask_tile);
+}
+
+TEST_F(EmitterHelpersTest,
+       CreateTensorOfPointersAndMaskClampsDynamicUpperBounds) {
+  auto [entry_block, mlir_module] = CreateModuleAndEntryBlock(
+      {mlir::LLVM::LLVMPointerType::get(&context_, 1),
+       mlir::IndexType::get(&context_), mlir::IndexType::get(&context_)});
+  mlir::ImplicitLocOpBuilder builder(mlir_module->getLoc(), entry_block,
+                                     entry_block->begin());
+
+  mlir::Value base_ptr = entry_block->getArgument(0);
+  mlir::Value ub_0 = entry_block->getArgument(1);
+  mlir::Value ub_1 = entry_block->getArgument(2);
+  mlir::Value offset_0 =
+      mlir::arith::ConstantIndexOp::create(builder, 2).getResult();
+  mlir::Value offset_1 =
+      mlir::arith::ConstantIndexOp::create(builder, 48).getResult();
+
+  auto [ptr_tile, mask_tile] = xgt::CreateTensorOfPointersAndMask(
+      builder, base_ptr, /*original_shape=*/{4, 64}, /*layout=*/{1, 0},
+      /*offsets=*/{offset_0, offset_1}, /*sizes=*/{1, 32}, /*strides=*/{1, 1},
+      /*reduced_dims=*/{0}, /*tile_shape=*/{32},
+      /*upper_bounds=*/{ub_0, ub_1});
+  ASSERT_TRUE(ptr_tile);
+  ASSERT_TRUE(mask_tile);
+
+  // Both the reduced dim and the retained dim clamp their dynamic upper bound
+  // to [0, original_shape[dim]] via maxsi + minsi.
+  int maxsi_count = 0;
+  int minsi_count = 0;
+  for (mlir::Operation& op : entry_block->getOperations()) {
+    if (mlir::isa<mlir::arith::MaxSIOp>(op)) {
+      ++maxsi_count;
+    }
+    if (mlir::isa<mlir::arith::MinSIOp>(op)) {
+      ++minsi_count;
+    }
+  }
+  EXPECT_EQ(maxsi_count, 2);
+  EXPECT_EQ(minsi_count, 2);
 }
 }  // namespace
 }  // namespace xla::gpu

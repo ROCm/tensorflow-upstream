@@ -30,7 +30,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "xla/future.h"
-#include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
@@ -40,7 +39,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/staging_buffer.h"
 #include "xla/pjrt/strided_gather.h"
-#include "xla/shape.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
@@ -211,7 +209,8 @@ void PjRtRawBuffer::ScheduleCopySliceTo(
 
 void PjRtRawBuffer::ScheduleUpdateSlice(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+    PjRtRawBufferRef src_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise) {
   absl::Status status =
@@ -405,7 +404,7 @@ const PJRT_RawBuffer_FunctionTable PjRtRawBuffer::kRawBufferVtable = {
     /*schedule_copy_to=*/
     +[](PJRT_RawBuffer* src_buffer,
         PJRT_DeviceEventVector* transfer_dependency_events,
-        PJRT_RawBuffer* dst_buffer,
+        PJRT_DeviceEventVector* control_deps, PJRT_RawBuffer* dst_buffer,
         PJRT_DeviceEventPromise* definition_event_promise,
         PJRT_DeviceEventPromise* src_usage_event_promise,
         void (*allocation_event_callback)(PJRT_Error* status, void* user_data),
@@ -428,13 +427,20 @@ const PJRT_RawBuffer_FunctionTable PjRtRawBuffer::kRawBufferVtable = {
                                  allocation_event_user_data);
                 };
 
-      if (transfer_dependency_events != nullptr) {
-        PjRtDeviceEventRefVector cpp_deps =
-            PjRtDeviceEventRefVector::MoveFromC(transfer_dependency_events);
-        cpp_src->ScheduleCopyTo(std::move(cpp_deps), tsl::FormRef(cpp_dst),
-                                std::move(cpp_def_promise),
-                                std::move(cpp_usage_promise),
-                                std::move(cpp_allocation_event));
+      if (transfer_dependency_events != nullptr || control_deps != nullptr) {
+        PjRtDeviceEventRefVector cpp_deps;
+        if (transfer_dependency_events != nullptr) {
+          cpp_deps =
+              PjRtDeviceEventRefVector::MoveFromC(transfer_dependency_events);
+        }
+        PjRtDeviceEventRefVector cpp_control_deps;
+        if (control_deps != nullptr) {
+          cpp_control_deps = PjRtDeviceEventRefVector::MoveFromC(control_deps);
+        }
+        cpp_src->ScheduleCopyTo(
+            std::move(cpp_deps), std::move(cpp_control_deps),
+            tsl::FormRef(cpp_dst), std::move(cpp_def_promise),
+            std::move(cpp_usage_promise), std::move(cpp_allocation_event));
       } else {
         cpp_src->CopyTo(tsl::FormRef(cpp_dst), std::move(cpp_def_promise),
                         std::move(cpp_usage_promise),
@@ -489,26 +495,12 @@ PjRtRawBufferInterface::CopyRawDeviceToHostAndReturnEvent(
   return PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(device_event));
 }
 
-void* PjRtRawBufferInterface::OpaqueDeviceMemoryDataPointer() const {
-  return tsl::NoCfiCall(vtable->opaque_device_memory_data_pointer, this);
-}
-
-void PjRtRawBufferInterface::AddRef() { tsl::NoCfiCall(vtable->inc_ref, this); }
-
-void PjRtRawBufferInterface::DropRef() {
-  tsl::NoCfiCall(vtable->dec_ref, this);
-}
-
 PjRtMemorySpace* PjRtRawBufferInterface::memory_space() const {
-  return PjRtMemorySpace::FromC(tsl::NoCfiCall(vtable->get_memory_space, this));
+  return PjRtMemorySpace::FromC(c_memory_space());
 }
 
 void* PjRtRawBufferInterface::GetHostPointer() const {
   return tsl::NoCfiCall(vtable->get_host_pointer, this);
-}
-
-size_t PjRtRawBufferInterface::GetOnDeviceSizeInBytes() const {
-  return tsl::NoCfiCall(vtable->get_on_device_size_in_bytes, this);
 }
 
 Future<> PjRtRawBufferInterface::CopyRawHostToDevice(const void* src,
@@ -524,10 +516,6 @@ Future<> PjRtRawBufferInterface::CopyRawDeviceToHost(void* dst, int64_t offset,
   ABSL_ASSIGN_OR_RETURN(auto event, CopyRawDeviceToHostAndReturnEvent(
                                    dst, offset, transfer_size));
   return ConvertEventToFuture(std::move(event));
-}
-
-bool PjRtRawBufferInterface::is_mutable() const {
-  return tsl::NoCfiCall(vtable->is_mutable, this);
 }
 
 absl::StatusOr<PjRtDeviceEventRef>
@@ -641,7 +629,7 @@ PjRtRawBufferInterface::MultiSlice(absl::Span<const SliceInfo> slices) {
 
 static void RawBufferInterfaceScheduleCopyToHelper(
     PjRtRawBufferInterface* src, PJRT_DeviceEventVector* c_deps,
-    PjRtRawBufferRef dst_raw_buffer,
+    PJRT_DeviceEventVector* c_control_deps, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
@@ -671,8 +659,8 @@ static void RawBufferInterfaceScheduleCopyToHelper(
     };
   }
 
-  tsl::NoCfiCall(vtable->schedule_copy_to, src, c_deps, c_dst, c_def_promise,
-                 c_usage_promise, c_callback, cb);
+  tsl::NoCfiCall(vtable->schedule_copy_to, src, c_deps, c_control_deps, c_dst,
+                 c_def_promise, c_usage_promise, c_callback, cb);
 }
 
 void PjRtRawBufferInterface::CopyTo(
@@ -681,21 +669,21 @@ void PjRtRawBufferInterface::CopyTo(
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   RawBufferInterfaceScheduleCopyToHelper(
-      this, /*c_deps=*/nullptr, std::move(dst_raw_buffer),
-      std::move(definition_event_promise), std::move(src_usage_event_promise),
-      std::move(allocation_event));
+      this, /*c_deps=*/nullptr, /*c_control_deps=*/nullptr,
+      std::move(dst_raw_buffer), std::move(definition_event_promise),
+      std::move(src_usage_event_promise), std::move(allocation_event));
 }
 
 void PjRtRawBufferInterface::ScheduleCopyTo(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
   RawBufferInterfaceScheduleCopyToHelper(
-      this, &transfer_dependency_events.ToC(), std::move(dst_raw_buffer),
-      std::move(definition_event_promise), std::move(src_usage_event_promise),
-      std::move(allocation_event));
+      this, &transfer_dependency_events.ToC(), &control_deps.ToC(),
+      std::move(dst_raw_buffer), std::move(definition_event_promise),
+      std::move(src_usage_event_promise), std::move(allocation_event));
 }
 
 void PjRtRawBufferInterface::DecrefAfter(PjRtDeviceEventRefVector events) {
@@ -734,14 +722,15 @@ void PjRtRawBufferInterface::ScheduleCopySliceTo(
 
 void PjRtRawBufferInterface::ScheduleUpdateSlice(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+    PjRtRawBufferRef src_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise) {
   if (auto* cpp_buf = down_cast<PjRtRawBuffer>()) {
-    cpp_buf->ScheduleUpdateSlice(std::move(transfer_dependency_events), gather,
-                                 std::move(src_raw_buffer),
-                                 std::move(definition_event_promise),
-                                 std::move(src_usage_event_promise));
+    cpp_buf->ScheduleUpdateSlice(
+        std::move(transfer_dependency_events), std::move(control_deps), gather,
+        std::move(src_raw_buffer), std::move(definition_event_promise),
+        std::move(src_usage_event_promise));
     return;
   }
   absl::Status status =
