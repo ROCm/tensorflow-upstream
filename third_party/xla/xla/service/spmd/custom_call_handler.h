@@ -18,9 +18,16 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/shape_inference.h"
@@ -40,6 +47,90 @@ namespace spmd {
 std::unique_ptr<HloInstruction> CreateCustomCallSPMDInternal_RotateRight(
     HloInstruction* input, int64_t dim, int64_t amount);
 
+inline constexpr absl::string_view kSPMDOpMultiRotate =
+    "_SPMDInternalOp_MultiRotate";
+inline constexpr absl::string_view kSPMDOpMultiSlice =
+    "_SPMDInternalOp_MultiSlice";
+inline constexpr absl::string_view kSPMDOpWrap = "_SPMDInternalOp_Wrap";
+
+// Parsed integer and integer-array attributes from an SPMD custom call opaque
+// string. Storing both kinds in a single map enforces key uniqueness across
+// scalar and array attributes by construction.
+struct SpmdOpAttributes {
+  using Value = std::variant<int64_t, std::vector<int64_t>>;
+
+  absl::flat_hash_map<std::string, Value> values;
+
+  std::optional<int64_t> FindInt(absl::string_view key) const {
+    auto it = values.find(key);
+    if (it == values.end()) {
+      return std::nullopt;
+    }
+    const int64_t* value = std::get_if<int64_t>(&it->second);
+    return value != nullptr ? std::optional<int64_t>(*value) : std::nullopt;
+  }
+
+  std::optional<absl::Span<const int64_t>> FindArray(
+      absl::string_view key) const {
+    auto it = values.find(key);
+    if (it == values.end()) {
+      return std::nullopt;
+    }
+    const auto* array = std::get_if<std::vector<int64_t>>(&it->second);
+    return array != nullptr ? std::optional<absl::Span<const int64_t>>(*array)
+                            : std::nullopt;
+  }
+};
+
+// Strictly lexes `opaque` as comma-separated `key=int` attributes using
+// `HloLexer`, rejecting duplicate keys, `int64_t` overflow, trailing commas,
+// and trailing non-EOF tokens.
+absl::StatusOr<absl::flat_hash_map<std::string, int64_t>> ParseSpmdOpAttributes(
+    absl::string_view opaque);
+
+// Parsed configuration for `_SPMDInternalOp_Wrap` (`bufferize` unset) and
+// `_SPMDInternalOp_MultiRotate` (`bufferize` set).
+struct SpmdWrapConfig {
+  int64_t dimension = 0;
+  int64_t left_amount = 0;
+  int64_t right_amount = 0;
+  std::optional<int64_t> bufferize;
+  std::optional<int64_t> input_size;
+
+  int64_t LogicalInputSize(const Shape& input_shape) const {
+    return input_size.value_or(input_shape.dimensions(dimension));
+  }
+};
+
+// Parses and validates the attributes and operand/result shapes of an
+// `_SPMDInternalOp_Wrap` custom call.
+absl::StatusOr<SpmdWrapConfig> ParseSpmdWrapConfig(const HloInstruction* hlo);
+
+// Parses and validates the attributes and operand/result shapes of an
+// `_SPMDInternalOp_MultiRotate` custom call.
+absl::StatusOr<SpmdWrapConfig> ParseSpmdMultiRotateConfig(
+    const HloInstruction* hlo);
+
+// Parsed configuration for `_SPMDInternalOp_MultiSlice`.
+struct SpmdMultiSliceConfig {
+  int64_t dimension = 0;
+  int64_t amount = 0;
+  int64_t bufferize = 0;
+  std::vector<int64_t> start_indices;
+  std::vector<int64_t> limit_indices;
+  std::vector<int64_t> strides;
+};
+
+// Parses and validates the attributes and operand/result shapes of an
+// `_SPMDInternalOp_MultiSlice` custom call.
+absl::StatusOr<SpmdMultiSliceConfig> ParseSpmdMultiSliceConfig(
+    const HloInstruction* hlo);
+
+// Strictly lexes `opaque` as comma-separated `key=int` and `key=[int,...]`
+// attributes using `HloLexer`, rejecting duplicate keys, `int64_t` overflow,
+// leading or trailing commas, and trailing non-EOF tokens.
+absl::StatusOr<SpmdOpAttributes> ParseSpmdOpAttributesWithArrays(
+    absl::string_view opaque);
 // Functor class for creating sharded block-scaled dots with operands of type
 // PartitionedHloMX.
 class CreateShardedScaledDotFunctor final

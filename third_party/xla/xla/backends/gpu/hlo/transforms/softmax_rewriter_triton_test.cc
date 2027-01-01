@@ -24,19 +24,15 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/mlir_context_pool.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -67,13 +63,11 @@ bool HasBlockLevelFusionConfig(const HloInstruction* fusion) {
 
 class SoftmaxRewriterTritonTest : public HloHardwareIndependentTestBase {
  protected:
-  SoftmaxRewriterTritonTest() { RegisterSymbolicExprStorage(&mlir_context_); }
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
-  mlir::MLIRContext mlir_context_;
   GpuAliasInfo alias_info_{device_info_};
   SoftmaxRewriterTriton fusion_rewriter_{
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-      &mlir_context_, /*only_fuse_if_profitable=*/false};
+      /*only_fuse_if_profitable=*/false};
 };
 
 TEST_F(SoftmaxRewriterTritonTest, CanFuseSingleNormalizationF32) {
@@ -612,7 +606,7 @@ ENTRY main {
       SoftmaxRewriterTriton(
           TestGpuDeviceInfo::RTXA6000DeviceInfo(
               se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0}),
-          HloCostAnalysis::DefaultShapeSize, &alias_info_, &mlir_context_,
+          HloCostAnalysis::DefaultShapeSize, &alias_info_,
           /*only_fuse_if_profitable=*/false)
           .Run(module.get()),
       absl_testing::StatusIs(
@@ -640,12 +634,12 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
-  EXPECT_TRUE(SoftmaxRewriterTriton(TestGpuDeviceInfo::AMDMI210DeviceInfo(),
-                                    HloCostAnalysis::DefaultShapeSize,
-                                    &alias_info_, &mlir_context_,
-                                    /*only_fuse_if_profitable=*/false)
-                  .Run(module.get())
-                  .ok());
+  EXPECT_THAT(
+      SoftmaxRewriterTriton(TestGpuDeviceInfo::AMDMI210DeviceInfo(),
+                            HloCostAnalysis::DefaultShapeSize, &alias_info_,
+                            /*only_fuse_if_profitable=*/false)
+          .Run(module.get()),
+      IsOk());
 }
 
 TEST_F(
@@ -728,9 +722,6 @@ ENTRY main {
 }
 )";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
-  SoftmaxRewriterTriton fusion_rewriter(
-      device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-      &mlir_context_, /*only_fuse_if_profitable=*/false);
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -878,7 +869,7 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   SoftmaxRewriterTriton softmax_rewriter_triton(
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-      &mlir_context_, /*only_fuse_if_profitable=*/false);
+      /*only_fuse_if_profitable=*/false);
   int unmatched = 0, matched = 0;
   for (HloInstruction* instruction :
        module->entry_computation()->MakeInstructionPostOrder()) {
@@ -1134,7 +1125,6 @@ ENTRY main {
     // registers.
     SoftmaxRewriterTriton fusion_rewriter_without_cost_model{
         device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-        &mlir_context_,
         /*only_fuse_if_profitable=*/false};
 
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
@@ -1147,7 +1137,6 @@ ENTRY main {
     // diamond, because row size is too large.
     SoftmaxRewriterTriton fusion_rewriter_with_cost_model{
         device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-        &mlir_context_,
         /*only_fuse_if_profitable=*/true};
 
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
@@ -1185,7 +1174,7 @@ ENTRY main {
 })";
   SoftmaxRewriterTriton fusion_rewriter_with_cost_model{
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-      &mlir_context_, /*only_fuse_if_profitable=*/true};
+      /*only_fuse_if_profitable=*/true};
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_with_cost_model.Run(module.get()),
               IsOkAndHolds(true));
@@ -1239,13 +1228,9 @@ ENTRY main {
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
-  // Same contexts as GpuCompiler pools. They are single-threaded, so the cost
-  // model must give each candidate its own context.
-  MlirContextPool mlir_context_pool(CreateMlirContext, /*preallocate=*/4);
   SoftmaxRewriterTriton rewriter(
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-      &mlir_context_,
-      /*only_fuse_if_profitable=*/false, &thread_pool, &mlir_context_pool);
+      /*only_fuse_if_profitable=*/false, &thread_pool);
   EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -1453,7 +1438,7 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   SoftmaxRewriterTriton fusion_rewriter_with_cost_model{
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
-      &mlir_context_, /*only_fuse_if_profitable=*/true};
+      /*only_fuse_if_profitable=*/true};
   EXPECT_THAT(fusion_rewriter_with_cost_model.Run(module.get()),
               IsOkAndHolds(true));
   EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());

@@ -32,14 +32,16 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -50,8 +52,6 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/decision.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
@@ -62,7 +62,6 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
-using ::mlir::MLIRContext;
 using ::xla::xtile::BlockLevelParameters;
 
 // Extracts the TritonGemmConfig from the given fusion's backend config.
@@ -94,9 +93,10 @@ bool IsScaledDotWithTritonEnabled(const HloModuleConfig& module_config) {
 class ConvertTritonGemmConfigVisitor : public DfsHloRewriteVisitor {
  public:
   explicit ConvertTritonGemmConfigVisitor(
-      MLIRContext* mlir_context,
+      SymbolicExprContext* symbolic_expr_context,
       const se::DeviceDescription& device_description)
-      : mlir_context_(mlir_context), device_description_(device_description) {}
+      : symbolic_expr_context_(symbolic_expr_context),
+        device_description_(device_description) {}
 
  private:
   absl::Status HandleFusion(HloInstruction* instruction) override {
@@ -142,9 +142,10 @@ class ConvertTritonGemmConfigVisitor : public DfsHloRewriteVisitor {
     backend_config.clear_triton_gemm_config();
     backend_config.set_kind(kTritonNestedGemmFusionKind);
 
-    ABSL_ASSIGN_OR_RETURN(BlockLevelParameters block_level_parameters,
-                     FindBlockLevelParameters(dot, config, mlir_context_,
-                                              device_description_));
+    ABSL_ASSIGN_OR_RETURN(
+        BlockLevelParameters block_level_parameters,
+        FindBlockLevelParameters(dot, config, symbolic_expr_context_,
+                                 device_description_));
 
     *backend_config.mutable_block_level_fusion_config() =
         block_level_parameters.ToBlockLevelFusionConfig();
@@ -162,7 +163,7 @@ class ConvertTritonGemmConfigVisitor : public DfsHloRewriteVisitor {
     return absl::OkStatus();
   }
 
-  MLIRContext* mlir_context_;
+  SymbolicExprContext* symbolic_expr_context_;
   const se::DeviceDescription& device_description_;
 };
 
@@ -172,10 +173,12 @@ absl::StatusOr<bool> ConvertTritonGemmConfig::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   bool changed = false;
+  SymbolicExprContext symbolic_expr_context;
   auto call_graph = CallGraph::Build(module, execution_threads);
   for (HloComputation* computation :
        module->MakeNonfusionComputations(execution_threads)) {
-    ConvertTritonGemmConfigVisitor visitor(mlir_context_, device_description_);
+    ConvertTritonGemmConfigVisitor visitor(&symbolic_expr_context,
+                                           device_description_);
     ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
     changed |= visitor.changed();
   }
@@ -186,7 +189,7 @@ absl::StatusOr<bool> ConvertTritonGemmConfig::RunImpl(
 // propagation framework.
 absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
     const HloFusionAdaptor& fusion_adaptor, const HloInstruction* dot,
-    const TritonGemmConfig& config, MLIRContext* mlir_context,
+    const TritonGemmConfig& config, SymbolicExprContext* symbolic_expr_context,
     const se::DeviceDescription& device_description) {
   // M and N block sizes are defined at the fusion root output. However, because
   // the output shape may be transposed, elementwise fused, or broadcasted, M
@@ -235,19 +238,20 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
   absl::c_sort(parallel_tile_sizes);
 
   do {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> ts,
-                     TilingSpace::Create(fusion_adaptor, mlir_context));
-    llvm::SmallVector<int64_t> tile_sizes(ts->num_dimensions(), 1);
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<TilingSpace> ts,
+        TilingSpace::Create(fusion_adaptor, symbolic_expr_context));
+    llvm::SmallVector<int64_t> tile_sizes;
+    tile_sizes.reserve(ts->num_dimensions());
     for (const DimensionInfo& dim : ts->dimensions()) {
       if (dim.type == DimensionSemantics::kParallel) {
         if (dim.dim_position >= parallel_tile_sizes.size()) {
           return absl::InternalError(
               "Parallel dimension position out of bounds");
         }
-        tile_sizes[dim.id.value()] = parallel_tile_sizes[dim.dim_position];
-      } else if (dim.type == DimensionSemantics::kSequential &&
-                 dim.hlo == dot) {
-        tile_sizes[dim.id.value()] = config.block_k;
+        tile_sizes.push_back(parallel_tile_sizes[dim.dim_position]);
+      } else if (dim.type == DimensionSemantics::kSequential) {
+        tile_sizes.push_back(dim.hlo == dot ? config.block_k : 1);
       }
     }
     absl::Status assign_status = ts->AssignTileSizes(tile_sizes);
@@ -320,7 +324,7 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
 
 absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
     const HloInstruction* dot, const TritonGemmConfig& config,
-    MLIRContext* mlir_context,
+    SymbolicExprContext* symbolic_expr_context,
     const se::DeviceDescription& device_description) {
   ABSL_RETURN_IF_ERROR(IsDot(*dot));
   // This logic only works for a very narrow subset of fusions: dot is the only
@@ -328,8 +332,8 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
   // m, n, and k are 1.
   const HloComputation* computation = dot->parent();
   return FindBlockLevelParameters(
-      *HloFusionAdaptor::ForComputation(computation), dot, config, mlir_context,
-      device_description);
+      *HloFusionAdaptor::ForComputation(computation), dot, config,
+      symbolic_expr_context, device_description);
 }
 
 }  // namespace xla::gpu

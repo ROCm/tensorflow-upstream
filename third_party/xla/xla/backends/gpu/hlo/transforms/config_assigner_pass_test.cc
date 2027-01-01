@@ -35,30 +35,27 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/autotuner/config_assigner.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
-#include "xla/backends/core/autotuner/profiler.h"
-#include "xla/backends/core/mlir_context_pool.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
 #include "xla/backends/gpu/core/autotuner/cublaslt.h"
 #include "xla/backends/gpu/core/autotuner/cudnn.h"
 #include "xla/backends/gpu/core/autotuner/native_emitter.h"
 #include "xla/backends/gpu/core/autotuner/triton.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/config_assigner.h"
+#include "xla/core/autotuner/in_memory_store.h"
+#include "xla/core/autotuner/profiler.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/platform_util.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -117,18 +114,19 @@ class ConfigAssignerPassTest : public HloHardwareIndependentTestBase {
     std::vector<std::unique_ptr<CodegenBackend>> backends;
     GpuCompiler::GpuTargetConfig target_config(stream_executor_);
     backends.push_back(std::make_unique<CublasLtBackend>(
-        stream_executor_, &debug_options, &compiler_, &target_config));
+        stream_executor_, &debug_options, &compiler_, &target_config,
+        &symbolic_expr_context_pool_));
 
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     return ConfigAssignerPass::Create(
         std::move(get_backends_fn), debug_options,
         /*stream_executor=*/nullptr, /*thread_pool=*/nullptr, &target_config,
-        /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+        /*alias_info=*/nullptr,
         /*shape_size_fn=*/[](const Shape& shape) { return 0; },
         allocator_.get());
   }
@@ -139,20 +137,21 @@ class ConfigAssignerPassTest : public HloHardwareIndependentTestBase {
                                       se::StreamExecutor* stream_executor) {
     GpuCompiler::GpuTargetConfig target_config(stream_executor_);
     const DebugOptions& debug_options = module->config().debug_options();
-    auto get_backends_fn = [&] {
-      std::vector<std::unique_ptr<CodegenBackend>> backends;
-      backends.push_back(std::make_unique<NativeEmitterBackend>(
-          &debug_options, &compiler_, &target_config));
-      backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
-          &debug_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
-          &target_config));
-      return backends;
-    };
+    auto get_backends_fn =
+        [&](SymbolicExprContextPool* symbolic_expr_context_pool) {
+          std::vector<std::unique_ptr<CodegenBackend>> backends;
+          backends.push_back(std::make_unique<NativeEmitterBackend>(
+              &debug_options, &compiler_, &target_config));
+          backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
+              &debug_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
+              &target_config, symbolic_expr_context_pool));
+          return backends;
+        };
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ConfigAssignerPass> pass,
                      ConfigAssignerPass::Create(
                          get_backends_fn, debug_options, stream_executor,
                          /*thread_pool=*/nullptr, &target_config,
-                         /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+                         /*alias_info=*/nullptr,
                          compiler_.ShapeSizeBytesFunction(), allocator_.get()));
     return pass->Run(module, /*execution_threads=*/{}).status();
   }
@@ -160,6 +159,8 @@ class ConfigAssignerPassTest : public HloHardwareIndependentTestBase {
   se::StreamExecutor* stream_executor_;
   std::unique_ptr<se::DeviceAddressAllocator> allocator_;
   NVPTXCompiler compiler_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
 };
 
 // Returns whether the fusion named `name` was assigned to the block-level
@@ -299,18 +300,20 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotuned) {
   GpuCompiler::GpuTargetConfig target_config(stream_executor_);
   backends.push_back(std::make_unique<CublasLtBackend>(
       stream_executor_, &module->config().debug_options(), &compiler_,
-      &target_config));
+      &target_config, &symbolic_expr_context_pool_));
 
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           stream_executor_, &thread_pool, &target_config,
-          /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+          /*alias_info=*/nullptr,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           allocator_.get()));
   EXPECT_THAT(pass->Run(module.get(), /*execution_threads=*/{}),
@@ -343,12 +346,12 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedAndCached) {
     std::vector<std::unique_ptr<CodegenBackend>> backends;
     backends.push_back(std::make_unique<CublasLtBackend>(
         stream_executor_, &module->config().debug_options(), &compiler_,
-        &target_config));
+        &target_config, &symbolic_expr_context_pool_));
 
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -356,7 +359,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedAndCached) {
         ConfigAssignerPass::Create(
             std::move(get_backends_fn), module->config().debug_options(),
             stream_executor_, &thread_pool, &target_config,
-            /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+            /*alias_info=*/nullptr,
             /*shape_size_fn=*/[](const Shape& shape) { return 0; },
             allocator_.get()));
     EXPECT_THAT(pass->Run(module.get(), /*execution_threads=*/{}),
@@ -390,12 +393,12 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedAndCached) {
     std::vector<std::unique_ptr<CodegenBackend>> backends2;
     backends2.push_back(std::make_unique<CublasLtBackend>(
         stream_executor_, &module_2->config().debug_options(), &compiler_,
-        &target_config));
+        &target_config, &symbolic_expr_context_pool_));
 
     auto get_backends_fn2 =
         [backends2 =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends2))]() mutable {
+                 std::move(backends2))](SymbolicExprContextPool*) mutable {
           return std::move(*backends2);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -403,7 +406,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedAndCached) {
         ConfigAssignerPass::Create(
             std::move(get_backends_fn2), module_2->config().debug_options(),
             stream_executor_, &thread_pool, &target_config,
-            /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+            /*alias_info=*/nullptr,
             /*shape_size_fn=*/[](const Shape& shape) { return 0; },
             allocator_.get()));
     EXPECT_THAT(pass2->Run(module_2.get(), /*execution_threads=*/{}),
@@ -442,12 +445,12 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedWithCacheOnly) {
     std::vector<std::unique_ptr<CodegenBackend>> backends;
     backends.push_back(std::make_unique<CublasLtBackend>(
         stream_executor_, &module->config().debug_options(), &compiler_,
-        &target_config));
+        &target_config, &symbolic_expr_context_pool_));
 
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -455,7 +458,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedWithCacheOnly) {
         ConfigAssignerPass::Create(
             std::move(get_backends_fn), module->config().debug_options(),
             stream_executor_, &thread_pool, &target_config,
-            /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+            /*alias_info=*/nullptr,
             /*shape_size_fn=*/[](const Shape& shape) { return 0; },
             allocator_.get()));
     EXPECT_THAT(pass->Run(module.get(), /*execution_threads=*/{}),
@@ -474,12 +477,12 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedWithCacheOnly) {
     std::vector<std::unique_ptr<CodegenBackend>> backends2;
     backends2.push_back(std::make_unique<CublasLtBackend>(
         stream_executor_, &module_2->config().debug_options(), &compiler_,
-        &target_config));
+        &target_config, &symbolic_expr_context_pool_));
 
     auto get_backends_fn2 =
         [backends2 =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends2))]() mutable {
+                 std::move(backends2))](SymbolicExprContextPool*) mutable {
           return std::move(*backends2);
         };
     ASSERT_OK_AND_ASSIGN(
@@ -487,7 +490,7 @@ TEST_F(ConfigAssignerPassTest, CublasGemmIsAutotunedWithCacheOnly) {
         ConfigAssignerPass::Create(
             std::move(get_backends_fn2), module_2->config().debug_options(),
             /*stream_executor=*/nullptr, &thread_pool, &target_config,
-            /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+            /*alias_info=*/nullptr,
             /*shape_size_fn=*/[](const Shape& shape) { return 0; },
             /*allocator=*/nullptr));
     EXPECT_THAT(pass2->Run(module_2.get(), /*execution_threads=*/{}),
@@ -516,11 +519,11 @@ class AutotuneCacheFlagsTest : public ConfigAssignerPassTest {
     std::vector<std::unique_ptr<CodegenBackend>> backends;
     backends.push_back(std::make_unique<CublasLtBackend>(
         stream_executor_, &module->config().debug_options(), &compiler_,
-        &target_config));
+        &target_config, &symbolic_expr_context_pool_));
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ABSL_ASSIGN_OR_RETURN(
@@ -528,7 +531,7 @@ class AutotuneCacheFlagsTest : public ConfigAssignerPassTest {
         ConfigAssignerPass::Create(
             std::move(get_backends_fn), module->config().debug_options(),
             stream_executor_, &thread_pool, &target_config,
-            /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+            /*alias_info=*/nullptr,
             /*shape_size_fn=*/[](const Shape& shape) { return 0; },
             allocator_.get()));
     return pass->Run(module, /*execution_threads=*/{});
@@ -640,18 +643,20 @@ TEST_F(ConfigAssignerPassTest, DevicelessUsesDefaultConfigIfNoCache) {
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   backends.push_back(std::make_unique<CublasLtBackend>(
       stream_executor_, &module->config().debug_options(), &compiler_,
-      &target_config));
+      &target_config, &symbolic_expr_context_pool_));
 
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           /*stream_executor=*/nullptr, &thread_pool, &target_config,
-          /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+          /*alias_info=*/nullptr,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           /*allocator=*/nullptr));
   EXPECT_THAT(pass->Run(module.get(), /*execution_threads=*/{}),
@@ -681,18 +686,20 @@ TEST_F(ConfigAssignerPassTest, AutotuneLevel0UsesDefaultConfig) {
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   backends.push_back(std::make_unique<CublasLtBackend>(
       stream_executor_, &module->config().debug_options(), &compiler_,
-      &target_config));
+      &target_config, &symbolic_expr_context_pool_));
 
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           stream_executor_, &thread_pool, &target_config,
-          /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+          /*alias_info=*/nullptr,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           allocator_.get()));
   EXPECT_THAT(pass->Run(module.get(), /*execution_threads=*/{}),
@@ -802,18 +809,20 @@ ENTRY %main (arg0: f32[100,100], arg1: f32[100,100]) -> f32[100,100] {
 
   backends.push_back(std::make_unique<CublasLtBackend>(
       stream_executor_, &module->config().debug_options(), &compiler_,
-      &target_config));
+      &target_config, &symbolic_expr_context_pool_));
 
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           stream_executor_, &thread_pool, &target_config,
-          /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+          /*alias_info=*/nullptr,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           allocator_.get()));
   EXPECT_THAT(pass->Run(module.get(), /*execution_threads=*/{}),
@@ -1156,9 +1165,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsDeterminism) {
 
   GpuCompiler::GpuTargetConfig target_config(stream_executor_);
   GpuAliasInfo alias_info(stream_executor_->GetDeviceDescription());
-  mlir::MLIRContext mlir_context;
-  RegisterSymbolicExprStorage(&mlir_context);
-  MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   auto get_enabled_backends = [&]() {
     return ConfigAssignerPass::CreateBackends(
@@ -1166,10 +1174,10 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsDeterminism) {
             debug_options,
             target_config.device_description.gpu_compute_capability()),
         stream_executor_, allocator_.get(), &target_config, &alias_info,
-        debug_options, &mlir_context,
+        debug_options,
         /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
         stream_executor_->GetPlatform()->id(),
-        /*thread_pool=*/nullptr, &mlir_context_pool);
+        /*thread_pool=*/nullptr, &symbolic_expr_context_pool);
   };
 
   ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<CodegenBackend>> backends,
@@ -1201,9 +1209,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsDeterminism) {
 TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsTensorIrFlag) {
   GpuCompiler::GpuTargetConfig target_config(stream_executor_);
   GpuAliasInfo alias_info(stream_executor_->GetDeviceDescription());
-  mlir::MLIRContext mlir_context;
-  RegisterSymbolicExprStorage(&mlir_context);
-  MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   {
     DebugOptions debug_options = GetDebugOptionsForTest();
@@ -1216,10 +1223,10 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsTensorIrFlag) {
                 debug_options,
                 target_config.device_description.gpu_compute_capability()),
             stream_executor_, allocator_.get(), &target_config, &alias_info,
-            debug_options, &mlir_context,
+            debug_options,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
             stream_executor_->GetPlatform()->id(),
-            /*thread_pool=*/nullptr, &mlir_context_pool));
+            /*thread_pool=*/nullptr, &symbolic_expr_context_pool));
 
     for (const auto& backend : backends) {
       EXPECT_NE(backend->backend(), autotuner::Backend::TENSOR_IR);
@@ -1237,10 +1244,10 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsTensorIrFlag) {
                 debug_options,
                 target_config.device_description.gpu_compute_capability()),
             stream_executor_, allocator_.get(), &target_config, &alias_info,
-            debug_options, &mlir_context,
+            debug_options,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
             stream_executor_->GetPlatform()->id(),
-            /*thread_pool=*/nullptr, &mlir_context_pool));
+            /*thread_pool=*/nullptr, &symbolic_expr_context_pool));
 
     bool has_tensor_ir = false;
     for (const auto& backend : backends) {
@@ -1256,9 +1263,8 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsRespectsTensorIrFlag) {
 TEST_F(AutotunerFlagsTest, GetEnabledBackendsTreatsEmptyListLikeDefaultList) {
   GpuCompiler::GpuTargetConfig target_config(stream_executor_);
   GpuAliasInfo alias_info(stream_executor_->GetDeviceDescription());
-  mlir::MLIRContext mlir_context;
-  RegisterSymbolicExprStorage(&mlir_context);
-  MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   DebugOptions debug_options = GetDebugOptionsForTest();
   debug_options.set_xla_gpu_experimental_enable_tensor_ir(false);
@@ -1271,10 +1277,10 @@ TEST_F(AutotunerFlagsTest, GetEnabledBackendsTreatsEmptyListLikeDefaultList) {
                 debug_options,
                 target_config.device_description.gpu_compute_capability()),
             stream_executor_, allocator_.get(), &target_config, &alias_info,
-            debug_options, &mlir_context,
+            debug_options,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, &compiler_,
             stream_executor_->GetPlatform()->id(),
-            /*thread_pool=*/nullptr, &mlir_context_pool));
+            /*thread_pool=*/nullptr, &symbolic_expr_context_pool));
     std::vector<autotuner::Backend> result;
     for (const auto& backend : backends) {
       result.push_back(backend->backend());
@@ -1313,7 +1319,7 @@ TEST_F(ConfigAssignerPassTest, CublasLtSelectFirstConfig) {
 
   auto cublaslt_backend = std::make_unique<CublasLtBackend>(
       stream_executor_, &module->config().debug_options(), &compiler_,
-      &target_config);
+      &target_config, &symbolic_expr_context_pool_);
 
   auto gemm =
       module->entry_computation()->GetInstructionWithName("custom-call.1");
@@ -1327,13 +1333,15 @@ TEST_F(ConfigAssignerPassTest, CublasLtSelectFirstConfig) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           stream_executor_, &thread_pool, &target_config,
-          /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+          /*alias_info=*/nullptr,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           allocator_.get()));
 
@@ -1395,13 +1403,12 @@ TEST_F(ConfigAssignerPassTest, TritonSelectFirstConfig) {
       se::GpuComputeCapability{se::CudaComputeCapability::Ampere()});
 
   GpuAliasInfo alias_info(stream_executor_->GetDeviceDescription());
-  mlir::MLIRContext mlir_context;
-  RegisterSymbolicExprStorage(&mlir_context);
-  MlirContextPool mlir_context_pool(CreateMlirContext);
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
 
   auto triton_backend = std::make_unique<TritonBackend>(
       &module->config().debug_options(), &compiler_, &target_config,
-      &alias_info, &mlir_context_pool);
+      &alias_info, &symbolic_expr_context_pool);
 
   auto fusion = module->entry_computation()->GetInstructionWithName("fusion");
   ASSERT_OK_AND_ASSIGN(auto supported_configs,
@@ -1414,14 +1421,15 @@ TEST_F(ConfigAssignerPassTest, TritonSelectFirstConfig) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
 
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           stream_executor_, &thread_pool, &target_config, &alias_info,
-          &mlir_context,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           allocator_.get()));
 
@@ -1492,13 +1500,15 @@ TEST_F(ConfigAssignerPassTest, CudnnSelectFirstConfig) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           stream_executor_, &thread_pool, &target_config,
-          /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+          /*alias_info=*/nullptr,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           allocator_.get()));
 
@@ -1589,13 +1599,15 @@ TEST_F(ConfigAssignerPassTest, CudnnNonGemmFusionSelectedForUntaggedFusion) {
   auto get_backends_fn =
       [backends =
            std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-               std::move(backends))]() mutable { return std::move(*backends); };
+               std::move(backends))](SymbolicExprContextPool*) mutable {
+        return std::move(*backends);
+      };
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<ConfigAssignerPass> pass,
       ConfigAssignerPass::Create(
           std::move(get_backends_fn), module->config().debug_options(),
           stream_executor_, &thread_pool, &target_config,
-          /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+          /*alias_info=*/nullptr,
           /*shape_size_fn=*/[](const Shape& shape) { return 0; },
           allocator_.get()));
 
@@ -1821,11 +1833,11 @@ class DeterministicCacheIsolationTest
     std::vector<std::unique_ptr<CodegenBackend>> backends;
     backends.push_back(std::make_unique<CublasLtBackend>(
         stream_executor_, &module->config().debug_options(), &compiler_,
-        &target_config));
+        &target_config, &symbolic_expr_context_pool_));
     auto get_backends_fn =
         [backends =
              std::make_shared<std::vector<std::unique_ptr<CodegenBackend>>>(
-                 std::move(backends))]() mutable {
+                 std::move(backends))](SymbolicExprContextPool*) mutable {
           return std::move(*backends);
         };
     ABSL_ASSIGN_OR_RETURN(
@@ -1833,7 +1845,7 @@ class DeterministicCacheIsolationTest
         ConfigAssignerPass::Create(
             std::move(get_backends_fn), module->config().debug_options(),
             stream_executor_, thread_pool, &target_config,
-            /*alias_info=*/nullptr, /*mlir_context=*/nullptr,
+            /*alias_info=*/nullptr,
             /*shape_size_fn=*/[](const Shape& shape) { return 0; },
             allocator_.get()));
     return pass->Run(module, /*execution_threads=*/{});

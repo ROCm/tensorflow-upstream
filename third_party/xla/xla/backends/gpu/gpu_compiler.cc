@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/base/call_once.h"
 #include "absl/base/casts.h"
 #include "absl/base/nullability.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -52,15 +53,11 @@ limitations under the License.
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/LLVM.h"
 #include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
-#include "xla/backends/core/autotuner/backends.pb.h"
-#include "xla/backends/core/autotuner/codegen_backend.h"
-#include "xla/backends/core/autotuner/in_memory_store.h"
 #include "xla/backends/cpu/nanort/nanort_client.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
 #include "xla/backends/cpu/target_machine_options.h"
@@ -69,12 +66,16 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.pb.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/executable/dense_data_intermediate.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/export_hlo.h"
+#include "xla/backends/gpu/gpu_aot_compilation_options.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
@@ -147,6 +148,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_canonicalizer.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_decomposer.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_all_to_all_multi_host_decomposer.h"
+#include "xla/backends/gpu/hlo/transforms/ragged_dot_backend_selector.h"
 #include "xla/backends/gpu/hlo/transforms/reduce_scatter_creator.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_degenerate_dim_remover.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
@@ -173,6 +175,9 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/windowed_einsum_handler.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
+#include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
+#include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/runtime/early_exit_compilation_result.h"
 #include "xla/backends/gpu/runtime/gpu_aot_compilation_result.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
@@ -182,13 +187,19 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
+#include "xla/core/autotuner/backends.pb.h"
+#include "xla/core/autotuner/codegen_backend.h"
+#include "xla/core/autotuner/in_memory_store.h"
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 #include "xla/core/host_offloading/host_compute_asyncifier.h"
 #include "xla/core/host_offloading/host_offloading_executable.h"
+#include "xla/core/mlir_context_pool.h"
 #include "xla/ffi/ffi_registry.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -295,6 +306,7 @@ limitations under the License.
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/collective_utils.h"
 #include "xla/service/compilation_stats.h"
 #include "xla/service/compiled_module.h"
@@ -309,11 +321,6 @@ limitations under the License.
 #include "xla/service/dynamic_dimension_inference.h"
 #include "xla/service/executable.h"
 #include "xla/service/float_support.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/cublas_cudnn.h"
-#include "xla/service/gpu/cudnn_support_utils.h"
-#include "xla/service/gpu/gpu_float_support.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_buffer.h"
@@ -337,6 +344,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/kernel_stats.h"
 #include "xla/stream_executor/memory_space.h"
 #include "xla/stream_executor/platform.h"
@@ -364,7 +372,16 @@ namespace xla {
 namespace gpu {
 namespace {
 
+bool IsPdlLaunchInsertionEnabled(const DebugOptions& debug_options,
+                                 const se::GpuComputeCapability& gpu_cc) {
+  return IsPdlEnabled(debug_options, gpu_cc) &&
+         debug_options.xla_gpu_enable_pdl_launch();
+}
+
 bool IsTritonEnabled(const se::GpuComputeCapability& gpu_version) {
+  if (!IsTritonEnabledInBuild()) {
+    return false;
+  }
   const auto* cuda_cc = gpu_version.cuda_compute_capability();
   const auto* rocm_cc = gpu_version.rocm_compute_capability();
   return (cuda_cc != nullptr &&
@@ -816,7 +833,7 @@ absl::Status RunOptimizationPasses(
       DebugOptions::DETECTION_MODE_NONE) {
     pipeline.AddPass<UnstableReductionDetector>();
   }
-  pipeline.AddPass<RaggedDotRewriter>(
+  pipeline.AddPass<RaggedDotBackendSelector>(
       gpu_version,
       se::dnn::VersionInfo(gpu_target_config.device_description.dnn_version()),
       gpu_target_config.device_description.runtime_version(),
@@ -825,6 +842,7 @@ absl::Status RunOptimizationPasses(
         return compiler.IsRaggedDotSupportedByCuDnn(
             ragged_dot, gpu_target_config, stream_exec);
       });
+  pipeline.AddPass<RaggedDotRewriter>();
   pipeline.AddPass<ScaledDotRewriter>(
       [&gpu_target_config, is_deviceless](const HloInstruction* instr) {
         Decision d = IsScaledDotSupportedByBackend(instr, gpu_target_config,
@@ -899,22 +917,8 @@ absl::Status RunOptimizationPasses(
   }
   pipeline.AddPass<ComparisonExpander>(comparison_expander_upcasts);
 
-  // Rewrite select-and-scatter as a scatter and a reduce-window.
-  pipeline.AddPass<SelectAndScatterExpander>();
-
   // Rewrite Cholesky.
   pipeline.AddPass<CholeskyExpander>();
-
-  if (RequireDeterminism(hlo_module->config()) ||
-      debug_options.xla_gpu_enable_scatter_determinism_expander()) {
-    // Scatter can be indeterministic if indices are not unique or a non
-    // associative combiner function is used. Eliminate these Scatter ops.
-    pipeline.AddPass<ScatterDeterminismExpander>();
-    pipeline.AddPass<ScatterExpander>(
-        ScatterExpander::kEliminateIndeterministicScatters);
-  }
-  // Scatters unsupported on XLA:GPU are eliminated.
-  pipeline.AddPass<GpuScatterExpander>();
 
   pipeline.AddPass<DynamicIndexSplitter>();
 
@@ -982,6 +986,20 @@ absl::Status RunOptimizationPasses(
 
   // DynamicPadder creates a stable KeyValue sort for dynamic reshapes.
   pipeline.AddPass<DynamicPadder>(dynamic_padder_options);
+
+  // Rewrite select-and-scatter as a scatter and a reduce-window.
+  pipeline.AddPass<SelectAndScatterExpander>();
+  if (RequireDeterminism(hlo_module->config()) ||
+      debug_options.xla_gpu_enable_scatter_determinism_expander()) {
+    // Scatter can be indeterministic if indices are not unique or a non
+    // associative combiner function is used. Eliminate these Scatter ops.
+    pipeline.AddPass<ScatterDeterminismExpander>();
+    pipeline.AddPass<ScatterExpander>(
+        ScatterExpander::kEliminateIndeterministicScatters);
+  }
+  // Scatters unsupported on XLA:GPU are eliminated.
+  pipeline.AddPass<GpuScatterExpander>();
+
   // SortRewriter needs to run before StableSortExpander.
   if (debug_options.xla_gpu_enable_cub_radix_sort()) {
     pipeline.AddPass<SortRewriter>(gpu_target_config.device_description,
@@ -1021,7 +1039,15 @@ absl::Status RunOptimizationPasses(
                                              gpu_version);
     pipeline.AddPass<SortSimplifier>();
     pipeline.AddPass<TupleSimplifier>();
-    pipeline.AddPass<WhileLoopConstantSinking>();
+    if (debug_options
+            .xla_gpu_experimental_while_loop_sink_broadcast_constants() ||
+        debug_options.xla_enable_enzyme_comms_opt()) {
+      pipeline.AddPass<WhileLoopConstantSinking>(
+          /*sink_broadcast_of_constants=*/true,
+          /*sink_only_scalar_constants=*/false, ShouldSinkIntoWhileLoop);
+    } else {
+      pipeline.AddPass<WhileLoopConstantSinking>();
+    }
     pipeline.AddPass<WhileLoopSimplifier>();
     pipeline.AddPass<SliceSinker>();
 
@@ -1114,7 +1140,9 @@ absl::Status RunCollectiveOptimizationPasses(
   collectives_pipeline.AddPass<LegalizeCollectiveDomain>();
   collectives_pipeline.AddPass<RaggedAllToAllCanonicalizer>();
 
-  if (debug_options.xla_gpu_unsupported_enable_ragged_all_to_all_decomposer()) {
+  const RaggedAllToAllImplSelection ragged_impl =
+      ResolveRaggedAllToAllImpl(debug_options);
+  if (ragged_impl.reference_decomposer) {
     collectives_pipeline.AddPass<RaggedAllToAllDecomposer>();
   }
 
@@ -1130,9 +1158,7 @@ absl::Status RunCollectiveOptimizationPasses(
   // `fast_interconnect_slice_size` can be 0 if the slice size is 0 and the
   // override flag is not set. In this case, we should not run the
   // RaggedAllToAllMultiHostDecomposer.
-  if (debug_options
-          .xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer() &&  // NOLINT
-      fast_interconnect_slice_size > 0) {
+  if (ragged_impl.multi_host_decomposer && fast_interconnect_slice_size > 0) {
     collectives_pipeline.AddPass<RaggedAllToAllMultiHostDecomposer>(
         fast_interconnect_slice_size);
   }
@@ -1197,6 +1223,7 @@ absl::Status RunCollectiveOptimizationPasses(
         /*should_add_loop_invariant_op_in_chain=*/false,
         /*postprocess_pipelined_ops=*/AppendPipelinedInstruction,
     };
+    config.pipeline_read_modify_write_dynamic_update_slices = true;
     collectives_pipeline.AddPass<CollectivePipeliner>(config);
   }
 
@@ -1262,6 +1289,7 @@ absl::Status RunCollectiveOptimizationPasses(
         /*should_add_loop_invariant_op_in_chain=*/false,
         /*postprocess_pipelined_ops=*/AppendPipelinedInstruction,
     };
+    config.pipeline_read_modify_write_dynamic_update_slices = true;
     collectives_pipeline.AddPass<CollectivePipeliner>(config);
   }
 
@@ -1457,9 +1485,7 @@ absl::Status RunFusionPasses(HloModule* hlo_module,
                              tsl::thread::ThreadPool* thread_pool,
                              HloCostAnalysis::ShapeSizeFunction shape_size_fn,
                              const GpuAliasInfo* alias_info,
-                             mlir::MLIRContext* mlir_context,
-                             CompilationStats* compilation_stats,
-                             MlirContextPool* mlir_context_pool) {
+                             CompilationStats* compilation_stats) {
   const se::DeviceDescription& gpu_device_info =
       gpu_target_config.device_description;
 
@@ -1467,10 +1493,11 @@ absl::Status RunFusionPasses(HloModule* hlo_module,
   pre_fusion.AddPass<AddTrackingSuffixToInstructionNames>();
   ABSL_RETURN_IF_ERROR(pre_fusion.Run(hlo_module).status());
 
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
   ABSL_RETURN_IF_ERROR(FusionPipeline(hlo_module->config().debug_options(),
                                  shape_size_fn, alias_info, thread_pool,
-                                 gpu_device_info, mlir_context,
-                                 mlir_context_pool)
+                                 gpu_device_info, &symbolic_expr_context_pool)
                       .Run(hlo_module, {HloInstruction::kMainExecutionThread})
                       .status());
   return absl::OkStatus();
@@ -1525,14 +1552,14 @@ void AddCollectiveCombinerPasses(
     HloPassPipeline& pipeline, const HloModule& module,
     const se::DeviceDescription& device_description,
     const GpuAliasInfo* alias_info, int pointer_size,
-    const GpuCompiler::CompileOptions& options, const GpuTopology& gpu_topology,
-    mlir::MLIRContext* mlir_context) {
+    const GpuCompiler::CompileOptions& options,
+    const GpuTopology& gpu_topology) {
   const DebugOptions& opts = module.config().debug_options();
 
   if (EnableHeuristicCollectiveCombining(module.config(), device_description,
                                          gpu_topology.slice_size())) {
-    pipeline.AddPass<CollectiveCombinerAnnotator>(
-        device_description, alias_info, pointer_size, mlir_context);
+    pipeline.AddPass<CollectiveCombinerAnnotator>(device_description,
+                                                  alias_info, pointer_size);
   }
 
   pipeline.AddPass<GpuAllGatherCombiner>(
@@ -1581,25 +1608,26 @@ absl::Status RunPostFusionPasses(
     HloModule* hlo_module, const se::DeviceDescription& device_description,
     const GpuAliasInfo* alias_info, int pointer_size,
     const GpuCompiler::CompileOptions& options, const GpuTopology& gpu_topology,
-    mlir::MLIRContext* mlir_context, CompilationStats* compilation_stats) {
+    CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("post-fusion optimization", compilation_stats);
   pipeline.AddPass<RenameFusions>();
   pipeline.AddPass<DusAccumulatorZeroInitElimination>();
   pipeline.AddPass<HloDCE>();
   pipeline.AddPass<TupleSimplifier>();
   AddCollectiveCombinerPasses(pipeline, *hlo_module, device_description,
-                              alias_info, pointer_size, options, gpu_topology,
-                              mlir_context);
+                              alias_info, pointer_size, options, gpu_topology);
 
   pipeline.AddPass<CollectiveDomainAssigner>(gpu_topology);
+
+  // Runs before grouping so that the concatenate and slices of contiguous
+  // all-reduces stay outside of collectives groups.
+  pipeline.AddPass<AllReduceContiguous>();
 
   // Form async collective groups from collectives sharing a
   // `collective_group_key` frontend attribute; runs after the combiner so
   // combined collectives are grouped as a unit. Domain assignment runs first
   // so collectives from different communication domains are grouped separately.
   pipeline.AddPass<GroupCollectivesByKey>();
-
-  pipeline.AddPass<AllReduceContiguous>();
 
   int32_t blueconnect_num_devices_per_host =
       hlo_module->config()
@@ -1659,7 +1687,7 @@ absl::Status RunPostFusionVerificationPasses(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
     const GpuCompiler::CompileOptions& options,
     const GpuTargetConfig& gpu_target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context, CompilationStats* compilation_stats) {
+    CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("post-fusion-verification-pipeline optimization",
                            compilation_stats);
 
@@ -1668,7 +1696,7 @@ absl::Status RunPostFusionVerificationPasses(
           .xla_gpu_verify_triton_fusion_numerics()) {
     if (stream_exec != nullptr) {
       pipeline.AddPass<TritonFusionNumericsVerifier>(
-          *stream_exec, options.device_allocator, alias_info, mlir_context);
+          *stream_exec, options.device_allocator, alias_info);
     }
   }
 
@@ -1812,10 +1840,6 @@ absl::Status GpuCompiler::OptimizeHloModule(
   const se::DeviceDescription& device_description =
       gpu_topology.gpu_target_config().device_description;
 
-  ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
-                   mlir_context_pool_.GetOrCreate());
-  mlir::MLIRContext* mlir_context = borrowed_context->get();
-
   CheckNotScheduled(hlo_module);
   LogDebugOptions(hlo_module);
 
@@ -1837,10 +1861,14 @@ absl::Status GpuCompiler::OptimizeHloModule(
       /*set_backend_config_fn=*/SetHostDeviceType,
       /*clear_backend_config_device_type=*/ClearBackendConfigDeviceType,
   };
+  const WhileLoopConstantSinking::Hooks while_loop_sinking_hooks{
+      /*should_sink=*/ShouldSinkIntoWhileLoop,
+  };
   HloPassContext pass_context;
   ABSL_RETURN_IF_ERROR(pass_context.Set(device_description));
   ABSL_RETURN_IF_ERROR(pass_context.Set(gpu_topology));
   ABSL_RETURN_IF_ERROR(pass_context.Set(host_device_type_options));
+  ABSL_RETURN_IF_ERROR(pass_context.Set(while_loop_sinking_hooks));
   ABSL_ASSIGN_OR_RETURN(
       HloPipelineProto pipeline_proto,
       GetDefaultCompilationPipeline(hlo_module->config(), pass_context));
@@ -1903,7 +1931,7 @@ absl::Status GpuCompiler::OptimizeHloModule(
   // Run target-specific HLO optimization passes after layout assignment.
   ABSL_RETURN_IF_ERROR(OptimizeHloPostLayoutAssignment(
       hlo_module, stream_exec, options, gpu_topology, alias_info,
-      thread_pool.get_mutable(), compilation_stats, mlir_context));
+      thread_pool.get_mutable(), compilation_stats));
 
   // This is a "low effort, high impact" fusion that should be run first.
   ABSL_RETURN_IF_ERROR(RunDynamicSliceFusionPasses(
@@ -1911,11 +1939,10 @@ absl::Status GpuCompiler::OptimizeHloModule(
 
   ABSL_RETURN_IF_ERROR(RunFusionPasses(
       hlo_module, gpu_topology.gpu_target_config(), thread_pool.get_mutable(),
-      ShapeSizeBytesFunction(), alias_info, mlir_context, compilation_stats,
-      &mlir_context_pool_));
-  ABSL_RETURN_IF_ERROR(RunPostFusionPasses(
-      hlo_module, device_description, alias_info, pointer_size_, options,
-      gpu_topology, mlir_context, compilation_stats));
+      ShapeSizeBytesFunction(), alias_info, compilation_stats));
+  ABSL_RETURN_IF_ERROR(RunPostFusionPasses(hlo_module, device_description,
+                                      alias_info, pointer_size_, options,
+                                      gpu_topology, compilation_stats));
   ABSL_RETURN_IF_ERROR(RunAsyncCollectivesConversionPasses(hlo_module));
   ABSL_RETURN_IF_ERROR(RunPostFusionSimplificationPasses(
       hlo_module,
@@ -1926,7 +1953,7 @@ absl::Status GpuCompiler::OptimizeHloModule(
 
   ABSL_RETURN_IF_ERROR(RunPostFusionVerificationPasses(
       hlo_module, stream_exec, options, gpu_topology.gpu_target_config(),
-      alias_info, mlir_context, compilation_stats));
+      alias_info, compilation_stats));
 
   ABSL_RETURN_IF_ERROR(RunCollectiveScheduleLinearizerPasses(hlo_module, stream_exec,
                                                         compilation_stats));
@@ -1954,14 +1981,24 @@ absl::Status GpuCompiler::OptimizeHloModule(
   DumpHloModuleIfEnabled(*hlo_module, "before_config_assignment");
 
   {
+    {
+      absl::MutexLock lock(active_config_assigners_mu_);
+      ++active_config_assigners_;
+    }
+    absl::Cleanup clear_mlir_context_pool = [this] {
+      absl::MutexLock lock(active_config_assigners_mu_);
+      if (--active_config_assigners_ == 0) {
+        mlir_context_pool_.Clear();
+      }
+    };
+
     HloPassPipeline pipeline("config-assigner", compilation_stats);
     ABSL_RETURN_IF_ERROR(AddConfigAssignerPass(
         &pipeline, hlo_module, gpu_version, options, thread_pool.get_mutable(),
         stream_exec, &gpu_topology.gpu_target_config(), alias_info,
-        mlir_context, ShapeSizeBytesFunction(), options.key_value_store));
+        ShapeSizeBytesFunction(), options.key_value_store));
 
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
-    mlir_context_pool_.Clear();
   }
 
   {
@@ -2002,9 +2039,7 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
 
   // Therefore, in that case, we set the output to be a copy of the parameter.
   HloPassPipeline pipeline("pre-scheduling-copy-insertion");
-  HloVerifierOpts opts =
-      HloVerifierOpts{}.MakeLayoutSensitive().WithInstructionCanChangeLayout(
-          LayoutAssignment::InstructionCanChangeLayout);
+  HloVerifierOpts opts = EnableGPULayoutChecks(HloVerifierOpts{});
   auto verifier_metadata =
       std::make_unique<CpuGpuVerifierMetadata>(std::move(opts));
   pipeline.AddInvariantCheckerDebug<HloVerifier>(std::move(verifier_metadata),
@@ -2042,10 +2077,7 @@ namespace {
 void AddGemmRewriterPasses(HloPassPipeline& pipeline,
                            const DebugOptions& debug_options,
                            const se::GpuComputeCapability gpu_version,
-                           const se::SemanticVersion& toolkit_version,
-                           const se::dnn::VersionInfo& cudnn_version,
-                           std::function<Decision(const HloInstruction*)>
-                               is_supported_by_cudnn_fusion) {
+                           const se::SemanticVersion& toolkit_version) {
   // Adding bias to GEMMs is helpful for skipping kernel launches for `add`
   // operations. However, the bias term can add dependencies between the GEMMs
   // that could otherwise be parallelized. Because of this, we disable bias
@@ -2063,8 +2095,7 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
 
   GemmRewriterOptions fp8_options{GemmRewriterOptions::DType::kFp8Only,
                                   bias_mode};
-  pipeline.AddPass<GemmRewriter>(gpu_version, toolkit_version, fp8_options,
-                                 cudnn_version, is_supported_by_cudnn_fusion);
+  pipeline.AddPass<GemmRewriter>(gpu_version, toolkit_version, fp8_options);
 
   // Rewrite dots with the algorithms that cannot be handled by cublas directly.
   // I.e. transform single dot into a chain of dots with the default algorithm
@@ -2081,8 +2112,7 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
 
   pipeline.AddPass<GemmRewriter>(
       gpu_version, toolkit_version,
-      GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only, bias_mode},
-      cudnn_version, std::move(is_supported_by_cudnn_fusion));
+      GemmRewriterOptions{GemmRewriterOptions::DType::kNonFp8Only, bias_mode});
 }
 }  // namespace
 
@@ -2090,7 +2120,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
     const CompileOptions& options, const GpuTopology& gpu_topology,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
-    CompilationStats* compilation_stats, mlir::MLIRContext* mlir_context) {
+    CompilationStats* compilation_stats) {
   // Constants:
   const DebugOptions& debug_options = hlo_module->config().debug_options();
   const GpuTargetConfig& gpu_target_config = gpu_topology.gpu_target_config();
@@ -2113,6 +2143,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   const GpuFloatSupport u4_support(gpu_version, U4, U8);
   const GpuFloatSupport f4e2m1fn_support(gpu_version, F4E2M1FN, F16);
   const GpuFloatSupport f8e8m0fnu_support(gpu_version, F8E8M0FNU, F32);
+  const GpuFloatSupport f8e5m3fnu_support(gpu_version, F8E5M3FNU, F32);
   auto add_float_normalization = [&](HloPassPipeline& pipeline) {
     auto& sub_pipeline =
         pipeline.AddPass<HloPassPipeline>("float_normalization");
@@ -2128,6 +2159,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     sub_pipeline.AddPass<FloatNormalization>(&u4_support);
     sub_pipeline.AddPass<FloatNormalization>(&f4e2m1fn_support);
     sub_pipeline.AddPass<FloatNormalization>(&f8e8m0fnu_support);
+    sub_pipeline.AddPass<FloatNormalization>(&f8e5m3fnu_support);
     // Remove `f32 -> bf16 -> f32` casts inserted by bf16 normalization.
     if (debug_options.xla_allow_excess_precision()) {
       sub_pipeline.AddPass<SimplifyFPConversions>();
@@ -2183,12 +2215,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Rewrite GEMMs into custom calls.
     AddGemmRewriterPasses(
         pipeline, debug_options, gpu_version,
-        gpu_target_config.device_description.runtime_version(),
-        se::dnn::VersionInfo(
-            gpu_target_config.device_description.dnn_version()),
-        [this, &gpu_target_config, stream_exec](const HloInstruction* r) {
-          return IsRaggedDotSupportedByCuDnn(r, gpu_target_config, stream_exec);
-        });
+        gpu_target_config.device_description.runtime_version());
 
     // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
     pipeline.AddPass<GemmBroadcastFoldingRewriter>();
@@ -2225,11 +2252,10 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       pipeline.AddPass<HloDCE>();
       pipeline.AddPass<SoftmaxRewriterTriton>(
           gpu_target_config.device_description, ShapeSizeBytesFunction(),
-          alias_info, mlir_context,
-          /*only_fuse_if_profitable=*/true, thread_pool, &mlir_context_pool_);
+          alias_info,
+          /*only_fuse_if_profitable=*/true, thread_pool);
       pipeline.AddPass<ScanRewriterTriton>(gpu_target_config.device_description,
-                                           ShapeSizeBytesFunction(),
-                                           mlir_context);
+                                           ShapeSizeBytesFunction());
     }
 
     int64_t rw_length = debug_options.xla_reduce_window_rewrite_base_length();
@@ -2267,14 +2293,11 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   }
 
   HloPassPipeline pipeline("post-layout_assignment", compilation_stats);
-  AddHloVerifier(&pipeline,
-                 HloVerifierOpts{}
-                     .MakeLayoutSensitive()
-                     .WithInstructionCanChangeLayout(
-                         LayoutAssignment::InstructionCanChangeLayout)
-                     .VerifyBroadcastDimensionsOrder()
-                     .VerifyReshapeIsBitcast(),
-                 /*debug_only=*/true);
+  HloVerifierOpts verifier_opts = HloVerifierOpts{}
+                                      .VerifyBroadcastDimensionsOrder()
+                                      .VerifyReshapeIsBitcast();
+  verifier_opts = EnableGPULayoutChecks(std::move(verifier_opts));
+  AddHloVerifier(&pipeline, std::move(verifier_opts), /*debug_only=*/true);
 
   pipeline.AddPass<SubByteCollectiveNormalization>();
 
@@ -2347,11 +2370,9 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // Verify the module in non-debug builds. For debug builds, the verifier
     // already runs after every pass.
     HloVerifierOpts opts = HloVerifierOpts{}
-                               .MakeLayoutSensitive()
-                               .WithInstructionCanChangeLayout(
-                                   LayoutAssignment::InstructionCanChangeLayout)
                                .VerifyBroadcastDimensionsOrder()
                                .VerifyReshapeIsBitcast();
+    opts = EnableGPULayoutChecks(std::move(opts));
     pipeline.AddPass<HloVerifier>(CreateGpuVerifierMetadata(std::move(opts)),
                                   "end-of-post-layout_assignment");
   }
@@ -2362,9 +2383,39 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   return absl::OkStatus();
 }
 
+namespace {
+// Turns each symmetric mode option into the private mode and a list entry.
+void ConsolidateSymmetricMemoryOptions(DebugOptions& opts) {
+  auto consolidate_mode = [&](DebugOptions::CollectivesMode mode,
+                              void (DebugOptions::*set_mode)(
+                                  DebugOptions::CollectivesMode),
+                              DebugOptions::CollectiveOpType collective) {
+    // The symmetric mode runs one sided transfers, kept for backward
+    // compatibility of AOT executables. The private mode calls NCCL,
+    // and the added filter puts the collective on symmetric memory.
+    if (mode == DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY) {
+      (opts.*set_mode)(DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+      opts.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
+          collective);
+    }
+  };
+  consolidate_mode(opts.xla_gpu_all_gather_mode(),
+                   &DebugOptions::set_xla_gpu_all_gather_mode,
+                   DebugOptions::ALLGATHER);
+  consolidate_mode(opts.xla_gpu_collective_permute_mode(),
+                   &DebugOptions::set_xla_gpu_collective_permute_mode,
+                   DebugOptions::COLLECTIVEPERMUTE);
+  consolidate_mode(opts.xla_gpu_ragged_all_to_all_mode(),
+                   &DebugOptions::set_xla_gpu_ragged_all_to_all_mode,
+                   DebugOptions::RAGGEDALLTOALL);
+}
+}  // namespace
+
 absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
     std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
     const CompileOptions& options) {
+  ConsolidateSymmetricMemoryOptions(
+      module->mutable_config().mutable_debug_options());
   const DebugOptions debug_opts = module->config().debug_options();
   ABSL_RETURN_IF_ERROR(LoadAutotuneResultsFromFile(debug_opts));
 
@@ -2592,9 +2643,6 @@ absl::Status RunPostSchedulingCopyInsertion(HloModule* module,
 
 }  // namespace
 
-using OutputInfoMap =
-    absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>;
-
 static void NullDiagnosticHandler(const llvm::DiagnosticInfo* diag_info,
                                   void* context) {
   std::string error_string;
@@ -2736,19 +2784,19 @@ GpuCompiler::CompileToBackendResult(
     HloModule* module, llvm::LLVMContext* llvm_context,
     const GpuTopology& gpu_topology, const CompileOptions& options,
     se::StreamExecutor* absl_nullable stream_exec,
-    mlir::MLIRContext* mlir_context) {
+    bool use_shared_kernel_cache) {
   tsl::profiler::TraceMe traceme("CompileToBackendResult");
 
   std::unique_ptr<GpuAliasInfo> alias_info =
       GetAliasInfo(gpu_topology.gpu_target_config().device_description);
   ABSL_RETURN_IF_ERROR(RunPreSchedulingPasses(
       module, gpu_topology.gpu_target_config().device_description,
-      alias_info.get(), mlir_context));
+      alias_info.get()));
   ABSL_ASSIGN_OR_RETURN(
       ScheduleMetadata schedule_metadata,
       ScheduleGpuModule(module, pointer_size_,
                         gpu_topology.gpu_target_config().device_description,
-                        mlir_context, alias_info.get()));
+                        alias_info.get()));
   HloPassPipeline pipeline("scheduled-gpu-module");
   AddHloVerifier(&pipeline);
   ABSL_RETURN_IF_ERROR(pipeline.Run(module).status());
@@ -2768,6 +2816,21 @@ GpuCompiler::CompileToBackendResult(
   ModuleStats module_stats;
   CompileModuleResults compile_module_results;
   std::atomic<int> shard_number = 0;
+
+  std::optional<KernelCacheView> shared_kernel_cache_view;
+  if (use_shared_kernel_cache && !HasUserHooks()) {
+    // Shared cache hits bypass LLVM and PTX compilation, so user IR/asm hooks
+    // would not fire for reused kernels.
+    bool has_asm_hook = false;
+    {
+      absl::MutexLock lock(user_asm_hook_m_);
+      has_asm_hook = static_cast<bool>(user_asm_hook_);
+    }
+    if (!has_asm_hook) {
+      shared_kernel_cache_view = shared_kernel_cache_.MakeView(
+          *module, gpu_topology.gpu_target_config().device_description);
+    }
+  }
 
   BackendCompileResult backend_result;
   {
@@ -2818,7 +2881,7 @@ GpuCompiler::CompileToBackendResult(
             gpu_topology, alias_info.get(),
             std::move(buffer_size_bytes_function), llvm_options_lock,
             &kernel_compiler, std::move(cpu_target_machine_options),
-            &mlir_context_pool_));
+            &mlir_context_pool_, std::move(shared_kernel_cache_view)));
 
     backend_result.binary = std::move(compile_module_results.constants_binary);
   }
@@ -2865,6 +2928,15 @@ GpuCompiler::CompileToBackendResult(
 absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
     std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
     const CompileOptions& options) {
+  return RunBackendWithKernelCache(std::move(module), stream_exec, options,
+                                   /*use_shared_kernel_cache=*/false);
+}
+
+absl::StatusOr<std::unique_ptr<Executable>>
+GpuCompiler::RunBackendWithKernelCache(std::unique_ptr<HloModule> module,
+                                       se::StreamExecutor* stream_exec,
+                                       const CompileOptions& options,
+                                       bool use_shared_kernel_cache) {
   tsl::profiler::ScopedAnnotation backend_annotation{[&] {
     return absl::StrFormat("XlaCompileBackend:#module=%s,program_id=%d#",
                            module->name(), module->unique_id());
@@ -2878,6 +2950,8 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
     }
   }
 
+  ConsolidateSymmetricMemoryOptions(
+      module->mutable_config().mutable_debug_options());
   const DebugOptions& debug_opts = module->config().debug_options();
   XLA_SCOPED_LOGGING_TIMER_IF(
       absl::StrCat("GpuCompiler::RunBackend for ", module->name()),
@@ -2918,13 +2992,10 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
         tsl::strings::HumanReadableNumBytes(cost_analysis.bytes_accessed()));
   }
 
-  ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
-                   mlir_context_pool_.GetOrCreate());
-
   ABSL_ASSIGN_OR_RETURN(
       CompileResultWithMetadata res,
       CompileToBackendResult(module.get(), &llvm_context, gpu_topology, options,
-                             stream_exec, borrowed_context->get()));
+                             stream_exec, use_shared_kernel_cache));
   ModuleStats module_stats = res.backend_result.module_stats;
 
   if (DumpingEnabledForHloModule(*module)) {
@@ -3008,7 +3079,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
           std::move(buffer_allocations_debug_summary),
           /*gpu_topology=*/gpu_topology,
           /*expose_buffer_assignment_proto=*/embed_debug_info &&
-              options.embed_hlo_module}));
+              options.embed_hlo_module,
+          /*target_compute_capability=*/
+          gpu_topology.gpu_target_config().target_compute_capability}));
   IncrementCompiledProgramsCount();
 
   if (buffer_assignment_proto_for_upload.has_value()) {
@@ -3036,6 +3109,13 @@ GpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   // compilation.
   CHECK_EQ(options.PlatformId(), PlatformId());
 
+  bool use_shared_kernel_cache = false;
+  if (const auto* gpu_options =
+          dynamic_cast<const GpuAotCompilationOptions*>(&options);
+      gpu_options != nullptr) {
+    use_shared_kernel_cache = gpu_options->enable_shared_kernel_cache();
+  }
+
   CompileOptions compile_options;
   compile_options.device_allocator = options.device_allocator();
   compile_options.gpu_topology = options.gpu_topology();
@@ -3061,8 +3141,9 @@ GpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Executable> executable,
-                   RunBackend(std::move(optimized_hlo_module),
-                              options.executor(), compile_options));
+                   RunBackendWithKernelCache(
+                       std::move(optimized_hlo_module), options.executor(),
+                       compile_options, use_shared_kernel_cache));
 
   std::vector<std::unique_ptr<CompiledModule>> results;
   ABSL_ASSIGN_OR_RETURN(results.emplace_back(), Export(executable.get()));
@@ -3102,7 +3183,7 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> GpuCompiler::Export(
 
 absl::Status GpuCompiler::RunPreSchedulingPasses(
     HloModule* module, const se::DeviceDescription& gpu_device_info,
-    const GpuAliasInfo* alias_info, mlir::MLIRContext* mlir_context) {
+    const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("RunPreSchedulingPasses");
   HloPassPipeline pipeline("pre-scheduling-passes");
   pipeline.AddPass<FusionWrapper>(gpu_device_info);
@@ -3119,7 +3200,7 @@ absl::Status GpuCompiler::RunPreSchedulingPasses(
         /*count_multiple_input_accesses=*/true};
     // Cost model analysis for compute.
     pipeline.AddPass<GpuCostModelStatsCollection>(
-        gpu_device_info, cost_analysis_options, mlir_context,
+        gpu_device_info, cost_analysis_options,
         module->config()
             .debug_options()
             .xla_gpu_experimental_enable_same_shape_multi_output_fusion());
@@ -3412,28 +3493,27 @@ absl::Status GpuCompiler::AddConfigAssignerPass(
     const se::GpuComputeCapability& gpu_version, const CompileOptions& options,
     tsl::thread::ThreadPool* thread_pool, se::StreamExecutor* stream_exec,
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     const MultiProcessKeyValueStore& key_value_store) {
   const DebugOptions& debug_options = hlo_module->config().debug_options();
   auto get_backends_fn =
-      [&]() -> absl::StatusOr<std::vector<std::unique_ptr<CodegenBackend>>> {
+      [&](SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
+      -> absl::StatusOr<std::vector<std::unique_ptr<CodegenBackend>>> {
     return ConfigAssignerPass::CreateBackends(
         GetEnabledBackendTypes(debug_options, gpu_version), stream_exec,
         options.device_allocator, target_config, alias_info, debug_options,
-        mlir_context, shape_size_fn, this, PlatformId(), thread_pool,
-        &mlir_context_pool_);
+        shape_size_fn, this, PlatformId(), thread_pool,
+        symbolic_expr_context_pool);
   };
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ConfigAssignerPass> config_assigner_pass,
                    ConfigAssignerPass::Create(
                        get_backends_fn, debug_options, stream_exec, thread_pool,
-                       target_config, alias_info, mlir_context, shape_size_fn,
+                       target_config, alias_info, shape_size_fn,
                        options.device_allocator, key_value_store));
   pipeline->AddPass(std::move(config_assigner_pass));
   // Post autotuning transformations needed after autotuning happens.
-  pipeline->AddPass<ConvertTritonGemmConfig>(target_config->device_description,
-                                             mlir_context);
+  pipeline->AddPass<ConvertTritonGemmConfig>(target_config->device_description);
   return absl::OkStatus();
 }
 

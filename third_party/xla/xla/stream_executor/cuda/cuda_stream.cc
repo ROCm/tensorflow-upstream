@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/cuda/cuda_context.h"
@@ -136,6 +137,25 @@ absl::Status AsynchronousMemcpyH2D(StreamExecutor* executor,
   return absl::OkStatus();
 }
 
+// Returns whether the device associated with the currently active CUDA context
+// can directly access `ptr` (requiring read-write access when `write` is true,
+// or read access when false). Callers must activate the stream's context first.
+bool IsDirectlyAccessible(CUdeviceptr ptr, bool write) {
+  if (ptr == 0) {
+    return false;
+  }
+  unsigned int access_flags = 0;
+  CUresult result = cuPointerGetAttribute(
+      &access_flags, CU_POINTER_ATTRIBUTE_ACCESS_FLAGS, ptr);
+  if (result != CUDA_SUCCESS) {
+    return false;
+  }
+  const unsigned int required_flags =
+      write ? CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE
+            : CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READ;
+  return (access_flags & required_flags) == required_flags;
+}
+
 bool IsFabricMemory(CUdeviceptr ptr) {
   if (ptr == 0) {
     return false;
@@ -158,7 +178,13 @@ absl::Status AsynchronousMemcpyD2D(StreamExecutor* executor,
   // we can always make a call to cuMemcpyDtoDAsync.
   ABSL_ASSIGN_OR_RETURN(bool is_capturing, StreamIsCapturing(stream));
 
+  // Prefer cuMemcpyDtoDAsync whenever the active context can directly write
+  // `gpu_dst` and read `gpu_src` (e.g., peer-mapped VMM, memory pools, or P2P
+  // allocations): unlike cuMemcpyPeerAsync, it avoids acquiring the peer GPU's
+  // context lock on VMM and pool memory.
   if ((gpu_dst == 0 || gpu_src == 0) || is_capturing ||
+      (IsDirectlyAccessible(gpu_dst, /*write=*/true) &&
+       IsDirectlyAccessible(gpu_src, /*write=*/false)) ||
       IsFabricMemory(gpu_dst) || IsFabricMemory(gpu_src)) {
     // GetContextMap()->GetAnyContext() doesn't work when ptr == 0.
     // This happens when the size is 0.
@@ -329,6 +355,9 @@ absl::StatusOr<std::unique_ptr<CudaStream>> CudaStream::Create(
 absl::Status CudaStream::WaitFor(Stream* other) {
   CudaStream* other_stream = static_cast<CudaStream*>(other);
 
+  // Guard `completed_event_` so concurrent `WaitFor(other)` calls do not race
+  // `cuEventRecord` against `cuStreamWaitEvent` on the same CUevent.
+  absl::MutexLock lock(other_stream->completed_event_mu_);
   ABSL_RETURN_IF_ERROR(other_stream->RecordCompletedEvent());
   return WaitStreamOnEvent(executor_, stream_handle_,
                            other_stream->completed_event_.GetHandle());

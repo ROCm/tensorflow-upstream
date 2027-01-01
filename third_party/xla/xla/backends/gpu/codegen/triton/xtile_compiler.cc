@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -31,6 +32,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -39,6 +41,7 @@ limitations under the License.
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
@@ -69,6 +72,7 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
@@ -80,6 +84,7 @@ limitations under the License.
 #include "mlir/Transforms/Passes.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 #include "xla/backends/gpu/codegen/triton/compilation_pipeline.h"
 #include "xla/backends/gpu/codegen/triton/ir/triton_xla_ops.h"
@@ -87,20 +92,23 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/codegen/ir_printing.h"
 #include "xla/codegen/llvm_kernel_source.h"
-#include "xla/codegen/tiling/tiled_hlo.h"
-#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
+#include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/frontend_attributes.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -108,14 +116,14 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/translate/hlo_to_mhlo/hlo_function_importer.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/mlir/utils/error_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/decision.h"
 #include "xla/service/dump.h"
-#include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/llvm_ir/error_handler.h"
 #include "xla/service/llvm_ir/llvm_util.h"
+#include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/tma_metadata.h"
@@ -133,6 +141,14 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
+
+// Verify the given module, and crash if it failed.
+void VerifyModule(const llvm::Module& module) {
+  std::string error_str;
+  llvm::raw_string_ostream error_stream(error_str);
+  bool broken = llvm::verifyModule(module, &error_stream);
+  CHECK(!broken) << error_str;
+}
 
 absl::Status CheckAtLeastAmpere(const se::GpuComputeCapability& gpu_cc) {
   if (auto* cuda_cc = gpu_cc.cuda_compute_capability();
@@ -259,7 +275,7 @@ using ::llvm::SmallVector;
 using ::mlir::MLIRContext;
 using ::xla::gpu::ir_emitter_triton_internal::GetModuleIrString;
 using ::xla::xtile::BlockLevelParameters;
-using ::xla::xtile::GetTilingSpaceConcreteSizes;
+using ::xla::xtile::TileFusionFromBlockParameters;
 
 void LoadMlirDialectsForTriton(mlir::MLIRContext& mlir_context) {
   mlir_context.loadDialect<
@@ -316,34 +332,26 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
     const se::DeviceDescription& device_info,
     const BlockLevelParameters& block_level_parameters,
     const xtile::CollectiveEntrySpec& collective_spec,
-    mlir::MLIRContext& mlir_context,
-    bool enable_same_shape_multi_output_fusion) {
+    mlir::MLIRContext& mlir_context, bool enable_same_shape_multi_output_fusion,
+    int64_t* absl_nullable num_pids) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(&fusion);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, &mlir_context));
-
   VLOG(3) << "fusion instruction: " << fusion.ToString() << "\n";
-  VLOG(3) << "tiling space: " << tiling_space->ToString();
   if (VLOG_IS_ON(4)) {
     XLA_VLOG_LINES(
         4, absl::StrCat("HLO module to reproduce:\n",
                         ExtractInstructionIntoNewModule(fusion)->ToString(
                             HloPrintOptions::ShortParsable())));
   }
-  ABSL_ASSIGN_OR_RETURN(
-      llvm::SmallVector<int64_t> tile_sizes,
-      GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
-                                  enable_same_shape_multi_output_fusion));
-  ABSL_RETURN_IF_ERROR(
-      tiling_space->AssignTileSizes(xtile::GetPaddedTileSizes(tile_sizes)));
-
-  ABSL_ASSIGN_OR_RETURN(
-      TiledHloComputation tiled_computation,
-      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled_computation,
+                   TileFusionFromBlockParameters(
+                       *fusion_adaptor, block_level_parameters,
+                       enable_same_shape_multi_output_fusion, &mlir_context));
+  VLOG(3) << "tiling space: " << tiled_computation.tiling_space().ToString();
   tiled_computation.Simplify();
   tiled_computation.SortInstructionsPostOrder();
-  if (Decision constraints =
-          VerifyTritonConstraints(tiled_computation, device_info);
+  if (Decision constraints = VerifyTritonConstraints(
+          tiled_computation, device_info,
+          block_level_parameters.effective_num_tiles_per_pid());
       !constraints) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Triton constraints violated during codegen: ", constraints.Explain()));
@@ -352,14 +360,41 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
   return xtile::EmitXTileModule(
       fn_name, fusion, tiled_computation, mlir_context, collective_spec,
       std::make_optional(device_info.gpu_compute_capability()),
-      block_level_parameters.num_tiles_per_pid);
+      block_level_parameters.effective_num_tiles_per_pid(), /*is_cpu=*/false,
+      num_pids, block_level_parameters.effective_group_size());
 }
 
-absl::StatusOr<TritonKernelSource> CreateTritonModule(
+absl::StatusOr<TritonKernelSource> ParseTritonModule(
+    absl::string_view ir, absl::string_view call_name,
+    absl::string_view kernel_name, mlir::MLIRContext& mlir_context) {
+  VLOG(3) << "Generating: " << kernel_name;
+
+  mlir::OwningOpRef<mlir::ModuleOp> triton_module;
+  {
+    mlir::BaseScopedDiagnosticHandler diagnostic_handler(&mlir_context);
+    triton_module = mlir::parseSourceString<mlir::ModuleOp>(ir, &mlir_context);
+    if (!triton_module) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Failed to parse Triton module: ",
+                       diagnostic_handler.ConsumeStatus().message(),
+                       "\ninput ir: \"", absl::CHexEscape(ir), "\""));
+    }
+  }
+
+  auto triton_fn = triton_module->lookupSymbol<mlir::triton::FuncOp>(call_name);
+  TF_RET_CHECK(triton_fn) << "Call name not found in the Triton module: "
+                          << call_name;
+  triton_fn.setName(kernel_name);
+
+  return TritonKernelSource(std::move(triton_module));
+}
+
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
+ir_emitter_triton_internal::CreateXTileModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const se::DeviceDescription& device_info,
     const BlockLevelParameters& block_level_parameters,
-    MLIRContext& mlir_context) {
+    MLIRContext& mlir_context, int64_t* absl_nullable num_pids) {
   ABSL_RETURN_IF_ERROR(CheckAtLeastAmpere(device_info.gpu_compute_capability()));
 
   const DebugOptions& debug_options =
@@ -401,18 +436,33 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
 
   xtile::CollectiveEntrySpec collective_spec;
   if (fusion_kind == kTritonCollectiveFusionKind) {
-    ABSL_ASSIGN_OR_RETURN(collective_spec, BuildCollectiveEntrySpec(fusion));
+    ABSL_ASSIGN_OR_RETURN(CollectiveCodegenInfo info,
+                     BuildCollectiveCodegenInfo(fusion));
+    collective_spec = std::move(info.entry_spec);
   }
 
   ABSL_RETURN_IF_ERROR(ValidateComplexUseInTritonFusion(*hlo_computation));
   ABSL_RETURN_IF_ERROR(ValidateF4UseInTritonFusion(*hlo_computation));
   ABSL_RETURN_IF_ERROR(ValidateFmaUseInTritonFusion(
       *hlo_computation, device_info.gpu_compute_capability()));
-  ABSL_ASSIGN_OR_RETURN(
-      auto triton_module,
-      TileAndEmitXTileModule(
-          fn_name, fusion, device_info, block_level_parameters, collective_spec,
-          mlir_context, enable_same_shape_multi_output_fusion));
+  return TileAndEmitXTileModule(
+      fn_name, fusion, device_info, block_level_parameters, collective_spec,
+      mlir_context, enable_same_shape_multi_output_fusion, num_pids);
+}
+
+absl::StatusOr<TritonKernelSource> CreateTritonModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const se::DeviceDescription& device_info,
+    const BlockLevelParameters& block_level_parameters,
+    MLIRContext& mlir_context, int64_t* absl_nullable num_pids) {
+  const DebugOptions& debug_options =
+      fusion.GetModule()->config().debug_options();
+  const HloComputation* hlo_computation =
+      fusion.fused_instructions_computation();
+  ABSL_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> triton_module,
+                   ir_emitter_triton_internal::CreateXTileModule(
+                       fn_name, fusion, device_info, block_level_parameters,
+                       mlir_context, num_pids));
 
   if (DumpingEnabledForHloModule(*hlo_computation->parent()) &&
       DumpingEnabledForEmitter("triton-fusion", debug_options)) {
@@ -532,10 +582,19 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
     }
   }
   const bool enable_pdl = IsPdlEnabled(hlo_config.debug_options(), gpu_cc);
-  CreateTritonXlaPipeline(&pm, gpu_cc, /*rewrite_int4=*/is_xla_fusion,
-                          block_level_parameters.is_tma_allowed, num_stages,
-                          block_level_parameters.is_warp_specialization_allowed,
-                          enable_pdl);
+  CreateTritonXlaPipeline(
+      &pm, gpu_cc,
+      {
+          .rewrite_int4 = is_xla_fusion,
+          .allow_tma = block_level_parameters.is_tma_allowed,
+          .num_stages = num_stages,
+          .warp_specialization_allowed =
+              block_level_parameters.is_warp_specialization_allowed,
+          .enable_pdl = enable_pdl,
+          .poison_oob_loads =
+              hlo_config.debug_options()
+                  .xla_gpu_unsupported_triton_poison_oob_loads(),
+      });
 
   CreateTritonPipeline(&pm, gpu_cc, num_warps, num_ctas, num_stages,
                        block_level_parameters.mfma_size,
@@ -723,6 +782,8 @@ absl::Status LowerXTileToTriton(
     // Disable verifier because the Triton code may be invalid due to the
     // unsupported types.
     pm.enableVerifier(/*enabled=*/false);
+    pm.addNestedPass<xtile::EntryFuncOp>(xtile::createLowerConcatenatePass());
+    pm.addPass(xtile::createLowerBatchPass());
     pm.addPass(mlir::triton::xla::createTensorLowerToTritonPass());
     pm.addPass(xtile::createStablehloLowerToArithPass());
     pm.addPass(mlir::triton::xla::createArithFP8ConversionToTritonPass());

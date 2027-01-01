@@ -76,3 +76,36 @@ def LegalizeI1StoragePass
     "xla::xtile::XTileDialect",
   ];
 }
+
+def LowerConcatenatePass : Pass<"xtile-lower-concatenate"> {
+  let summary = "Lowers xtile.concatenate to control flow over its branches.";
+  let description = [{
+    Replaces every `xtile.concatenate` with control flow over its branches. When
+    a tile is guaranteed not to cross an internal operand boundary, emits a
+    chain of nested `scf.if` ops so only the single branch containing the tile
+    offset is evaluated. Otherwise emits guarded `scf.if` ops for each
+    overlapping branch and combines their in-range lanes with `arith.select`.
+  }];
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::stablehlo::StablehloDialect",
+    "mlir::tensor::TensorDialect",
+  ];
+}
+
+def LowerBatchPass : Pass<"xtile-lower-batch", "mlir::ModuleOp"> {
+  let summary = "Lowers xtile.batch regions by vectorizing ops across the batch dimension.";
+  let description = [{
+    Lowers `xtile.batch` regions innermost-first by prepending the batch
+    dimension to dependent operations inside the body and lifting batched
+    `xtile.extract` / `xtile.gather` ops into `xtile.gather`.
+  }];
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::stablehlo::StablehloDialect",
+    "mlir::tensor::TensorDialect",
+    "xla::XlaDialect",
+    "xla::xtile::XTileDialect",
+  ];
+}

@@ -15,7 +15,9 @@ limitations under the License.
 
 #include "xla/python/pjrt_ifrt/xla_sharding_spec.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -23,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
 #include "absl/base/optimization.h"
 #include "absl/container/inlined_vector.h"
@@ -85,6 +88,44 @@ std::vector<IndexDomain> IndexDomainsSlowPath(
     result.push_back(IndexDomain(Index(origin), Shape(shard_shape)));
   }
   return result;
+}
+
+absl::Status ValidateSupportsIndexDomains(
+    const xla::HloSharding& hlo_sharding) {
+  if (hlo_sharding.IsManual()) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Manual sharding does not support index domains: "
+                        "sharding=%s",
+                        hlo_sharding.ToString()));
+  }
+  if (hlo_sharding.IsUnreduced()) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Unreduced sharding does not support index domains: "
+                        "sharding=%s",
+                        hlo_sharding.ToString()));
+  }
+  if (hlo_sharding.HasNonReplicatedSubgroup()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Non-replicated subgroup (e.g., manual or unreduced subgroup) sharding "
+        "does not support index domains: sharding=%s",
+        hlo_sharding.ToString()));
+  }
+  return absl::OkStatus();
+}
+
+// Advances `index` in row-major order within `[starts, limits)`. Returns false
+// once it wraps past the last element.
+bool NextIndexInRange(absl::Span<int64_t> index,
+                      absl::Span<const int64_t> starts,
+                      absl::Span<const int64_t> limits) {
+  for (size_t i = index.size(); i > 0; --i) {
+    const size_t d = i - 1;
+    if (++index[d] < limits[d]) {
+      return true;
+    }
+    index[d] = starts[d];
+  }
+  return false;
 }
 
 }  // namespace
@@ -279,16 +320,34 @@ HloShardingSpec::Disassemble(const Shape& shape) const {
     return result;
   }
 
-  ABSL_ASSIGN_OR_RETURN(std::vector<IndexDomain> index_domains, IndexDomains(shape));
-  CHECK_EQ(index_domains.size(), num_shards_);
-  std::vector<std::pair<Shape, ShardingSpecRef>> result;
-  result.reserve(num_shards_);
-  for (int i = 0; i < index_domains.size(); ++i) {
-    result.push_back({
-        index_domains[i].shape(),
-        SingleDeviceShardingSpec::Create(),
-    });
+  const int64_t tiled_data_rank = xla_hlo_sharding_.TiledDataRank();
+  const absl::Span<const int64_t> shape_dims = shape.dims();
+  const absl::Span<const int64_t> sharding_dims =
+      xla_hlo_sharding_.dimensions();
+  Shape::Dimensions tile_dims;
+  tile_dims.reserve(tiled_data_rank);
+  for (int64_t i = 0; i < tiled_data_rank; ++i) {
+    tile_dims.push_back(xla::CeilOfRatio(shape_dims[i], sharding_dims[i]));
   }
+
+  // `CreateIfValid` guarantees that `EachTile` populates each `[0,
+  // num_shards_)` slot of `result` exactly once.
+  std::vector<std::pair<Shape, ShardingSpecRef>> result(
+      num_shards_, {Shape({}), SingleDeviceShardingSpec::Create()});
+  xla_hlo_sharding_.EachTile(
+      [tiled_data_rank, shape_dims, &tile_dims, &result](
+          absl::Span<const int64_t> tile_index, int64_t device_id) {
+        Shape::Dimensions shard_shape;
+        shard_shape.reserve(tiled_data_rank);
+        for (int64_t i = 0; i < tiled_data_rank; ++i) {
+          const int64_t offset =
+              std::min(tile_index[i] * tile_dims[i], shape_dims[i]);
+          const int64_t limit =
+              std::min((tile_index[i] + 1) * tile_dims[i], shape_dims[i]);
+          shard_shape.push_back(limit - offset);
+        }
+        result[device_id].first = Shape(std::move(shard_shape));
+      });
   return result;
 }
 
@@ -300,22 +359,159 @@ HloShardingSpec::Disassemble(const DynamicShape& dynamic_shape) const {
       dynamic_shape));
 }
 
+absl::StatusOr<ShardingSpec::SliceResult> HloShardingSpec::Slice(
+    const Shape& shape, const IndexDomain& index_domain) const {
+  ABSL_RETURN_IF_ERROR(ValidateSupportsIndexDomains(xla_hlo_sharding_));
+  ABSL_RETURN_IF_ERROR(ValidateSliceIndexDomain(shape, index_domain));
+
+  const auto self_or_clone = [this]() -> ShardingSpecRef {
+    if (std::shared_ptr<const ShardingSpec> spec = weak_from_this().lock();
+        spec != nullptr) {
+      return spec;
+    }
+    return std::make_shared<HloShardingSpec>(*this);
+  };
+
+  if (xla_hlo_sharding_.IsReplicatedOrSingleDevice()) {
+    return SliceResult{
+        /*sharding_spec=*/self_or_clone(),
+        /*shard_indices=*/std::nullopt,
+    };
+  }
+
+  const int64_t tiled_data_rank = xla_hlo_sharding_.TiledDataRank();
+  if (shape.dims().size() != tiled_data_rank) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("shape must have %d dimensions, but has %d dimensions: "
+                        "shape=%v, sharding=%s",
+                        tiled_data_rank, shape.dims().size(), shape,
+                        xla_hlo_sharding_.ToString()));
+  }
+
+  const absl::Span<const int64_t> shape_dims = shape.dims();
+  const absl::Span<const int64_t> origin = index_domain.origin().elements();
+  const absl::Span<const int64_t> slice_dims = index_domain.shape().dims();
+  const absl::Span<const int64_t> sharding_dims =
+      xla_hlo_sharding_.dimensions();
+
+  absl::InlinedVector<int64_t, 6> tile_starts(tiled_data_rank);
+  absl::InlinedVector<int64_t, 6> tile_limits(tiled_data_rank);
+
+  bool all_shards = true;
+  int64_t num_sliced_data_tiles = 1;
+  for (int64_t d = 0; d < tiled_data_rank; ++d) {
+    const int64_t num_tiles = sharding_dims[d];
+    const int64_t tile_dim = xla::CeilOfRatio(shape_dims[d], num_tiles);
+    const int64_t begin = origin[d];
+    const int64_t end = begin + slice_dims[d];
+    const int64_t tile_start = begin / tile_dim;
+    const int64_t tile_limit = xla::CeilOfRatio(end, tile_dim);
+    const int64_t count = tile_limit - tile_start;
+
+    tile_starts[d] = tile_start;
+    tile_limits[d] = tile_limit;
+    num_sliced_data_tiles *= count;
+    all_shards = all_shards && count == num_tiles;
+
+    // Uneven slices fall back to `ConcreteShardingSpec` because
+    // `GetShardShape()` returns the padded ceiling rather than failing on
+    // uneven shapes.
+    bool is_even = true;
+    if (count == 2) {
+      // Two tiles match only when split equally across their shared boundary.
+      const int64_t boundary = (tile_start + 1) * tile_dim;
+      is_even = boundary - begin == end - boundary;
+    } else if (count > 2) {
+      // Interior tiles have full length `tile_dim`, so both ends must align.
+      is_even = begin % tile_dim == 0 && end % tile_dim == 0;
+    }
+    if (!is_even) {
+      ABSL_ASSIGN_OR_RETURN(const std::vector<IndexDomain> index_domains,
+                       IndexDomains(shape));
+      return SliceShardingSpecFromIndexDomains(index_domains, shape,
+                                               index_domain);
+    }
+  }
+
+  if (all_shards) {
+    return SliceResult{
+        /*sharding_spec=*/self_or_clone(),
+        /*shard_indices=*/std::nullopt,
+    };
+  }
+
+  // `CreateIfValid` guarantees `NumTiles() >= 1` and divides `num_shards_`, and
+  // without non-replicated subgroups `xla::HloSharding` normalizes replication
+  // to a single sorted trailing dimension.
+  const int64_t num_replicas = num_shards_ / xla_hlo_sharding_.NumTiles();
+  if (num_replicas > 1) {
+    tile_starts.push_back(0);
+    tile_limits.push_back(num_replicas);
+  }
+  const xla::TileAssignment& tile_assignment =
+      xla_hlo_sharding_.tile_assignment();
+  CHECK_EQ(tile_assignment.num_dimensions(), tile_starts.size());
+  const int num_sliced_shards =
+      static_cast<int>(num_sliced_data_tiles * num_replicas);
+
+  std::vector<int> tile_shards;
+  tile_shards.reserve(num_sliced_shards);
+  absl::InlinedVector<int64_t, 6> tile_index = tile_starts;
+  do {
+    tile_shards.push_back(static_cast<int>(tile_assignment(tile_index)));
+  } while (
+      NextIndexInRange(absl::MakeSpan(tile_index), tile_starts, tile_limits));
+
+  if (num_sliced_data_tiles == 1) {
+    DCHECK(absl::c_is_sorted(tile_shards));
+    return SliceResult{
+        /*sharding_spec=*/HloShardingSpec::Create(
+            num_sliced_shards, xla::HloSharding::Replicate()),
+        /*shard_indices=*/std::move(tile_shards),
+    };
+  }
+
+  absl::InlinedVector<int64_t, 6> sliced_tile_dims;
+  sliced_tile_dims.reserve(tile_starts.size());
+  for (size_t d = 0; d < tile_starts.size(); ++d) {
+    sliced_tile_dims.push_back(tile_limits[d] - tile_starts[d]);
+  }
+  xla::TileAssignment sliced_tile_assignment;
+  std::vector<int> shard_indices;
+  if (absl::c_is_sorted(tile_shards)) {
+    sliced_tile_assignment = xla::TileAssignment(sliced_tile_dims);
+    shard_indices = std::move(tile_shards);
+  } else {
+    std::vector<int> order(num_sliced_shards);
+    absl::c_iota(order, 0);
+    absl::c_sort(order, [&tile_shards](int a, int b) {
+      return tile_shards[a] < tile_shards[b];
+    });
+    shard_indices.reserve(num_sliced_shards);
+    auto remapped = std::make_shared<xla::Array<int64_t>>(sliced_tile_dims);
+    int64_t* const remapped_data = remapped->data();
+    for (int pos = 0; pos < num_sliced_shards; ++pos) {
+      shard_indices.push_back(tile_shards[order[pos]]);
+      remapped_data[order[pos]] = pos;
+    }
+    sliced_tile_assignment = xla::TileAssignment(std::move(remapped));
+  }
+  xla::HloSharding sliced_hlo_sharding =
+      num_replicas > 1
+          ? xla::HloSharding::PartialTile(sliced_tile_assignment)
+          : xla::HloSharding::Tile(std::move(sliced_tile_assignment));
+  return SliceResult{
+      /*sharding_spec=*/HloShardingSpec::Create(num_sliced_shards,
+                                                std::move(sliced_hlo_sharding)),
+      /*shard_indices=*/std::move(shard_indices),
+  };
+}
+
 absl::StatusOr<std::vector<IndexDomain>> HloShardingSpec::IndexDomains(
     const Shape& shape) const {
   std::vector<IndexDomain> result;
 
-  if (xla_hlo_sharding_.IsManual()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Manual sharding does not support IndexDomains: "
-                        "sharding=%s",
-                        xla_hlo_sharding_.ToString()));
-  }
-  if (xla_hlo_sharding_.IsUnreduced()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Unreduced sharding does not support IndexDomains: "
-                        "sharding=%s",
-                        xla_hlo_sharding_.ToString()));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateSupportsIndexDomains(xla_hlo_sharding_));
   if (xla_hlo_sharding_.IsReplicatedOrSingleDevice()) {
     // Fast path for a fully replicated or maximal sharding.
     IndexDomain element(shape);
@@ -329,9 +525,6 @@ absl::StatusOr<std::vector<IndexDomain>> HloShardingSpec::IndexDomains(
                         "shape=%v, sharding=%s",
                         tiled_data_rank, shape.dims().size(), shape,
                         xla_hlo_sharding_.ToString()));
-  }
-  if (xla_hlo_sharding_.HasNonReplicatedSubgroup()) {
-    return IndexDomainsSlowPath(xla_hlo_sharding_, num_shards_, shape);
   }
 
   ABSL_ASSIGN_OR_RETURN(Shape tile_shape, GetShardShape(shape));
@@ -364,23 +557,7 @@ absl::StatusOr<std::vector<IndexDomain>> HloShardingSpec::IndexDomains(
 
 absl::StatusOr<absl::InlinedVector<ShardingSpec::IndexDomainAndShardIndices, 1>>
 HloShardingSpec::UniqueIndexDomains(const Shape& shape) const {
-  if (xla_hlo_sharding_.IsManual()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Manual sharding does not support UniqueIndexDomains: "
-                        "sharding=%s",
-                        xla_hlo_sharding_.ToString()));
-  }
-  if (xla_hlo_sharding_.IsUnreduced()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Unreduced sharding does not support UniqueIndexDomains: sharding=%s",
-        xla_hlo_sharding_.ToString()));
-  }
-  if (xla_hlo_sharding_.HasNonReplicatedSubgroup()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Non-replicated subgroup (e.g., manual or unreduced subgroup) sharding "
-        "does not support UniqueIndexDomains: sharding=%s",
-        xla_hlo_sharding_.ToString()));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateSupportsIndexDomains(xla_hlo_sharding_));
   if (xla_hlo_sharding_.IsReplicatedOrSingleDevice()) {
     absl::call_once(unique_shard_indices_once_, [this] {
       cached_shard_indices_.reserve(num_shards_);
@@ -450,24 +627,7 @@ HloShardingSpec::UniqueIndexDomains(const Shape& shape) const {
 
 absl::StatusOr<absl::Span<const int>>
 HloShardingSpec::ShardToUniqueIndexDomainIndex() const {
-  if (xla_hlo_sharding_.IsManual()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Manual sharding does not support "
-                        "ShardToUniqueIndexDomainIndex: sharding=%s",
-                        xla_hlo_sharding_.ToString()));
-  }
-  if (xla_hlo_sharding_.IsUnreduced()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Unreduced sharding does not support "
-                        "ShardToUniqueIndexDomainIndex: sharding=%s",
-                        xla_hlo_sharding_.ToString()));
-  }
-  if (xla_hlo_sharding_.HasNonReplicatedSubgroup()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Non-replicated subgroup (e.g., manual or unreduced subgroup) sharding "
-        "does not support ShardToUniqueIndexDomainIndex: sharding=%s",
-        xla_hlo_sharding_.ToString()));
-  }
+  ABSL_RETURN_IF_ERROR(ValidateSupportsIndexDomains(xla_hlo_sharding_));
   if (xla_hlo_sharding_.IsReplicatedOrSingleDevice()) {
     absl::call_once(shard_to_unique_index_domain_index_once_, [this] {
       cached_shard_to_unique_index_domain_index_.assign(num_shards_, 0);

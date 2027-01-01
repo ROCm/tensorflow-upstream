@@ -22,7 +22,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_schedule.h"
@@ -68,9 +67,15 @@ bool IsLHSEnabled(const HloModule& module, absl::string_view fingerprint,
 absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
     HloModule* module, int64_t pointer_size,
     const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context, const GpuAliasInfo* alias_info);
+    const GpuAliasInfo* alias_info);
 
 HloInstructionSequence PostProcessSchedule(const HloInstructionSequence& input);
+
+// Returns the costs in `profile` that apply to the module whose fingerprint
+// before scheduling is `fingerprint`, named by instruction name alone.
+tensorflow::profiler::ProfiledInstructionsProto FilterWithFingerprint(
+    const tensorflow::profiler::ProfiledInstructionsProto& profile,
+    absl::string_view fingerprint);
 
 }  // namespace gpu
 }  // namespace xla

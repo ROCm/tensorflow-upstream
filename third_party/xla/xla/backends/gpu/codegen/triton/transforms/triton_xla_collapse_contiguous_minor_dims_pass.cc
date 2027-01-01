@@ -82,7 +82,7 @@ OpFoldResult ComputeMergedOffset(PatternRewriter& rewriter, Location loc,
           symbolic_map.GetResult(result_idx) * src_shape_minor;
 
       ::xla::SymbolicMap new_symbolic_map = ::xla::SymbolicMap::Get(
-          rewriter.getContext(), symbolic_map.GetNumDims(),
+          symbolic_map.GetSymbolicExprContext(), symbolic_map.GetNumDims(),
           symbolic_map.GetNumSymbols(), {scaled_result});
       ::xla::IndexingMap new_indexing_map(
           new_symbolic_map, indexing_map.GetDimVars(),
@@ -400,6 +400,10 @@ class CollapseInsertOp : public mlir::OpRewritePattern<InsertOp> {
 
   LogicalResult matchAndRewrite(InsertOp op,
                                 PatternRewriter& rewriter) const override {
+    if (!op.getUpperBounds().empty()) {
+      return rewriter.notifyMatchFailure(
+          op, "Collapsing dims with dynamic upper_bounds is not supported.");
+    }
     RankedTensorType src_type =
         mlir::cast<RankedTensorType>(op.getSrc().getType());
     std::optional<CollapsedOpData> collapsed_data = CollapseContiguousMinorDims(

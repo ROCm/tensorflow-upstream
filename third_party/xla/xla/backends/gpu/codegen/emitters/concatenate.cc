@@ -36,15 +36,15 @@ limitations under the License.
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/concatenate_kernel_emitter.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/runtime/work_dimensions.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/tsl/platform/statusor.h"
 
 namespace xla {
 namespace gpu {
-
-using ::mlir::MLIRContext;
 
 using KernelEmitter = emitters::ConcatenateFusionKernelEmitter;
 
@@ -57,18 +57,20 @@ ConcatenateFusion::ConcatenateFusion(const HloFusionAnalysis& analysis)
 }
 
 LaunchDimensions ConcatenateFusion::launch_dimensions() const {
-  return CalculateLaunchDimensions(largest_shape_, analysis_.device_info(),
-                                   unroll_factor_);
+  return MaybeSplitLaunchDimensionsX(
+      CalculateLaunchDimensions(largest_shape_, analysis_.device_info(),
+                                unroll_factor_),
+      analysis_.device_info());
 }
 
 std::optional<IndexingMap> ConcatenateFusion::ComputeThreadIdToOutputIndexing(
-    int64_t root_index, MLIRContext* ctx) const {
+    int64_t root_index, SymbolicExprContext* ctx) const {
   return std::nullopt;
 }
 
 std::optional<std::vector<IndexingMap>>
-ConcatenateFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
-                                                  MLIRContext* ctx) const {
+ConcatenateFusion::ComputeThreadIdToInputIndexing(
+    int64_t root_index, SymbolicExprContext* ctx) const {
   IndexingMap map_for_largest_shape =
       KernelEmitter::ComputeWorkItemIdToOutputIndexing(GetWorkDimensions(),
                                                        largest_shape_, ctx);
@@ -83,11 +85,12 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
 ConcatenateFusion::CreateMLIRModule(
     mlir::MLIRContext& mlir_context, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
-    const BufferAssignment* buffer_assignment) const {
+    const BufferAssignment* buffer_assignment,
+    emitters::KernelArguments::Options kernel_arguments_options) const {
   emitters::ConcatenateFusionKernelEmitter emitter(
       mlir_context, fusion, analysis_.fusion_spec(), buffer_assignment,
       GetDefaultBufferAlignment(), GetWorkDimensions(), entry_function_name,
-      BackendKind::kGpu);
+      BackendKind::kGpu, kernel_arguments_options);
 
   ABSL_ASSIGN_OR_RETURN(auto kernel_definition, emitter.EmitKernelDefinition());
   return std::move(kernel_definition).TakeSource().TakeModule();

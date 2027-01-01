@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/device_to_device_copy_thunk.h"
@@ -73,6 +74,7 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/emitters/type_util.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/future.h"
@@ -85,7 +87,6 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/llvm_ir/llvm_util.h"
 #include "xla/service/shaped_slice.h"
 #include "xla/shape.h"
@@ -1025,7 +1026,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateBitonicSortMlirModule(
     const BitonicSortKernelSpec& kernel_spec,
     const LaunchDimensions& launch_dimensions,
     int64_t num_iterations_in_sort_dim, int64_t tile_size,
-    int64_t unroll_factor, bool emit_iota_operands) {
+    int64_t unroll_factor, bool emit_iota_operands,
+    emitters::KernelArguments::Options arg_options) {
   mlir::OpBuilder builder(&mlir_context);
   auto loc =
       mlir::NameLoc::get(builder.getStringAttr(hlo_with_buffers->name()));
@@ -1035,10 +1037,24 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateBitonicSortMlirModule(
                       std::numeric_limits<int32_t>::max();
   emitters::SetIndexDataLayout(*module, *hlo_with_buffers, force_64_bit);
 
-  ABSL_ASSIGN_OR_RETURN(FuncOp entry_func,
-                   emitters::EmitKernelApi(
-                       *module, *hlo_with_buffers, buffer_assignment,
-                       GetDefaultBufferAlignment(), entry_function_name));
+  ABSL_ASSIGN_OR_RETURN(
+      FuncOp entry_func,
+      emitters::EmitKernelApi(*module, *hlo_with_buffers, buffer_assignment,
+                              GetDefaultBufferAlignment(), entry_function_name,
+                              arg_options));
+  // Bitonic sort kernels ignore operand arguments and read/write output buffers
+  // directly across consecutive stage kernels. Under PDL, a preceding stage
+  // kernel may still be draining stores into an output buffer before
+  // `griddepcontrol.wait`, so suppress `llvm.noalias` on all output arguments
+  // even when they do not share a slice with an operand (out-of-place copies or
+  // fused `iota` outputs).
+  if (arg_options.require_readonly_for_invariance) {
+    for (unsigned i = static_cast<unsigned>(hlo_with_buffers->operand_count());
+         i < entry_func.getNumArguments(); ++i) {
+      entry_func.setArgAttr(i, emitters::kXlaAliasedAttr,
+                            builder.getUnitAttr());
+    }
+  }
   SetBackendKind(&mlir_context, entry_func, BackendKind::kGpu);
 
   emitters::PartitionedComputations computations(sort->to_apply(),
@@ -1081,7 +1097,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateBitonicSortMlirModule(
   Value thread_id_x = thread_and_block_ids[0];
 
   IndexingMap indexing_map = emitters::GetDefaultWorkItemIndexingMap(
-      launch_dimensions.AsWorkDimensions(), iteration_shape, &mlir_context);
+      launch_dimensions.AsWorkDimensions(), iteration_shape,
+      GetSymbolicExprContext(&mlir_context));
 
   int64_t num_threads = launch_dimensions.thread_counts_per_block().x;
   int64_t num_values = sort->operand_count();
@@ -1227,6 +1244,9 @@ uint64_t ChooseClusterSize(const se::DeviceDescription& device_info,
 
 AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
                                    ThunkEmitterContext* thunk_emitter_context) {
+  if (sort->is_stable()) {
+    return Internal("Stable sort not supported. Did stable-sort-expander run?");
+  }
   std::string op_name(sort->name());
 
   int64_t dimension_to_sort = sort->sort_dimension();
@@ -1298,14 +1318,19 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
   bool is_fusion = sort->parent()->IsFusionComputation();
   const HloInstruction* hlo_with_buffers =
       is_fusion ? sort->parent()->FusionInstruction() : sort;
-  ABSL_ASSIGN_OR_RETURN(auto kernel_arguments,
-                   emitters::KernelArguments::Create(
-                       thunk_emitter_context->buffer_assignment(),
-                       GetDefaultBufferAlignment(), hlo_with_buffers));
-
-  bool use_pdl = IsPdlEnabled(
+  const bool use_pdl = IsPdlEnabled(
       sort->GetModule()->config().debug_options(),
       thunk_emitter_context->gpu_device_info().gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
+  ABSL_ASSIGN_OR_RETURN(
+      auto kernel_arguments,
+      emitters::KernelArguments::Create(
+          thunk_emitter_context->buffer_assignment(),
+          GetDefaultBufferAlignment(), hlo_with_buffers, arg_options));
   int devices_in_process =
       thunk_emitter_context->gpu_topology().num_devices_per_process();
 
@@ -1367,7 +1392,7 @@ AsyncThunkSequence EmitBitonicSort(const HloSortInstruction* sort,
               sanitized_kernel_name, kernel_spec, launch_dimensions,
               kernel_spec.is_tiled() ? num_iterations_in_sort_dim
                                      : standard_num_iterations_in_sort_dim,
-              tile_size, kBitonicSortUnrollFactor, emit_iota));
+              tile_size, kBitonicSortUnrollFactor, emit_iota, arg_options));
 
       // KernelCompiler::CompileToTargetBinary inserts a PDL wait at the kernel
       // entry when PDL is enabled for this module and device, so launch with
